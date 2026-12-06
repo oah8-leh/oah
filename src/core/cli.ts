@@ -63,19 +63,27 @@ function openRuntimeClient(cliPath: string, server: string | null, timeoutMs = 3
   return new RuntimeClient(undefined, timeoutMs, null, server)
 }
 
-/** Reuse the local runtime connection for terminal monitoring and the panel's focus checks. */
-let localTerminalClient: any
+/** Reuse the local runtime connection for short reads. */
+let localRuntimeClient: any
+
+async function localRuntimeRequest(cli: string, method: string, params?: object): Promise<any> {
+  try {
+    localRuntimeClient ??= openRuntimeClient(cli, null, 5_000)
+    const response = await localRuntimeClient.call(method, params)
+    if (response?.ok === false) throw new Error(response.error?.message ?? `${method} failed`)
+    return response?.result ?? response
+  } catch (error) {
+    localRuntimeClient = undefined
+    throw error
+  }
+}
 
 async function terminalRequest(cli: string, server: string | undefined, method: string, params: object, args: string[]): Promise<any> {
   if (!server) {
     try {
-      localTerminalClient ??= openRuntimeClient(cli, null, 5_000)
-      const response = await localTerminalClient.call(method, params)
-      if (response && response.ok === false) throw new Error(response.error?.message ?? `${method} failed`)
-      return response?.result ?? response
+      return await localRuntimeRequest(cli, method, params)
     } catch {
-      // The next read opens a new client; this one goes through the CLI.
-      localTerminalClient = undefined
+      // Use the CLI when the local runtime request fails.
     }
   }
   return orcaJson(cli, [...args, ...envArgs(server)])
@@ -320,6 +328,15 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
       if (server) return remoteListAccounts(cli, server, refreshUsage)
       return localListAccounts(cli, refreshUsage, options?.refreshStaleUsage)
     },
+    async orcaSwitchesChatsAtLimit(server) {
+      const cli = resolveOrcaCli(await getPath())
+      const result = server
+        ? (await openRuntimeClient(cli, server, 5_000).call('settings.get'))?.result
+        : await localRuntimeRequest(cli, 'settings.get')
+      const settings = result?.settings
+      const acceptedAt = settings?.automaticAccountSwitching?.acceptedAt
+      return settings?.experimentalAccountSwitching === true && Number.isSafeInteger(acceptedAt) && acceptedAt > 0
+    },
     async select(provider: Provider, accountId: string, server?: string, options?: { keepRunningSessions?: boolean }) {
       const cli = resolveOrcaCli(await getPath())
       const keep = !!options?.keepRunningSessions && KEEPS_RUNNING_SESSIONS.has(provider)
@@ -352,10 +369,8 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
       // Read the desktop renderer's selection even for a paired workspace. The remote
       // runtime can have a different tab selected by another client.
       const cli = resolveOrcaCli(await getPath())
-      localTerminalClient ??= openRuntimeClient(cli, null, 5_000)
       const worktree = workspaceId.startsWith('folder:') ? workspaceId : `id:${workspaceId}`
-      const response = await localTerminalClient.call('session.tabs.list', { worktree })
-      return focusedTabIn(response?.result)
+      return focusedTabIn(await localRuntimeRequest(cli, 'session.tabs.list', { worktree }))
     },
     async visibleTerminals(server?: string) {
       return shownTerminalsIn(await terminalList(resolveOrcaCli(await getPath()), server), true)

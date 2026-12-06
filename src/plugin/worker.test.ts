@@ -143,9 +143,11 @@ test('thin Orca plugin worker bridges host calls, relays panel RPCs, and receive
   }
 })
 
-test('thin worker: agent launches skip shell wrappers unless the setting is off', async () => {
+test('thin worker: launch wrapper requires Orca setup and the OAH wrapper setting', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'oah-thin-launch-'))
-  const daemon = new OahDaemon({ home: dir, cli: fakeCli(), files: memoryFiles('/home/test'), background: false })
+  let setupReady = false
+  const cli = { ...fakeCli(), orcaSwitchesChatsAtLimit: async () => setupReady }
+  const daemon = new OahDaemon({ home: dir, cli, files: memoryFiles('/home/test'), background: false })
   const hooks = new Map<string, (event: any, next: (e?: any) => any) => any>()
   const stored: Record<string, unknown> = {}
   const mock = makeMockOrca(async (method: string) => (method === 'agents.list' ? { agents: [] } : method === 'workspace.list' ? { workspaces: [] } : {}))
@@ -165,6 +167,9 @@ test('thin worker: agent launches skip shell wrappers unless the setting is off'
     const fire = (event: any) => hooks.get('agent.launch.before')!(event, (e?: any) => ({ next: e }))
     const event = { agent: 'claude', workspaceId: 'w1', workspaceKind: 'worktree', terminalId: 't1', command: 'claude --plugin-dir /x', env: {} }
 
+    assert.equal(await fire(event), undefined)
+    setupReady = true
+    await daemon.rotator.accounts(true)
     const unix = process.platform !== 'win32'
     assert.deepEqual(await fire(event), unix ? { next: { ...event, command: 'command claude --plugin-dir /x' } } : undefined)
     // A Command the person set in Orca stays as it is.

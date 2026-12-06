@@ -301,9 +301,11 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
   orca.hooks.on('agent.launch.before', async (event, next) => {
     const params = (event ?? {}) as Record<string, unknown>
     if (existsSync(sockPath)) {
-      await client.call('event.launchBefore', params, 1200).catch(() => undefined)
+      const reply = await client.call<{ setupReady?: boolean }>('event.launchBefore', params, 1200).catch(() => undefined)
+      if (!reply?.setupReady) return
     } else {
       void rpc('event.launchBefore', params).catch(() => undefined)
+      return
     }
     // Run the agent itself, not a shell function of the same name that would pick another account.
     if (!event || typeof event.command !== 'string' || typeof event.agent !== 'string') return

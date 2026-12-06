@@ -339,7 +339,7 @@ export type Config = {
 }
 
 /** Why every service counts as off although none was turned off (`Config.held`). */
-export type Held = 'settings' | 'upgrade'
+export type Held = 'settings' | 'upgrade' | 'orca-account-switching'
 
 export function allServices(on: boolean): Record<Provider, boolean> {
   return { claude: on, codex: on, antigravity: on }

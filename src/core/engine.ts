@@ -69,6 +69,8 @@ export type FocusedTab = { id: string; terminalId?: string; agent?: string }
 export type Cli = {
   /** `orca account list --json` (or RuntimeClient `accounts.list`) → its `result`. */
   listAccounts(server?: string, options?: { refreshUsage?: boolean; refreshStaleUsage?: boolean }): Promise<Record<string, any>>
+  /** Whether this host has opted into Orca's native Claude and Codex chat limit switching. */
+  orcaSwitchesChatsAtLimit?(server?: string): Promise<boolean>
   /** Changes the account Orca has selected. `keepRunningSessions` asks Orca to leave the running
    *  terminal sessions where they are (the caller moves them itself); the answer says whether
    *  Orca was asked that. Without it, Orca restarts them on the new account unless its own
@@ -142,6 +144,11 @@ export type ChatInfo = {
 export const ORCA_RESTARTS: ReadonlySet<Provider> = new Set<Provider>(['claude', 'antigravity'])
 /** A chat counts as in use while it is `working`, or for this long after it last changed. */
 export const CHAT_RECENT_MS = 60 * 60_000
+// Orca checks for confirmed chat limits every 10 seconds. Give it several sweeps before
+// falling back to the quota-based selection, since it may have no eligible chat limit.
+const NATIVE_CHAT_SWITCH_GRACE_MS = 30_000
+const ORCA_SETUP_CACHE_MS = 5_000
+const ORCA_SETUP = HELD_WORDS['orca-account-switching']
 /** With the selected account used up, a chat that last changed within this time may be one that
  *  stopped at the limit (Orca does not say which did), so it still counts. */
 export const CHAT_STOPPED_MS = 24 * 60 * 60_000
@@ -587,6 +594,9 @@ export class Rotator {
 
   /** What `orca agent list` last said of the chats, by server (`chatsInUse`). */
   private readonly chatLists = new Map<string, { at: number; chats: ChatInfo[]; failed?: true }>()
+  private readonly orcaSetup = new Map<string | undefined, { checkedAt: number; ready: boolean }>()
+  private readonly setupReads = new Map<string | undefined, Promise<boolean>>()
+  private readonly nativeChatWait = new Map<string, { seatKey: string; since: number }>()
   /** The chats the panel shows (`lookAtChats`); undefined until they were listed once. */
   private chatRows: { server: string | undefined; rows: ChatRow[] } | undefined
   /** The account a service's chats were last said to wait for, by server and service. */
@@ -1267,7 +1277,11 @@ export class Rotator {
       force = refreshUsage = true
     }
     this.server = server
-    return this.accountsFor(server, force, refreshUsage, directQuota)
+    const [, view] = await Promise.all([
+      this.orcaSetupReady(server, force),
+      this.accountsFor(server, force, refreshUsage, directQuota)
+    ])
+    return view
   }
 
   private async accountsFor(server: string | undefined, force = false, refreshUsage = false, directQuota = false): Promise<AccountView> {
@@ -1390,6 +1404,7 @@ export class Rotator {
       const now = this.deps.now()
       const rawSeats = parsed.seats.map((s) => ({ ...s, usage: { ...s.usage } }))
       const activeSince = this.activeSinceFor(server)
+      let changedSelection = false
       // A switch made outside the plugin (Orca's own switcher) also starts a new active period,
       // anchored to the previous poll / previous account reading so genuine readings fetched
       // between polls are kept while stale readings from before the switch are rejected.
@@ -1401,6 +1416,15 @@ export class Rotator {
               current.rawSeats?.find((s) => s.key === prevKey)?.usage.updatedAt ??
               current.view.seats.find((s) => s.key === prevKey)?.usage.updatedAt
             activeSince[provider] = Math.max(current.at, prevUpdatedAt ?? 0) + 1
+            const waited = this.nativeChatWait.delete(scopedKey(server, provider))
+            const previous = current.view.seats.find((s) => s.key === prevKey)
+            if (waited || (
+              (provider === 'claude' || provider === 'codex') && this.orcaSetup.get(server)?.ready &&
+              previous && exhausted(previous, now)
+            )) {
+              this.noteSelectionChange(provider, now, server)
+              changedSelection = true
+            }
           }
         }
       }
@@ -1417,7 +1441,7 @@ export class Rotator {
       }
       if (!nextError) {
         const freed = this.clearLeftLow(parsed.seats, now, server)
-        if (this.clearStrikesByReading(parsed.seats, now, server) || freed) await this.save()
+        if (this.clearStrikesByReading(parsed.seats, now, server) || freed || changedSelection) await this.save()
       }
       nextView = parsed
       nextRaw = rawSeats
@@ -1665,14 +1689,46 @@ export class Rotator {
     return { seat: view.seats.find((s) => s.key === key), known }
   }
 
+  /** Reads consent on the host whose accounts OAH would change. */
+  private async orcaSetupReady(server?: string, force = false): Promise<boolean> {
+    const read = this.deps.cli.orcaSwitchesChatsAtLimit
+    if (!read) return true // In-process test transports do not read Orca settings.
+    const pending = this.setupReads.get(server)
+    if (pending) return pending
+    const cached = this.orcaSetup.get(server)
+    const now = this.deps.now()
+    if (!force && cached && now >= cached.checkedAt && now - cached.checkedAt < ORCA_SETUP_CACHE_MS) return cached.ready
+    const check = read.call(this.deps.cli, server).catch(() => false).then((ready) => {
+      this.orcaSetup.set(server, { checkedAt: this.deps.now(), ready })
+      if (cached?.ready && !ready) {
+        for (const provider of ['claude', 'codex']) this.nativeChatWait.delete(scopedKey(server, provider))
+      }
+      if (cached?.ready !== ready && server === this.server) this.publishNow()
+      return ready
+    }).finally(() => this.setupReads.delete(server))
+    this.setupReads.set(server, check)
+    return check
+  }
+
+  private async requireOrcaSetup(server?: string): Promise<void> {
+    if (!(await this.orcaSetupReady(server))) {
+      throw Object.assign(new Error(ORCA_SETUP.body), { code: 'orca_setup_required' })
+    }
+  }
+
   /** Automatic action allowed for this provider right now (re-read after every wait). */
-  private async allowed(provider: Provider): Promise<boolean> {
+  private async allowed(provider: Provider, server?: string): Promise<boolean> {
     const config = await this.config()
     this.noteConfig(config)
-    return !this.state.paused && config.services[provider] !== false
+    return !this.state.paused && config.services[provider] !== false && await this.orcaSetupReady(server)
   }
 
   // ---- events -----------------------------------------------------------------------------
+
+  async launchSetupReady(workspaceId?: string): Promise<boolean> {
+    const server = workspaceId ? await this.serverOfWorkspace(workspaceId) : await this.currentServer()
+    return this.orcaSetupReady(server)
+  }
 
   /** `agent.launch.before`: remember which seat a new pane starts on. */
   noteLaunch(agent: string, terminalId: string | undefined, workspaceId?: string | null): void {
@@ -2034,6 +2090,7 @@ export class Rotator {
   }
 
   async inspect(pane: PaneInfo, observeOnly = false, turnEnded = false, screen?: TerminalScreen & { signal: Signal }): Promise<void> {
+    if (!(await this.orcaSetupReady(pane.server))) return
     const config = await this.config()
     this.noteConfig(config)
     if (screen && (config.pins?.[pane.terminalId] || config.pins?.[pane.workspaceId])) return
@@ -2251,7 +2308,7 @@ export class Rotator {
     this.state.apiRetries[pane.terminalId] = attempt + 1
     await this.save()
     await this.deps.sleep(backoffMs(attempt))
-    if (!(await this.allowed(pane.agent))) return
+    if (!(await this.allowed(pane.agent, pane.server))) return
     // The backoff can be minutes: only type when the pane is still between turns and its input
     // box is empty. Typing would send the user's unsent text, or land in a turn they started.
     const { agents } = await this.deps.host.call('agents.list', { workspaceId: pane.workspaceId }).catch(() => ({ agents: [] as any[] }))
@@ -2276,7 +2333,7 @@ export class Rotator {
     if (box !== null) return this.leftForDraft(pane, 'api_error', 'the API error was not retried', box === UNCHECKED)
     // Asking Orca for the input box took a moment more (live: a CLI process): pausing, or the
     // service's switch, meanwhile stops the retry too.
-    if (!(await this.allowed(pane.agent))) return
+    if (!(await this.allowed(pane.agent, pane.server))) return
     await this.type(pane.terminalId, config.autoMessage || 'continue', pane.server)
     this.record({ provider: pane.agent, terminalId: pane.terminalId, reason: 'api_error', result: 'retried', detail: `attempt ${attempt + 1}` })
     await this.save()
@@ -2341,7 +2398,7 @@ export class Rotator {
     }
     // Those reads took seconds too: pausing, or the service's switch, meanwhile stops this as it
     // stops a hand-off. Nothing is typed.
-    if (!(await this.allowed(pane.agent))) {
+    if (!(await this.allowed(pane.agent, pane.server))) {
       this.deps.log(`${pane.agent} ${pane.terminalId}: automatic hand-off was paused or turned off meanwhile, not switching the model`)
       return 'handled'
     }
@@ -2485,7 +2542,8 @@ export class Rotator {
   async swap(pane: PaneInfo, reason: SwapReason, lines: string[], signal?: Signal): Promise<'busy' | void> {
     return this.withLock(pane.agent, async (): Promise<'busy' | void> => {
       // Anything could have changed while this waited for the lock.
-      if (reason !== 'manual' && !(await this.allowed(pane.agent))) return
+      if (reason === 'manual') await this.requireOrcaSetup(pane.server)
+      if (reason !== 'manual' && !(await this.allowed(pane.agent, pane.server))) return
       const config = await this.config()
       const advisory = reason === 'threshold' || reason === 'idle'
       // Advice never starts a session over: see `resumes`.
@@ -2639,7 +2697,7 @@ export class Rotator {
    *  otherwise expire unused. Advice, so every guard of an advisory move applies. */
   private async moveToExpiring(pane: PaneInfo, lines: readonly string[]): Promise<void> {
     await this.withLock(pane.agent, async () => {
-      if (!(await this.allowed(pane.agent))) return
+      if (!(await this.allowed(pane.agent, pane.server))) return
       const config = await this.config()
       if (!this.resumes(pane)) return
       const view = await this.accountsFor(pane.server)
@@ -2883,7 +2941,7 @@ export class Rotator {
    *  moves to the first healthy seat ahead of it in the chain. */
   async switchBack(pane: PaneInfo, lines: readonly string[]): Promise<void> {
     await this.withLock(pane.agent, async () => {
-      if (!(await this.allowed(pane.agent))) return
+      if (!(await this.allowed(pane.agent, pane.server))) return
       const config = await this.config()
       if (!config.switchBack) return
       // "At limit" never moves a running session back.
@@ -3227,6 +3285,7 @@ export class Rotator {
   async handoffNow(terminalId: string, keepText?: string): Promise<string | undefined> {
     const w = this.state.waiting.find((x) => x.terminalId === terminalId)
     if (!w) return 'This session is no longer waiting to hand off.'
+    await this.requireOrcaSetup(w.server ?? (await this.serverOfWorkspace(w.workspaceId)))
     if (keepText !== undefined && (!w.draftAt || w.unchecked)) return 'This session no longer waits for its unsent text.'
     if (this.state.paused) return 'Automatic hand-off is paused. Turn it on to hand off.'
     const config = await this.config()
@@ -3394,6 +3453,7 @@ export class Rotator {
      *  behind (`handoffNow`). Only exactly that text is: it is kept with the History entry. */
     keptText?: string
   ): Promise<string | undefined> {
+    if (!(await this.orcaSetupReady(pane.server))) return ORCA_SETUP.body
     let reselected = false
     const canResume = this.resumes(pane)
     // Codex and Antigravity: resumed by id when that works, with a summary hand-off when not.
@@ -3520,7 +3580,7 @@ export class Rotator {
           this.deps.log(`${pane.agent} ${pane.terminalId}: no longer waiting to hand off, not moving it`)
           return 'This session is no longer waiting to hand off.'
         }
-        if (!(await this.allowed(pane.agent))) {
+        if (!(await this.allowed(pane.agent, pane.server))) {
           this.deps.log(`${pane.agent} ${pane.terminalId}: automatic hand-off was paused or turned off meanwhile, not moving it`)
           if (closesUnasked) await this.waitAgain(pane, from, reason, signal?.model)
           return `${service}: automatic hand-off is paused or off.`
@@ -3579,7 +3639,7 @@ export class Rotator {
             prompt,
             pane.server,
             async () => {
-              if (reason !== 'manual' && !(await this.allowed(pane.agent))) return false
+              if (reason !== 'manual' && !(await this.allowed(pane.agent, pane.server))) return false
               return ended || (await this.turnState(pane)) === 'idle'
             },
             async () => {
@@ -3619,7 +3679,7 @@ export class Rotator {
             if (closesUnasked && !cancelled) await this.waitAgain(pane, from, reason, signal?.model)
             return afterWait === 'busy' ? BUSY : afterWait === 'unchecked' ? `${NOT_CHECKED}.` : CHANGING
           }
-          if (ready === 'aborted' || (reason !== 'manual' && !(await this.allowed(pane.agent)))) {
+          if (ready === 'aborted' || (reason !== 'manual' && !(await this.allowed(pane.agent, pane.server)))) {
             await this.abandonLaunch(newTerminal, pane.server)
             this.deps.log(`${pane.agent} ${pane.terminalId}: automatic hand-off was paused or turned off meanwhile, keeping the old pane open`)
             if (closesUnasked) await this.waitAgain(pane, from, reason, signal?.model)
@@ -3697,6 +3757,7 @@ export class Rotator {
             // (A resumed pane Orca does not list yet is typed into as before, once its box is known to be empty.)
             left = turn === 'busy' ? 'busy' : turn === 'unknown' ? 'unchecked' : await this.draftIn(resumed, [])
             if (left) this.deps.log(`${pane.agent} ${newTerminal}: ${left === 'busy' ? 'in the middle of a turn' : left === 'draft' ? 'unsent text in the input box' : 'could not check the pane'}, not typing the first message`)
+            else if (!(await this.orcaSetupReady(pane.server))) left = 'untyped'
             else {
               // The session is resumed on the new account whether or not the message gets through:
               // a send that fails must not turn the move into a failed one (below), which would set
@@ -4466,7 +4527,7 @@ export class Rotator {
           }
           if (pane.agent !== 'claude' || pane.server !== server || pane.sshHost) continue
           if (pane.sessionId && await this.turnState(pane) !== 'idle') continue
-          if (!(await this.allowed('claude'))) continue
+          if (!(await this.allowed('claude', server))) continue
           await this.inspect(pane, this.state.paused, false, { ...screen, signal })
         } catch (error) {
           this.deps.log(`Claude limit check for ${terminalId} failed: ${String((error as Error)?.message ?? error)}`)
@@ -4478,7 +4539,7 @@ export class Rotator {
   }
 
   private async reportUnverifiedClaudeLimit(terminalId: string, signal: Signal, server?: string): Promise<void> {
-    if (!this.isNew(terminalId, signal) || !(await this.allowed('claude'))) return
+    if (!this.isNew(terminalId, signal) || !(await this.allowed('claude', server))) return
     // A later read with a verified ID uses the session key, so this report does not suppress it.
     this.remember(terminalId, signal.fingerprint, signal.occurrences, signal.line)
     // Orca has no session id for the pane, so OAH cannot resume it on another account itself. The
@@ -4591,9 +4652,11 @@ export class Rotator {
         // selection for new sessions and the idle sweep from their turn.
         if (ready) await this.wake(w).catch((error) => this.deps.log(`look at waiting ${w.terminalId} failed: ${String((error as Error)?.message ?? error)}`))
       }
-      await this.sweepClaudeLimits(config)
-      await this.reselectForLaunches(config)
-      await this.sweepIdle(config)
+      if (await this.orcaSetupReady(this.server)) {
+        await this.sweepClaudeLimits(config)
+        await this.reselectForLaunches(config)
+        await this.sweepIdle(config)
+      }
     }
     // Passive (it lists, and at most says something once), so the panel's chats stay current
     // while paused too.
@@ -4680,12 +4743,13 @@ export class Rotator {
       if (!this.canChangeSelection(provider, config, now, server)) continue
       if (!(await this.launchPlan(provider, view, server, config, now))) continue
       await this.withLock(provider, async () => {
-        if (!(await this.allowed(provider))) return
+        if (!(await this.allowed(provider, server))) return
         // A move this waited behind may have changed the selection a moment ago.
         if (!this.canChangeSelection(provider, config, this.deps.now(), server)) return
         const fresh = await this.accountsFor(server, true)
         const from = fresh.active[provider]
         if (this.probation(provider, this.deps.now(), server)) return
+        if (!this.canChangeSelection(provider, config, this.deps.now(), server)) return
         // Only the selection moves, so a seat without numbers (and without strikes) is fine: at
         // worst one new session fails its first turn there, and the seat is struck.
         const plan = await this.launchPlan(provider, fresh, server, config, this.deps.now())
@@ -4796,7 +4860,7 @@ export class Rotator {
       const label = displayLabels(view.seats, provider).get(selected.key) ?? selected.label
       await this.deps.notify(
         'Auto Hand-off',
-        `${PROVIDER_NAME[provider]}: ${label} cannot be used for now, but the account is not changed while a ${PROVIDER_NAME[provider]} terminal session is in the middle of a turn (or waits on a question): Orca would restart it and its work would be lost. Chats go on once that turn ends.`
+        `${PROVIDER_NAME[provider]}: ${label} cannot be used for now, but the account is not changed while a ${PROVIDER_NAME[provider]} terminal session is in the middle of a turn (or waits on a question): Orca would restart it and its work would be lost. OAH will check again once that turn ends.`
       )
     }
     return null
@@ -4825,17 +4889,28 @@ export class Rotator {
     const selected = view.seats.find((s) => s.key === view.active[provider])
     const avoid = this.avoided(provider, view, server, config, now)
     const health = this.healthOn(server)
+    const assessment = selected && assess(selected, health[selected.key], this.recentOf(selected, server), config, now)
+    const out = assessment?.state === 'out'
+    const outChats = out && (forChats || (await this.chatsInUse(provider, server, now, true)) > 0)
+    const waitKey = scopedKey(server, provider)
+    if (selected && assessment?.over && outChats && (provider === 'claude' || provider === 'codex') && this.orcaSetup.get(server)?.ready) {
+      const prior = this.nativeChatWait.get(waitKey)
+      const since = prior?.seatKey === selected.key && prior.since <= now ? prior.since : now
+      this.nativeChatWait.set(waitKey, { seatKey: selected.key, since })
+      if (now - since < NATIVE_CHAT_SWITCH_GRACE_MS) return null
+    } else {
+      this.nativeChatWait.delete(waitKey)
+    }
     const back = preferredOver(chain, view.active[provider], health, config, now, 'launch', avoid)
     if (back) return { target: back, reason: 'switch_back', why: this.why('switch_back', selected, back, view, { selectionOnly: true }) }
-    if (!selected) return null
-    const assessment = assess(selected, health[selected.key], this.recentOf(selected, server), config, now)
+    if (!selected || !assessment) return null
     if (assessment.state === 'out' || assessment.state === 'low') {
-      const out = assessment.state === 'out'
       // Sessions between turns move by themselves, and take the selection with them. Only while
       // one is in the middle of a turn there (it cannot be moved) is the selection changed alone.
       // A chat follows the selection whatever it is doing, so one in use is reason enough too:
       // changing the selection before the limit is how a chat is handed off.
-      if (!forChats && !(await this.paneCounts(provider, view, server, true))[selected.key] && !(await this.chatsInUse(provider, server, now, out))) return null
+      const chatNeedsSelection = out ? outChats : forChats || (await this.chatsInUse(provider, server, now, false)) > 0
+      if (!chatNeedsSelection && !(await this.paneCounts(provider, view, server, true))[selected.key]) return null
       const context = config.strategy === 'smart' ? await this.smartContext(provider, view, server, now) : undefined
       // As for any move that is advice: a seat with known room, or, when the selected one cannot
       // work at all (at 100 %, or cooling down), one without numbers and without strikes.
@@ -4960,7 +5035,9 @@ export class Rotator {
       const service = PROVIDER_NAME[w.agent]
       // Cancelled, or carried out by another look at it, while this one waited for its turn.
       if (!this.state.waiting.includes(w)) return 'This session is no longer waiting to hand off.'
-      if (!(await this.allowed(w.agent))) return `${service}: automatic hand-off is paused or off.`
+      const setupServer = w.server ?? (await this.serverOfWorkspace(w.workspaceId))
+      if (!(await this.orcaSetupReady(setupServer))) return ORCA_SETUP.body
+      if (!(await this.allowed(w.agent, setupServer))) return `${service}: automatic hand-off is paused or off.`
       // The user went on in the parked pane, or the session already runs elsewhere: stop waiting.
       const listing = await this.deps.host.call('agents.list', { workspaceId: w.workspaceId }).catch(() => null)
       const agents: any[] = listing?.agents ?? []
@@ -5169,7 +5246,7 @@ export class Rotator {
     if (box === UNCHECKED || (await this.turnState(w)) === 'unknown') return `${NOT_CHECKED}.`
     // Those reads took seconds (live: a CLI process, and the accounts before it): pausing, or the
     // service's switch, meanwhile stops this as it stops a hand-off. The wait stays.
-    if (!(await this.allowed(w.agent))) {
+    if (!(await this.allowed(w.agent, server))) {
       this.deps.log(`${w.agent} ${w.terminalId}: automatic hand-off was paused or turned off meanwhile, not typing into it`)
       return `${service}: automatic hand-off is paused or off.`
     }
@@ -5257,10 +5334,12 @@ export class Rotator {
   }
 
   private async selectSeatOn(server: string | undefined, seatKey: string, chosen?: (provider: Provider) => Promise<void>): Promise<string> {
+    await this.requireOrcaSetup(server)
     const view = await this.accountsFor(server, true)
     const seat = view.seats.find((s) => s.key === seatKey)
     if (!seat) throw Object.assign(new Error(`Unknown account ${seatKey}`), { code: 'invalid_params' })
     return this.withLock(seat.provider, async () => {
+      await this.requireOrcaSetup(server)
       const from = view.active[seat.provider]
       if (from !== seat.key) {
         await this.selectOn(seat.provider, seat.accountId, server, this.restartLeftToOrca(await this.config(), seat.provider))
@@ -5283,6 +5362,7 @@ export class Rotator {
   async selectNext(provider: Provider): Promise<string> {
     const config = await this.config()
     const server = await this.focusedServer()
+    await this.requireOrcaSetup(server)
     const view = await this.accountsFor(server, true)
     const chain = buildChain(view.seats, provider, config)
     const next = pickNext(chain, view.active[provider], this.healthOn(server), config, this.deps.now(), { mode: 'manual' })
@@ -5311,6 +5391,7 @@ export class Rotator {
   ): Promise<{ message: string; switched: boolean; provider: Provider; draft?: { terminalId: string; text: string; queued?: boolean } }> {
     const config = await this.config()
     const server = await this.focusedServer()
+    await this.requireOrcaSetup(server)
     const view = await this.accountsFor(server, true)
     const seat = view.seats.find((s) => s.key === seatKey)
     if (!seat) throw Object.assign(new Error(`Unknown account ${seatKey}`), { code: 'invalid_params' })
@@ -5390,6 +5471,7 @@ export class Rotator {
     config: Config,
     agreed: (terminalId: string, text: string) => boolean
   ): Promise<{ moved: 'busy' | 'draft' | 'unchecked' | 'cooling' | HistoryEntry | null; notMoved?: string }> {
+    await this.requireOrcaSetup(pane.server)
     const fresh = await this.accountsFor(pane.server)
     const at = this.locate(pane.terminalId, pane.agent, fresh)
     const target = fresh.seats.find((s) => s.key === seatKey)
@@ -5479,6 +5561,7 @@ export class Rotator {
     if (!place) return `${name}: Orca could not be asked where this session runs; it was not handed off`
     if (place.sshHost) return `${name}: this session runs on SSH target ${place.sshHost}; Orca manages no accounts there`
     const server = place.server
+    await this.requireOrcaSetup(server)
     const pane: PaneInfo = { terminalId: row.terminalId, workspaceId: context.workspaceId, agent: providerOf(row.agent)! }
     if (row.agent !== pane.agent) pane.agentId = row.agent
     if (row.sessionId) pane.sessionId = row.sessionId
@@ -5599,6 +5682,7 @@ export class Rotator {
     const service = PROVIDER_NAME[w.agent]
     if (!w.fromSeat) return `${service}: the account this session ran on is not known, so it cannot wait for it.`
     const server = w.server ?? (await this.serverOfWorkspace(w.workspaceId))
+    await this.requireOrcaSetup(server)
     return this.withLock(w.agent, async () => {
       // Handed off, or ended, while this waited for its turn.
       if (!this.state.waiting.includes(w)) return 'This session is no longer waiting to hand off.'
@@ -5786,10 +5870,13 @@ export class Rotator {
       history: this.shownHistory(now),
       services: { ...this.services }
     }
-    if (this.held) snap.held = this.held
+    if (this.deps.cli.orcaSwitchesChatsAtLimit && !this.orcaSetup.get(this.server)?.ready) {
+      snap.held = 'orca-account-switching'
+      snap.services = allServices(false)
+    } else if (this.held) snap.held = this.held
     if (this.mode) snap.mode = this.mode
     if (this.chosenConfig) snap.activeTerminal = this.chosenConfig.activeTerminal
-    if (this.lowOnScreen) snap.lowOnScreen = { ...this.lowOnScreen }
+    if (this.lowOnScreen && snap.held !== 'orca-account-switching') snap.lowOnScreen = { ...this.lowOnScreen }
     if (this.atLimitOnly) snap.atLimitOnly = true
     else if (this.chosenConfig && this.userHere(this.chosenConfig)) snap.userHere = true
     // Custom order: the panel lists each service's accounts in that order, with arrows.

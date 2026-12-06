@@ -3,8 +3,8 @@
   "id": "oah",
   "publisher": "oah8-leh",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.13.1",
-  "description": "Automatic account switching for Orca agents. When a Claude, Codex or Antigravity account hits a limit, or runs low while you are away, OAH hands the session off to your next account and continues the work.",
+  "version": "0.14.0",
+  "description": "Terminal hand-offs and early account switching for Claude, Codex and Antigravity. Orca handles confirmed Claude and Codex chat limits first. OAH requires Orca's account-switching experiment and automatic switching opt-in.",
   "author": {
     "name": "ngoohebi",
     "url": "https://github.com/ngoohebi"
@@ -21,7 +21,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.13.1",
+        "title": "OAH (Orca Auto Hand-off) v0.14.0",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"

@@ -105,6 +105,7 @@ function world(options: {
   /** The chats `orca agent list` reports (read on every list, so a test can change it); a throw
    *  is the listing failing. Without it the CLI cannot list chats. */
   chats?: ChatInfo[] | (() => ChatInfo[])
+  orcaSwitchesChatsAtLimit?: Cli['orcaSwitchesChatsAtLimit']
   /** The agents in terminals `orca agent list` reports (`kind: "terminal"`), read on every list. */
   terminalAgents?: () => { agent: string; state: string; hostId?: string }[]
   /** What the daemon finds of a Claude session Orca has no id for (session-lookup.ts). */
@@ -231,6 +232,7 @@ function world(options: {
         return typeof options.chats === 'function' ? options.chats() : options.chats!
       }
     } : {}),
+    orcaSwitchesChatsAtLimit: options.orcaSwitchesChatsAtLimit,
     ...(options.terminalAgents ? { terminalAgents: async () => options.terminalAgents!() } : {}),
     ...(options.claudeTerminals ? {
       claudeTerminals: async () => options.claudeTerminals!.map((terminalId) => ({ terminalId, workspaceId: 'w1' })),
@@ -3557,7 +3559,11 @@ test('Chats: a chat in use is reason enough to change the selection before the l
   // No terminal session is mid-turn (t1 is between turns), but a Claude chat is working: it
   // follows the selection, so the selection moves while the account is only Low.
   const chats: ChatInfo[] = [{ sessionId: 'chat-1', agent: 'claude', state: 'working', updatedAt: 1_000_000 }]
-  const w = calm({ session: 97, weekly: 40 }, { panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1', stateStartedAt: 1_000_000 }], chats: () => chats })
+  const w = calm({ session: 97, weekly: 40 }, {
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1', stateStartedAt: 1_000_000 }],
+    chats,
+    orcaSwitchesChatsAtLimit: async () => true
+  })
   const worker = await w.mount()
   await w.rotator.tick()
   assert.deepEqual(selects(w), ['select claude c2'])
@@ -3568,6 +3574,104 @@ test('Chats: a chat in use is reason enough to change the selection before the l
   const state = stored(w)
   assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), reason: 'threshold', result: 'selected', from: 'claude:c1', to: 'claude:c2' })
   assert.match(lastNote(w), /New sessions start on two@example\.test, and chats use it from their next message; Orca itself continues a chat that stopped at a limit\./)
+  await worker.deactivate()
+})
+
+test('Chats: Orca gets the first chance at Claude and Codex limits, even with a busy terminal', async () => {
+  const w = calm({ session: 100, weekly: 40 }, {
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'working', sessionId: 's1' }],
+    chats: ['claude', 'codex'].map((agent) => ({ sessionId: `chat-${agent}`, agent, state: 'done', updatedAt: 1_000_000 })),
+    settings: { timing: 'at-limit', pick: 'my-order', chain: 'claude:c2, claude:c1' },
+    orcaSwitchesChatsAtLimit: async () => true
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), [])
+  w.advance(30_000)
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), ['select claude c2', 'select codex system'])
+  await worker.deactivate()
+})
+
+test('Orca setup blocks automatic terminal hand-offs and manual selections until verified', async () => {
+  let setup: 'off' | 'offline' | 'on' = 'offline'
+  const w = calm({ session: 100, weekly: 40 }, {
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    orcaSwitchesChatsAtLimit: async () => {
+      if (setup === 'offline') throw new Error('settings unavailable')
+      return setup === 'on'
+    }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), [])
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  assert.deepEqual(w.typed, [])
+  assert.equal(w.rotator.snapshot().held, 'orca-account-switching')
+  setup = 'off'
+  await w.rotator.accounts(true)
+  await assert.rejects(w.rotator.selectNext('claude'), /OAH unlocks after it verifies both settings/)
+  await assert.rejects(w.rotator.forceTo('claude:c2'), /OAH unlocks after it verifies both settings/)
+  setup = 'on'
+  await w.rotator.accounts(true)
+  assert.equal(w.rotator.snapshot().held, undefined)
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select claude c2'])
+  await worker.deactivate()
+})
+
+test('Chats: observing an Orca switch starts the OAH switch cooldown', async () => {
+  let orcaSelected = false
+  const w = calm({ session: 100, weekly: 40 }, {
+    panes: [], tails: {}, state: {},
+    chats: [{ sessionId: 'chat-1', agent: 'claude', state: 'done', updatedAt: 1_000_000 }],
+    settings: { timing: 'at-limit', pick: 'my-order', chain: 'claude:c2, claude:c3, claude:c1' },
+    orcaSwitchesChatsAtLimit: async () => true,
+    accounts: (list) => {
+      if (orcaSelected) list.claude.activeAccountId = 'c3'
+      return list
+    }
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), [])
+  orcaSelected = true
+  w.advance(10_000)
+  await w.rotator.accounts(true)
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), [])
+  assert.equal(stored(w).lastAutoSwitchAt?.claude, 1_010_000)
+  await worker.deactivate()
+})
+
+test('Chats: Orca opt-in still allows OAH terminal limit hand-offs', async () => {
+  const w = calm({ session: 100, weekly: 40 }, {
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    chats: [{ sessionId: 'chat-1', agent: 'claude', state: 'done', updatedAt: 1_000_000 }],
+    orcaSwitchesChatsAtLimit: async () => true
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select claude c2'])
+  assert.equal(w.host.callsOf('agent.resume').length, 1)
+  await worker.deactivate()
+})
+
+test('Chats: Orca opt-in leaves Antigravity limit switching with OAH', async () => {
+  const w = calm({ session: 15, weekly: 40 }, {
+    panes: [], tails: {}, state: {},
+    chats: [{ sessionId: 'chat-a', agent: 'antigravity', state: 'done', updatedAt: 1_000_000 }],
+    accounts: (list) => ({
+      ...list,
+      antigravity: antigravityAccounts('agy-1').antigravity,
+      rateLimits: { ...list.rateLimits, antigravity: { status: 'ok', session: { usedPercent: 100, resetsAt: 2_000_000 } } }
+    }),
+    orcaSwitchesChatsAtLimit: async () => true
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), ['select antigravity agy-2'])
   await worker.deactivate()
 })
 
@@ -4834,6 +4938,8 @@ function twoServers(options: {
   /** Terminals in the active tab of each workspace. */
   activeTerminals?: string[]
   claudeResume?: Deps['claudeResume']
+  chats?: Cli['chats']
+  orcaSwitchesChatsAtLimit?: Cli['orcaSwitchesChatsAtLimit']
 }) {
   let clock = 1_000_000
   let focused: 'w-local' | 'w-remote' = 'w-local'
@@ -4843,6 +4949,8 @@ function twoServers(options: {
   const panes = [...options.panes]
   const cliCalls: string[] = []
   const cli: Cli = {
+    chats: options.chats,
+    orcaSwitchesChatsAtLimit: options.orcaSwitchesChatsAtLimit,
     async listAccounts(server) {
       cliCalls.push(server ? `list@${server}` : 'list')
       await options.onList?.(server)
@@ -4985,6 +5093,29 @@ test('per server: a Claude limit with no session id on a paired server is not lo
   const notes = w.host.callsOf('notifications.show').map(shownNote)
   assert.ok(notes.some((n) => /session ID unavailable/.test(n)), notes.join('\n'))
   assert.ok(!notes.some((n) => n.includes('claude --resume')), notes.join('\n'))
+  await worker.deactivate()
+})
+
+test('Chats: the Orca opt-in is read from the paired host running the chat', async () => {
+  const hosts: (string | undefined)[] = []
+  const w = twoServers({
+    panes: [], tails: {}, localUsage: { session: 100, weekly: 40 },
+    chats: async (server) => [{ sessionId: 'chat-1', agent: 'claude', state: 'done', updatedAt: 1_000_000, hostId: server ? `runtime:${server}` : 'local' }],
+    orcaSwitchesChatsAtLimit: async (server) => {
+      hosts.push(server)
+      return server === 'remote-box'
+    }
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), [])
+  assert.equal(w.rotator.snapshot().held, 'orca-account-switching')
+  w.focus('w-remote')
+  await w.rotator.refreshFocus()
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), [])
+  assert.equal(w.rotator.snapshot().held, undefined)
+  assert.ok(hosts.includes('remote-box'))
   await worker.deactivate()
 })
 

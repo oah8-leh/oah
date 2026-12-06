@@ -13,10 +13,12 @@ export const PROVIDER_NAME: Record<Provider, string> = {
   antigravity: 'Antigravity'
 }
 
-/** Why nothing is handed off automatically although no service was turned off (`Config.held`), as
- *  the panel's callout says it. Both end by themselves: the worker asks Orca again at every tick
- *  and settings change. */
+/** Why hand-offs are held, as shown in the panel's callout. */
 export const HELD_WORDS: Record<Held, { title: string; body: string }> = {
+  'orca-account-switching': {
+    title: 'Orca account switching setup required',
+    body: 'On the Orca host for this workspace, enable Account order and auto-switching in Settings → Experimental. Then turn on Switch accounts automatically in Settings → Accounts and confirm. OAH unlocks after it verifies both settings.'
+  },
   settings: {
     title: "Auto Hand-off is waiting for Orca's settings",
     body: 'Orca could not be asked for your settings yet, so nothing is handed off or resumed automatically. It tries again by itself. Early hand off still works.'

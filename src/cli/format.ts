@@ -1,5 +1,5 @@
 // Human-readable output formatters and account resolution for the `oah` CLI.
-import { accountGroups, PROVIDER_NAME } from '../core/labels.ts'
+import { accountGroups, HELD_WORDS, PROVIDER_NAME } from '../core/labels.ts'
 import { modelBuckets } from '../core/models.ts'
 import type { HistoryEntry, Snapshot } from '../core/types.ts'
 import type { DaemonPing } from './client.ts'
@@ -24,6 +24,7 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
   const timing = snap.atLimitOnly ? 'At limit' : 'Early when away'
   const header = `OAH ${version} · ${snap.paused ? 'Paused' : `${mode} · ${timing}`}${snap.held ? ' · held' : ''}`
   out.push(header)
+  if (snap.held === 'orca-account-switching') out.push('', HELD_WORDS[snap.held].body)
 
   const groups = accountGroups(snap, now)
 

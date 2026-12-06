@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OAH (Orca Auto Hand-off) v0.13.1</title>
-<meta name="description" content="Automatic account switching for Orca agents. When a Claude, Codex or Antigravity account hits a limit or runs low while you are away, OAH hands the session off to your next account and keeps working.">
-<meta property="og:title" content="OAH (Orca Auto Hand-off) v0.13.1">
-<meta property="og:description" content="Hit a rate limit? Auto-switch to your next account and keep working. Exact resume for Claude, Codex and Antigravity, direct live quota, quiet 4-tab Orca panel with built-in updates, fail-closed session safety, and optional CLI.">
+<title>OAH (Orca Auto Hand-off) v0.14.0</title>
+<meta name="description" content="OAH adds terminal hand-offs and early account switching for Claude, Codex and Antigravity. Requires Orca's account-switching experiment and automatic switching opt-in.">
+<meta property="og:title" content="OAH (Orca Auto Hand-off) v0.14.0">
+<meta property="og:description" content="OAH adds terminal hand-offs and early account switching for Claude, Codex and Antigravity. Requires Orca's account-switching experiment and automatic switching opt-in.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://oah8-leh.github.io/oah/">
 <meta name="theme-color" content="#0f1115">
@@ -171,7 +171,7 @@ footer a{color:var(--fg-2)}
   <div class="wrap">
     <a class="brand" href="#top">
       <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14" fill="var(--accent)"/><path d="M9 19a7 7 0 1 1 14 0" stroke="var(--accent-fg)" stroke-width="3" fill="none" stroke-linecap="round"/><path d="M16 19l5-6" stroke="var(--accent-fg)" stroke-width="3" stroke-linecap="round"/></svg>
-      OAH (Orca Auto Hand-off) <small>v0.13.1</small>
+      OAH (Orca Auto Hand-off) <small>v0.14.0</small>
     </a>
     <ul>
       <li><a href="#how">How it works</a></li>
@@ -197,11 +197,10 @@ footer a{color:var(--fg-2)}
   <div class="wrap">
     <div>
       <div class="eyebrow">Orca Plugin · Claude, Codex, Antigravity</div>
-      <h1>Hit a rate limit? <span>Auto-switch to your next account.</span></h1>
-      <p class="lede"><b>OAH (Orca Auto Hand-off)</b> pools your Orca-managed accounts per service and hands off sessions automatically when an account hits a limit or runs low while you are away. Claude resumes as the exact same session with your unsent text intact; Codex and Antigravity resume the same session by its ID, with a structured summary as fallback.</p>
+      <h1>Terminal hand-offs and <span>early account switching.</span></h1>
+      <p class="lede"><b>OAH (Orca Auto Hand-off)</b> uses your saved Claude, Codex and Antigravity accounts to hand off terminal sessions and switch before quota runs out. Orca handles confirmed Claude and Codex chat limits first. Enable both Orca account-switching settings to use OAH.</p>
       <div class="badges">
-        <span class="badge">v<b>0.13.1</b></span>
-        <span class="badge">Orca <b>≥ 1.4.261</b></span>
+        <span class="badge">v<b>0.14.0</b></span>
         <span class="badge"><b>Live quota</b> on by default</span>
         <span class="badge">Never crosses <b>services</b></span>
         <span class="badge"><b>MIT</b> license</span>
@@ -214,7 +213,7 @@ footer a{color:var(--fg-2)}
     </div>
 
     <div class="panel" aria-label="The quiet 4-tab OAH panel">
-      <div class="row" style="margin-bottom:6px"><strong>OAH (Orca Auto Hand-off) v0.13.1</strong><span class="toggle"></span></div>
+      <div class="row" style="margin-bottom:6px"><strong>OAH (Orca Auto Hand-off) v0.14.0</strong><span class="toggle"></span></div>
       <div class="row"><span class="state">Early hand-offs on</span><span style="color:var(--fg-3);font-size:.75rem">just now ↻</span></div>
       <div class="tabs"><b>Accounts</b><span>History</span><span>Settings</span><span>Update</span></div>
       <div class="svc">
@@ -258,8 +257,8 @@ footer a{color:var(--fg-2)}
   <div class="wrap">
     <div class="sec-head">
       <div class="eyebrow">How it works</div>
-      <h2>Smart forecasting, zero babysitting</h2>
-      <p class="lede">Out of the box OAH runs <b>Auto · Early when away</b>. While you are at Orca, sessions move only at a real limit, and then at once: a session at a limit is handed off right away whenever another account has room, also when its own account resets in a few minutes; once you step away for 10 minutes, Claude sessions hand off shortly before running out so work never stalls mid-turn.</p>
+      <h2>How OAH and Orca handle limits</h2>
+      <p class="lede">OAH handles terminal hand-offs for Claude, Codex and Antigravity and can switch accounts early when quota runs low. For an exhausted account with a recent Claude or Codex chat, OAH gives Orca 30 seconds to handle a confirmed chat limit using its saved account order. If the account still needs to switch, OAH can choose another account.</p>
     </div>
     <div class="grid g3">
       <div class="tile">
@@ -376,8 +375,8 @@ footer a{color:var(--fg-2)}
   <div class="wrap">
     <div class="sec-head">
       <div class="eyebrow">Install</div>
-      <h2>Ready in under a minute</h2>
-      <p class="lede">Requires Orca <b>≥ 1.4.261</b> and at least two saved accounts for a service.</p>
+      <h2>Set up OAH in Orca</h2>
+      <p class="lede">Use an Orca build with automatic account switching and at least two saved accounts for a service.</p>
     </div>
     <ol>
       <li>
@@ -394,7 +393,12 @@ orca plugin install oah8-leh/oah --approve ap1-…</code></pre>
       </li>
       <li>
         <div>
-          <p><b>Open the OAH panel:</b> Click the gauge icon in Orca's right sidebar. Everything works immediately with <b>Auto · Early when away</b>, <b>Live quota</b> on, and the <b>Claude status line</b> on — no extra setup needed.</p>
+          <p><b>Enable both Orca settings.</b> On each host you use with OAH, enable <b>Account order and auto-switching</b> under <b>Settings → Experimental</b>. Then turn on <b>Switch accounts automatically</b> under <b>Settings → Accounts</b> and confirm. OAH account switching and hand-offs are available once both settings are verified.</p>
+        </div>
+      </li>
+      <li>
+        <div>
+          <p><b>Open the OAH panel.</b> Click the gauge icon in Orca's right sidebar. The panel and <code>oah status</code> show the setup steps until the host confirms both settings.</p>
         </div>
       </li>
     </ol>
@@ -441,7 +445,7 @@ orca plugin install . --json            # install from a local checkout (approve
 
 <footer>
   <div class="wrap">
-    <span>OAH v0.13.1 · MIT license · by <a href="https://github.com/ngoohebi">ngoohebi</a></span>
+    <span>OAH v0.14.0 · MIT license · by <a href="https://github.com/ngoohebi">ngoohebi</a></span>
     <a href="https://github.com/oah8-leh/oah">Source on GitHub</a>
     <a href="https://github.com/oah8-leh/oah/issues">Issues</a>
   </div>

@@ -714,7 +714,7 @@ export class OahDaemon {
         const terminalId = typeof p.terminalId === 'string' ? p.terminalId : ''
         const workspaceId = typeof p.workspaceId === 'string' ? p.workspaceId : undefined
         if (agent && terminalId) this.rotator.noteLaunch(agent, terminalId, workspaceId)
-        return { ok: true }
+        return { ok: true, setupReady: await this.rotator.launchSetupReady(workspaceId) }
       }
       case 'event.presence': {
         this.rotator.notePresence()
