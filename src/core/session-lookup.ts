@@ -135,6 +135,22 @@ function paneProcess(all: readonly ClaudeProcess[], terminalId: string): ClaudeP
   return mine.length === 1 ? mine[0]! : null
 }
 
+/** The login metadata for this pane's running Claude process. No token or credential file
+ *  is needed. Re-read on each check because /login can replace it without replacing the pane. */
+export async function readClaudeLogin(
+  terminalId: string,
+  read: (path: string) => string | null,
+  sys: ProcessSystem = nodeProcessSystem()
+): Promise<string | undefined> {
+  if (!TERMINAL_HANDLE.test(terminalId)) return undefined
+  const all = await sys.processes()
+  const pane = paneProcess(claudeProcesses(all, sys.home), terminalId)
+  if (!pane) return undefined
+  const path = pane.configDir === join(sys.home, '.claude') ? join(sys.home, '.claude.json') : join(pane.configDir, '.claude.json')
+  const email = JSON.parse(read(path) ?? 'null')?.oauthAccount?.emailAddress
+  return typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : undefined
+}
+
 /** The session of the pane's `claude` process: the newest transcript in its folder written since
  *  it started, leaving out `claude -p` runs. null when another `claude` (another pane's, or one
  *  this session started) on the same config dir runs in the same folder: their transcripts share

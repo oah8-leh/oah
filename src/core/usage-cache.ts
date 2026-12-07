@@ -167,8 +167,9 @@ function kept(w: UsageWindow): UsageWindow {
  * the model buckets (only Orca reports them) and marks the entry `origin: 'pane'`. A reading no newer
  * than what is remembered is ignored. Returns whether the cache changed.
  */
-export function observeLive(cache: UsageCache, seatKey: string, reading: LiveReading, now: number): boolean {
-  const prev = cache.seats[seatKey]
+export function observeLive(cache: UsageCache, seatKey: string, reading: LiveReading, now: number, scope?: string): boolean {
+  const key = cacheKey(scope, seatKey)
+  const prev = cache.seats[key]
   if (prev && reading.asOf <= prev.asOf) return false
   const entry: CachedSeat = { asOf: reading.asOf, sig: prev?.sig ?? '', origin: 'pane' }
   const session = merged(prev?.session, reading.session, now)
@@ -176,7 +177,7 @@ export function observeLive(cache: UsageCache, seatKey: string, reading: LiveRea
   if (session) entry.session = session
   if (weekly) entry.weekly = weekly
   if (prev) keepBuckets(entry, prev)
-  cache.seats[seatKey] = entry
+  cache.seats[key] = entry
   return true
 }
 

@@ -131,10 +131,18 @@ export function sampleOf(seat: Pick<Seat, 'usage'>, now: number): Sample | null 
  * reset time changes (or its usage falls), that window's earlier samples are dropped. Keeps the
  * last 48 samples and 14 daily weekly levels. Returns whether the history changed.
  */
-export function addSample(history: UsageSamples, seat: Pick<Seat, 'key' | 'usage'>, now: number): boolean {
+function sampleKey(scope: string | undefined, seatKey: string): string {
+  return scope ? `${scope}|${seatKey}` : seatKey
+}
+
+function sampleInScope(scope: string | undefined, key: string): boolean {
+  return scope ? key.startsWith(`${scope}|`) : !key.includes('|')
+}
+
+export function addSample(history: UsageSamples, seat: Pick<Seat, 'key' | 'usage'>, now: number, scope?: string): boolean {
   const sample = sampleOf(seat, now)
   if (!sample) return false
-  const entry = (history.seats[seat.key] ??= { recent: [], daily: [] })
+  const entry = (history.seats[sampleKey(scope, seat.key)] ??= { recent: [], daily: [] })
   const last = entry.recent[entry.recent.length - 1]
   if (last) {
     if (sample.t <= last.t) return false
@@ -170,16 +178,33 @@ export function addSample(history: UsageSamples, seat: Pick<Seat, 'key' | 'usage
   return true
 }
 
-/** Forgets accounts that are no longer listed. Returns whether any went. */
-export function pruneSamples(history: UsageSamples, listed: Iterable<string>): boolean {
-  const keep = new Set(listed)
+/** Forgets accounts that are no longer listed in `scope` (local when omitted). Returns whether any went. */
+export function pruneSamples(history: UsageSamples, listed: Iterable<string>, scope?: string): boolean {
+  const keep = new Set(Array.from(listed, (k) => sampleKey(scope, k)))
   let changed = false
   for (const key of Object.keys(history.seats)) {
-    if (keep.has(key)) continue
+    if (!sampleInScope(scope, key) || keep.has(key)) continue
     delete history.seats[key]
     changed = true
   }
   return changed
+}
+
+/** Extracts the samples map for a single `scope` (re-keyed by bare `seat.key` for `smart.ts`). */
+export function samplesForScope(history: UsageSamples, scope?: string): Record<string, SeatSamples> {
+  if (!scope) {
+    const out: Record<string, SeatSamples> = {}
+    for (const [key, value] of Object.entries(history.seats)) {
+      if (!key.includes('|')) out[key] = value
+    }
+    return out
+  }
+  const prefix = `${scope}|`
+  const out: Record<string, SeatSamples> = {}
+  for (const [key, value] of Object.entries(history.seats)) {
+    if (key.startsWith(prefix)) out[key.slice(prefix.length)] = value
+  }
+  return out
 }
 
 /**

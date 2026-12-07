@@ -3,8 +3,8 @@
   "id": "oah",
   "publisher": "oah8-leh",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.14.0",
-  "description": "Terminal hand-offs and early account switching for Claude, Codex and Antigravity. Orca handles confirmed Claude and Codex chat limits first. OAH requires Orca's account-switching experiment and automatic switching opt-in.",
+  "version": "0.15.0",
+  "description": "Terminal hand-offs and early account switching for Claude, Codex and Antigravity. Orca handles confirmed chat limits first. OAH requires Orca's Switch accounts automatically setting in Settings → AI Provider Accounts.",
   "author": {
     "name": "ngoohebi",
     "url": "https://github.com/ngoohebi"
@@ -21,7 +21,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.14.0",
+        "title": "OAH (Orca Auto Hand-off) v0.15.0",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"

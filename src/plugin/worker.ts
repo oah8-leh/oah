@@ -301,8 +301,10 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
   orca.hooks.on('agent.launch.before', async (event, next) => {
     const params = (event ?? {}) as Record<string, unknown>
     if (existsSync(sockPath)) {
-      const reply = await client.call<{ setupReady?: boolean }>('event.launchBefore', params, 1200).catch(() => undefined)
-      if (!reply?.setupReady) return
+      const reply = await client
+        .call<{ setupReady?: boolean; isLocal?: boolean; isSsh?: boolean }>('event.launchBefore', params, 1200)
+        .catch(() => undefined)
+      if (!reply?.setupReady || reply.isSsh || reply.isLocal === false) return
     } else {
       void rpc('event.launchBefore', params).catch(() => undefined)
       return
@@ -351,6 +353,7 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
   // Relay account pool and daemon controls to oahd.
   orca.panels.handle('rotator.snapshot', (input) => rpc('snapshot', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.pause', (input) => rpc('pause', (input ?? {}) as Record<string, unknown>))
+  orca.panels.handle('rotator.setServerPaused', (input) => rpc('setServerPaused', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.setService', (input) => rpc('setService', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.settings', (input) => rpc('settings', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.moveSeat', async (input) => {

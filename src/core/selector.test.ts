@@ -1,11 +1,17 @@
 import { assert, test } from 'orca/testing'
 import { parseAccounts } from './accounts.ts'
-import { activeTerminalsIn, chatsOf, conversationOf, shownTerminalsIn, terminalAgentsOf } from './cli.ts'
+import { activeTerminalsIn, chatsOf, conversationOf, shownTerminalsIn, terminalAgentsOf, worktreeSelector } from './cli.ts'
 import { accountList } from '../fixtures'
 import { blindCooldownMs, buildChain, earliestReset, enoughGap, heldOut, heldOutKey, heldOutList, pickNext, preferredOver, strikesOf, tier } from './selector.ts'
 import { DEFAULT_CONFIG, SMART_CONFIG, type Config, type Seat, type SeatHealth } from './types.ts'
 
 const NOW = 1_000_000
+
+test('focus lookups preserve workspace selectors from the Orca bridge', () => {
+  assert.equal(worktreeSelector('identity:wt2:local:workspace'), 'identity:wt2:local:workspace')
+  assert.equal(worktreeSelector('folder:workspace'), 'folder:workspace')
+  assert.equal(worktreeSelector('repo::/workspace'), 'id:repo::/workspace')
+})
 const cfg = (over: Partial<Config> = {}): Config => ({ ...DEFAULT_CONFIG, ...over })
 
 test('parses seats, dedupes the system login, maps usage', () => {

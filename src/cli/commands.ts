@@ -19,7 +19,7 @@ function parseArgs(argv: readonly string[]): { words: string[]; flags: Record<st
     const a = argv[i]!
     if (a === '--json' || a === '--force' || a === '-h' || a === '--help') {
       flags[a === '-h' ? 'help' : a.replace(/^--/, '')] = true
-    } else if (a === '--limit' || a === '--port' || a === '--priority' || a === '--session' || a === '--terminal' || a === '--workspace' || a === '--cwd' || a === '--error') {
+    } else if (a === '--limit' || a === '--port' || a === '--priority' || a === '--session' || a === '--terminal' || a === '--workspace' || a === '--cwd' || a === '--error' || a === '--server') {
       flags[a.slice(2)] = argv[++i] ?? ''
     } else {
       words.push(a)
@@ -102,12 +102,14 @@ export async function runCli(
 
     // All other commands talk to `oahd` (auto-starting it by default).
     if (opts.autoStart !== false) await client.ensureDaemon()
-    const snap = () => client.call<Snapshot>('snapshot', {})
+    const serverFlag = typeof flags.server === 'string' ? flags.server : undefined
+    const serverParam = serverFlag !== undefined ? { server: serverFlag === 'local' ? '' : serverFlag } : {}
+    const snap = () => client.call<Snapshot>('snapshot', serverParam)
 
     switch (cmd) {
       case 'status':
       case 'refresh': {
-        const data = await client.call<Snapshot>('snapshot', cmd === 'refresh' ? { refresh: true } : {})
+        const data = await client.call<Snapshot>('snapshot', { ...(cmd === 'refresh' ? { refresh: true } : {}), ...serverParam })
         return ok(formatStatus(data, VERSION, opts.now?.()), data)
       }
       case 'history': {
@@ -116,10 +118,12 @@ export async function runCli(
         return ok(formatHistory(data), data)
       }
       case 'use': {
-        const seat = resolveSeat(await snap(), words[1])
-        let res = await client.call<{ message: string; draft?: { terminalId: string; text: string } }>('switchTo', { seatKey: seat.key }, 120_000)
+        const s = await snap()
+        const seat = resolveSeat(s, words[1])
+        const target = { server: s.server ?? '' }
+        let res = await client.call<{ message: string; draft?: { terminalId: string; text: string } }>('switchTo', { seatKey: seat.key, ...target }, 120_000)
         if (res.draft && flags.force) {
-          res = await client.call('switchTo', { seatKey: seat.key, acceptDraft: true, draft: res.draft }, 120_000)
+          res = await client.call('switchTo', { seatKey: seat.key, ...target, acceptDraft: true, draft: res.draft }, 120_000)
         }
         const extra = res.draft ? '\nRun again with --force to hand it off anyway; that text will be lost.' : ''
         return ok(`${res.message}${extra}`, res)
@@ -136,6 +140,10 @@ export async function runCli(
       case 'pause':
       case 'resume': {
         const paused = cmd === 'pause'
+        if (serverFlag && serverFlag !== 'local') {
+          const res = await client.call<{ disabledServers: string[] }>('setServerPaused', { server: serverFlag, paused })
+          return ok(`Automatic hand-off on ${serverFlag} ${paused ? 'paused' : 'resumed'}`, res)
+        }
         const res = await client.call<{ paused: boolean }>('pause', { paused })
         return ok(`Automatic hand-off ${paused ? 'paused' : 'resumed'}`, res)
       }
@@ -147,8 +155,9 @@ export async function runCli(
         return ok(`${provider}: automatic hand-off ${enabled ? 'on' : 'off'}`, res)
       }
       case 'clear': {
-        const seat = resolveSeat(await snap(), words[1])
-        await client.call('clearCooldown', { seatKey: seat.key })
+        const s = await snap()
+        const seat = resolveSeat(s, words[1])
+        await client.call('clearCooldown', { seatKey: seat.key, server: s.server ?? '' })
         return ok(`${seat.label}: cooldown cleared`, { seatKey: seat.key, cleared: true })
       }
       case 'hold':
@@ -158,14 +167,15 @@ export async function runCli(
         if (!words[1]) throw new Error(`Usage: oah ${cmd} <account>`)
         // An account Orca no longer lists can still be put back, by the key it is stored under
         // (`heldOut` in config.json): otherwise it would stay in the list for good.
+        const s = await snap()
         let seat: { key: string; label: string }
         try {
-          seat = resolveSeat(await snap(), words[1])
+          seat = resolveSeat(s, words[1])
         } catch (error) {
           if (held) throw error
           seat = { key: words[1], label: words[1] }
         }
-        const res = await client.call<{ heldOut: string[] }>('hold', { seatKey: seat.key, held })
+        const res = await client.call<{ heldOut: string[] }>('hold', { seatKey: seat.key, held, server: s.server ?? '' })
         const text = held
           ? `${seat.label}: held out. Automatic hand-offs skip it; \`oah use ${seat.label}\` still works.`
           : `${seat.label}: back in rotation.`
@@ -174,14 +184,16 @@ export async function runCli(
       case 'order': {
         const dir = words[1]
         if (dir !== 'up' && dir !== 'down') throw new Error('Usage: oah order up|down <account>')
-        const seat = resolveSeat(await snap(), words[2])
-        await client.call('moveSeat', { seatKey: seat.key, by: dir === 'up' ? -1 : 1 })
+        const s = await snap()
+        const seat = resolveSeat(s, words[2])
+        await client.call('moveSeat', { seatKey: seat.key, by: dir === 'up' ? -1 : 1, server: s.server ?? '' })
         return ok(`${seat.label} moved ${dir} in custom order`, { seatKey: seat.key, direction: dir })
       }
       case 'up':
       case 'down': {
-        const seat = resolveSeat(await snap(), words[1])
-        await client.call('moveSeat', { seatKey: seat.key, by: cmd === 'up' ? -1 : 1 })
+        const s = await snap()
+        const seat = resolveSeat(s, words[1])
+        await client.call('moveSeat', { seatKey: seat.key, by: cmd === 'up' ? -1 : 1, server: s.server ?? '' })
         return ok(`${seat.label} moved ${cmd} in custom order`, { seatKey: seat.key, direction: cmd })
       }
       case 'settings':

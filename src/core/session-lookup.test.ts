@@ -12,6 +12,7 @@ import {
   isClaudeCommand,
   parseSessionFile,
   projectDirName,
+  readClaudeLogin,
   resumeCommand,
   shareTranscript,
   within,
@@ -53,6 +54,24 @@ function system(lines: string[], cwds: Record<number, string>, transcripts: Reco
 
 const CB = '/Users/me/.claudebar/accounts/claude/abc'
 const PROFILE = '/Users/me/Library/Application Support/orca/claude-profiles/p1/home'
+
+test('the live login comes from the profile of the requested Claude pane', async () => {
+  const sys = system([
+    ps(10, 'claude', { ORCA_TERMINAL_HANDLE: T1, CLAUDE_CONFIG_DIR: PROFILE }),
+    ps(11, 'claude', { ORCA_TERMINAL_HANDLE: 'term_other' })
+  ], {})
+  let emailAddress = 'First@example.test'
+  const read = (path: string) => {
+    if (path === '/Users/me/.claude.json') return JSON.stringify({ oauthAccount: { emailAddress: 'default@example.test' } })
+    assert.equal(path, join(PROFILE, '.claude.json'))
+    return JSON.stringify({ oauthAccount: { emailAddress } })
+  }
+  assert.equal(await readClaudeLogin(T1, read, sys), 'first@example.test')
+  emailAddress = 'Second@example.test'
+  assert.equal(await readClaudeLogin(T1, read, sys), 'second@example.test')
+  assert.equal(await readClaudeLogin('term_other', read, sys), 'default@example.test')
+  assert.equal(await readClaudeLogin('term_gone', read, sys), undefined)
+})
 
 test('the Claude Code transcript folder of a working folder', () => {
   assert.equal(projectDirName('/Volumes/AI4TB/githubs/PehoejiFont'), '-Volumes-AI4TB-githubs-PehoejiFont')

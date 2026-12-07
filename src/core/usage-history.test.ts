@@ -19,6 +19,7 @@ import {
   runwayOf,
   sampleOf,
   sampledModel,
+  samplesForScope,
   type Sample,
   type UsageSamples
 } from './usage-history.ts'
@@ -392,4 +393,24 @@ test('the model window\'s samples are one model\'s: another model\'s bucket star
   assert.equal(sampledModel(samples), 'opus')
   assert.deepEqual(samples.map((x) => x.m ?? null), [null, null, null, 95])
   assert.equal(rateOf(samples, 'm', T0 + 12 * MIN), null)
+})
+
+test('scoped usage history isolates paired remote servers from local seats and prunes per scope', () => {
+  const history = emptyUsageSamples()
+  const mk = (s: number, w: number) => ({
+    key: KEY,
+    usage: { known: true, session: { usedPercent: s, resetsAt: S_RESET }, weekly: { usedPercent: w, resetsAt: W_RESET } }
+  })
+  addSample(history, mk(50, 20), T0)
+  addSample(history, mk(55, 20), T0 + 5 * MIN)
+  addSample(history, mk(80, 40), T0, 'mac-studio')
+  addSample(history, mk(90, 40), T0 + 5 * MIN, 'mac-studio')
+  const local = samplesForScope(history, undefined)
+  const remote = samplesForScope(history, 'mac-studio')
+  assert.deepEqual(local[KEY]?.recent.map((s) => s.s), [50, 55])
+  assert.deepEqual(remote[KEY]?.recent.map((s) => s.s), [80, 90])
+  // Pruning mac-studio must not touch local, and vice versa.
+  assert.equal(pruneSamples(history, [], 'mac-studio'), true)
+  assert.equal(samplesForScope(history, 'mac-studio')[KEY], undefined)
+  assert.deepEqual(samplesForScope(history, undefined)[KEY]?.recent.map((s) => s.s), [50, 55])
 })

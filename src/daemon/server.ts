@@ -10,7 +10,7 @@ import { directQuotaUnavailable, managedProfileQuota } from './probes.ts'
 import { Rotator, type Cli, type Deps, type HostLike, type StatusEvent } from '../core/engine.ts'
 import { PROVIDER_NAME } from '../core/labels.ts'
 import { liveFileName } from '../core/live-usage.ts'
-import { findClaudeSession, parseSessionFile, resumeCommand, sessionFileName, shareTranscript, TERMINAL_HANDLE, within } from '../core/session-lookup.ts'
+import { findClaudeSession, parseSessionFile, readClaudeLogin, resumeCommand, sessionFileName, shareTranscript, TERMINAL_HANDLE, within } from '../core/session-lookup.ts'
 import { nodePaneJobs } from '../core/pane-jobs.ts'
 import { homedir } from 'node:os'
 import { ConsoleStatusLine, nodeFiles, type Files } from '../core/statusline-files.ts'
@@ -175,6 +175,7 @@ export class OahDaemon {
             added: this.store.autoLinkQuota(seats.filter((seat) => !directQuotaUnavailable(accounts, seat)).map((seat) => seat.key))
           }),
       readLive: async (liveKey) => this.store.readLive(liveFileName(liveKey)),
+      readClaudeLogin: opts.cli ? undefined : (terminalId) => readClaudeLogin(terminalId, (path) => files.read(path)),
       sessionModel: async (terminalId) => {
         if (!TERMINAL_HANDLE.test(terminalId)) return null
         const file = parseSessionFile(this.store.readLive(sessionFileName(terminalId)))
@@ -538,7 +539,8 @@ export class OahDaemon {
         return { ok: true, version: VERSION }
       case 'snapshot': {
         if (p.refresh) this.rotator.notePresence()
-        await Promise.all([this.rotator.accounts(!!p.refresh, !!p.refresh, p.directQuota === true), this.rotator.refreshFocus()])
+        const targetServer = typeof p.server === 'string' ? p.server : undefined
+        await Promise.all([this.rotator.accounts(!!p.refresh, !!p.refresh, p.directQuota === true, targetServer), this.rotator.refreshFocus()])
         if (!p.refresh) await this.rotator.syncLivePanes(false)
         return this.rotator.snapshot()
       }
@@ -547,6 +549,16 @@ export class OahDaemon {
         this.rotator.notePresence()
         await this.rotator.setPaused(p.paused)
         return { paused: p.paused }
+      }
+      case 'setServerPaused': {
+        if (typeof p.server !== 'string' || !p.server.trim() || typeof p.paused !== 'boolean') {
+          throw new Error('server and paused (boolean) are required')
+        }
+        this.rotator.notePresence()
+        const disabledServers = this.store.setServerDisabled(p.server.trim(), p.paused)
+        await this.rotator.refreshServices()
+        this.scheduleTick()
+        return { disabledServers }
       }
       case 'setService': {
         const provider = String(p.provider ?? '') as Provider
@@ -576,18 +588,22 @@ export class OahDaemon {
         if (typeof p.seatKey !== 'string' || (p.by !== -1 && p.by !== 1)) {
           throw new Error('seatKey and by (-1 or 1) are required')
         }
+        const targetServer = typeof p.server === 'string' ? p.server : undefined
         this.rotator.notePresence()
         await this.inTurn(async () => {
-          const chain = await this.rotator.orderMoved(p.seatKey, p.by)
-          this.store.setSetting('chain', chain)
+          const resolved = targetServer !== undefined ? (targetServer || undefined) : await this.rotator.currentServer()
+          const chain = await this.rotator.orderMoved(p.seatKey, p.by, resolved ?? '')
+          if (resolved) this.store.setServerChain(resolved, chain)
+          else this.store.setSetting('chain', chain)
           await this.rotator.refreshServices()
         })
         return { ok: true }
       }
       case 'clearCooldown': {
         if (typeof p.seatKey !== 'string') throw new Error('seatKey is required')
+        const targetServer = typeof p.server === 'string' ? p.server : undefined
         this.rotator.notePresence()
-        await this.rotator.clearCooldown(p.seatKey)
+        await this.rotator.clearCooldown(p.seatKey, targetServer)
         return { ok: true }
       }
       case 'hold': {
@@ -596,12 +612,18 @@ export class OahDaemon {
           throw new Error('seatKey and held (boolean) are required')
         }
         const seatKey = p.seatKey.trim()
+        const targetServer = typeof p.server === 'string' ? p.server : undefined
+        const resolved = targetServer !== undefined ? (targetServer || undefined) : await this.rotator.currentServer()
         // Only an account that is listed can be held out; any key can be put back (one that is
         // no longer listed too).
-        if (p.held && !this.rotator.snapshot().seats.some((s) => s.key === seatKey)) throw new Error(`Unknown account ${seatKey}`)
+        if (p.held) {
+          const snap = this.rotator.snapshot()
+          const listed = (snap.server ?? undefined) === resolved ? snap.seats : (await this.rotator.accounts(false, false, false, resolved ?? '')).seats
+          if (!listed.some((s) => s.key === seatKey)) throw new Error(`Unknown account ${seatKey}`)
+        }
         this.rotator.notePresence()
-        // The accounts shown are those of the server in focus, and a hold is kept for that server.
-        const heldOut = this.store.setHeldOut(this.rotator.heldOutKey(seatKey), p.held)
+        // The accounts shown are those of the target server, and a hold is kept for that server.
+        const heldOut = this.store.setHeldOut(this.rotator.heldOutKey(seatKey, resolved ?? ''), p.held)
         await this.rotator.refreshServices()
         // What waits for an account may have somewhere to go now, or nowhere.
         this.scheduleTick()
@@ -609,13 +631,14 @@ export class OahDaemon {
       }
       case 'switchTo': {
         if (typeof p.seatKey !== 'string') throw new Error('seatKey is required')
+        const targetServer = typeof p.server === 'string' ? p.server : undefined
         this.rotator.notePresence()
         const accepted =
           p.acceptDraft === true && typeof p.draft?.terminalId === 'string' && typeof p.draft?.text === 'string'
             ? { terminalId: p.draft.terminalId, text: p.draft.text }
             : undefined
         // An early hand-off by hand: automatic hand-off stays on and goes on by its usual rules.
-        const { message, switched, draft } = await this.rotator.forceTo(p.seatKey, undefined, accepted)
+        const { message, switched, draft } = await this.rotator.forceTo(p.seatKey, undefined, accepted, targetServer)
         if (draft !== undefined) return { message, draft }
         if (switched) this.rotator.publishNow()
         return { message }
@@ -714,7 +737,8 @@ export class OahDaemon {
         const terminalId = typeof p.terminalId === 'string' ? p.terminalId : ''
         const workspaceId = typeof p.workspaceId === 'string' ? p.workspaceId : undefined
         if (agent && terminalId) this.rotator.noteLaunch(agent, terminalId, workspaceId)
-        return { ok: true, setupReady: await this.rotator.launchSetupReady(workspaceId) }
+        const info = await this.rotator.launchHostInfo(workspaceId)
+        return { ok: true, ...info }
       }
       case 'event.presence': {
         this.rotator.notePresence()
@@ -730,10 +754,13 @@ export class OahDaemon {
         })
       }
       case 'active': {
+        const targetServer = typeof p.server === 'string' ? p.server : undefined
+        await this.rotator.accounts(false, false, false, targetServer)
         const snap = this.rotator.snapshot()
         const want = typeof p.provider === 'string' ? p.provider.toLowerCase() : undefined
         const activeSeats = snap.seats.filter((s) => s.active && (!want || s.provider === want))
         return {
+          ...(snap.server ? { server: snap.server } : {}),
           active: activeSeats.map((s) => ({
             key: s.key,
             provider: s.provider,

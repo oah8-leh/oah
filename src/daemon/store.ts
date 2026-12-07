@@ -76,6 +76,18 @@ export function configFromStored(s: Record<string, unknown>): Config {
     retryOnApiError: num('max_api_retries') > 0,
     maxApiRetries: num('max_api_retries'),
     chain: ordered && typeof s.chain === 'string' ? s.chain : d.chain,
+    ...(ordered && s.serverChains && typeof s.serverChains === 'object' && !Array.isArray(s.serverChains)
+      ? {
+          serverChains: Object.fromEntries(
+            Object.entries(s.serverChains as Record<string, unknown>).filter(
+              (entry): entry is [string, string] => typeof entry[0] === 'string' && typeof entry[1] === 'string'
+            )
+          )
+        }
+      : {}),
+    ...(Array.isArray(s.disabledServers)
+      ? { disabledServers: s.disabledServers.filter((id): id is string => typeof id === 'string' && id.trim() !== '') }
+      : {}),
     modelFallback: str('model_fallback'),
     defaultCooldownMinutes: num('default_cooldown_minutes'),
     pollIntervalSeconds: num('poll_interval_seconds'),
@@ -195,6 +207,34 @@ export class FileStore {
     this.rawConfig = raw
     this.writeJson(this.configPath, raw)
     return settingValues(raw)
+  }
+
+  /** Stores a paired server's Custom Order chain without colliding with local `chain`. */
+  setServerChain(server: string, chain: string): void {
+    const raw = this.loadRawConfig()
+    const existing =
+      raw.serverChains && typeof raw.serverChains === 'object' && !Array.isArray(raw.serverChains)
+        ? { ...(raw.serverChains as Record<string, string>) }
+        : {}
+    existing[server] = chain
+    raw.serverChains = existing
+    this.rawConfig = raw
+    this.writeJson(this.configPath, raw)
+  }
+
+  /** Enables or pauses automatic hand-offs for a specific paired remote server. */
+  setServerDisabled(server: string, disabled: boolean): string[] {
+    const raw = this.loadRawConfig()
+    const current = Array.isArray(raw.disabledServers)
+      ? raw.disabledServers.filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+      : []
+    const next = current.filter((id) => id !== server)
+    if (disabled) next.push(server)
+    next.sort()
+    raw.disabledServers = next
+    this.rawConfig = raw
+    this.writeJson(this.configPath, raw)
+    return next
   }
 
   /** The plugin's own update checks (daemon/updater.ts). */

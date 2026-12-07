@@ -3,7 +3,7 @@
 // metadata), and falling back cleanly to the `orca` CLI when running standalone/headless.
 import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
-import { resolveOrcaCli } from '../core/cli.ts'
+import { resolveOrcaCli, worktreeSelector } from '../core/cli.ts'
 import type { HostLike } from '../core/engine.ts'
 
 export type BridgeCaller = (method: string, params?: unknown) => Promise<any>
@@ -63,6 +63,7 @@ export class OrcaTransport implements HostLike {
     }
 
     const cli = resolveOrcaCli(this.getCliPath())
+    const envArgs = typeof params?.server === 'string' && params.server ? ['--environment', params.server] : []
     switch (method) {
       case 'agents.list': {
         // Orca's host `agents.list` lists terminal agents in the focused workspace (or `workspaceId`)
@@ -70,10 +71,10 @@ export class OrcaTransport implements HostLike {
         // scoped with `--worktree`, includes chats (`kind: "chat"`), and reports `paneKey` / `updatedAt`.
         // (Without a workspace every one is listed: `--worktree active` goes by the current folder,
         // which for the daemon is the home folder, and would never match.)
-        const scope = params?.workspaceId ? ['--worktree', `id:${params.workspaceId}`] : []
+        const scope = params?.workspaceId ? ['--worktree', worktreeSelector(String(params.workspaceId))] : []
         const [res, tRes] = await Promise.all([
-          runOrcaJson(cli, ['agent', 'list', ...scope]),
-          runOrcaJson(cli, ['terminal', 'list', ...scope]).catch(() => ({ terminals: [] }))
+          runOrcaJson(cli, ['agent', 'list', ...scope, ...envArgs]),
+          runOrcaJson(cli, ['terminal', 'list', ...scope, ...envArgs]).catch(() => ({ terminals: [] }))
         ])
         const raw = Array.isArray(res?.agents) ? res.agents : Array.isArray(res) ? res : []
         const terminals = Array.isArray(tRes?.terminals) ? tRes.terminals : []
@@ -154,12 +155,13 @@ export class OrcaTransport implements HostLike {
       }
       case 'terminal.list': {
         const args = ['terminal', 'list']
-        if (params?.workspaceId) args.push('--worktree', `id:${params.workspaceId}`)
+        if (params?.workspaceId) args.push('--worktree', worktreeSelector(String(params.workspaceId)))
+        args.push(...envArgs)
         const res = await runOrcaJson(cli, args)
         return { terminals: Array.isArray(res?.terminals) ? res.terminals : [] }
       }
       case 'terminal.read': {
-        const args = ['terminal', 'read', '--terminal', String(params?.terminalId ?? '')]
+        const args = ['terminal', 'read', '--terminal', String(params?.terminalId ?? ''), ...envArgs]
         if (params?.maxLines) args.push('--limit', String(params.maxLines))
         const res = await runOrcaJson(cli, args)
         const term = res?.terminal && typeof res.terminal === 'object' ? res.terminal : res
@@ -174,18 +176,18 @@ export class OrcaTransport implements HostLike {
         return { lines, text, truncated: Boolean(term?.truncated || term?.limited) }
       }
       case 'terminal.sendText': {
-        const args = ['terminal', 'send', '--terminal', String(params?.terminalId ?? ''), `--text=${String(params?.text ?? '')}`]
+        const args = ['terminal', 'send', '--terminal', String(params?.terminalId ?? ''), `--text=${String(params?.text ?? '')}`, ...envArgs]
         if (params?.enter) args.push('--enter')
         await runOrcaJson(cli, args)
         return { accepted: true }
       }
       case 'terminal.close': {
-        await runOrcaJson(cli, ['terminal', 'close', '--terminal', String(params?.terminalId ?? '')])
+        await runOrcaJson(cli, ['terminal', 'close', '--terminal', String(params?.terminalId ?? ''), ...envArgs])
         return { ok: true }
       }
       case 'agent.launch': {
-        const args = ['agent', 'launch', '--agent', String(params?.agent ?? ''), '--surface', 'terminal']
-        if (params?.workspaceId) args.push('--worktree', `id:${params.workspaceId}`)
+        const args = ['agent', 'launch', '--agent', String(params?.agent ?? ''), '--surface', 'terminal', ...envArgs]
+        if (params?.workspaceId) args.push('--worktree', worktreeSelector(String(params.workspaceId)))
         if (params?.prompt) args.push('--prompt', String(params.prompt))
         const res = await runOrcaJson(cli, args)
         return { terminalId: res?.terminalId ?? res?.terminal?.id ?? res?.handle }

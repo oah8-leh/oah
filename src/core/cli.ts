@@ -89,8 +89,13 @@ async function terminalRequest(cli: string, server: string | undefined, method: 
   return orcaJson(cli, [...args, ...envArgs(server)])
 }
 
+/** The plugin bridge can return an identity selector instead of a raw worktree id. */
+export function worktreeSelector(workspaceId: string): string {
+  return /^(?:identity|folder|id):/.test(workspaceId) ? workspaceId : `id:${workspaceId}`
+}
+
 async function terminalList(cli: string, server?: string, workspaceId?: string): Promise<any> {
-  const worktree = workspaceId ? `id:${workspaceId}` : undefined
+  const worktree = workspaceId ? worktreeSelector(workspaceId) : undefined
   return terminalRequest(
     cli,
     server,
@@ -320,7 +325,38 @@ function envArgs(server?: string): string[] {
   return server ? ['--environment', server] : []
 }
 
+/** Parses Orca's `settings.get` payload for automatic account switching opt-in.
+ *  - Orca >= 1.4.292: `automaticAccountSwitching` is a boolean (`true`), and `experimentalAccountSwitching` is no longer required unless explicitly `false`.
+ *  - Orca 1.4.261–1.4.291: `experimentalAccountSwitching === true` and `automaticAccountSwitching.acceptedAt` is a positive timestamp. */
+export function orcaAutoSwitchEnabled(settings: Record<string, any> | null | undefined): boolean {
+  if (!settings || typeof settings !== 'object') return false
+  if (typeof settings.automaticAccountSwitching === 'boolean') {
+    return settings.automaticAccountSwitching === true && settings.experimentalAccountSwitching !== false
+  }
+  const acceptedAt = settings.automaticAccountSwitching?.acceptedAt
+  return settings.experimentalAccountSwitching === true && Number.isSafeInteger(acceptedAt) && acceptedAt > 0
+}
+
+/** Extracts Orca's native `pausedAccounts` (`{ claude?: string[], codex?: string[], antigravity?: string[] }`)
+ *  as OAH `heldOutKey` entries (`<provider>:<id>` locally, `<server>|<provider>:<id>` remotely). */
+export function orcaPausedSeatKeys(settings: Record<string, any> | null | undefined, server?: string): string[] {
+  const paused = settings?.pausedAccounts
+  if (!paused || typeof paused !== 'object' || Array.isArray(paused)) return []
+  const keys: string[] = []
+  for (const provider of ['claude', 'codex', 'antigravity'] as const) {
+    const ids = paused[provider]
+    if (!Array.isArray(ids)) continue
+    for (const id of ids) {
+      if (typeof id !== 'string' || !id.trim()) continue
+      const seatKey = `${provider}:${id.trim()}`
+      keys.push(server ? `${server}|${seatKey}` : seatKey)
+    }
+  }
+  return keys
+}
+
 export function nodeCli(getPath: () => Promise<string>): Cli {
+  const pausedByServer = new Map<string, string[]>()
   return {
     async listAccounts(server, options) {
       const cli = resolveOrcaCli(await getPath())
@@ -330,12 +366,20 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
     },
     async orcaSwitchesChatsAtLimit(server) {
       const cli = resolveOrcaCli(await getPath())
-      const result = server
-        ? (await openRuntimeClient(cli, server, 5_000).call('settings.get'))?.result
-        : await localRuntimeRequest(cli, 'settings.get')
+      let result: any
+      if (server) {
+        const response = await openRuntimeClient(cli, server, 5_000).call('settings.get')
+        if (response?.ok === false) throw new Error(response.error?.message ?? 'settings.get failed')
+        result = response?.result
+      } else {
+        result = await localRuntimeRequest(cli, 'settings.get')
+      }
       const settings = result?.settings
-      const acceptedAt = settings?.automaticAccountSwitching?.acceptedAt
-      return settings?.experimentalAccountSwitching === true && Number.isSafeInteger(acceptedAt) && acceptedAt > 0
+      pausedByServer.set(server ?? 'local', orcaPausedSeatKeys(settings, server))
+      return orcaAutoSwitchEnabled(settings)
+    },
+    orcaPausedAccounts(server) {
+      return pausedByServer.get(server ?? 'local') ?? []
     },
     async select(provider: Provider, accountId: string, server?: string, options?: { keepRunningSessions?: boolean }) {
       const cli = resolveOrcaCli(await getPath())
@@ -365,12 +409,22 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
     async activeTerminals(server?: string, workspaceId?: string) {
       return shownTerminalsIn(await terminalList(resolveOrcaCli(await getPath()), server, workspaceId))
     },
-    async focusedTab(workspaceId: string) {
+    async focusedTab(workspaceId: string, server?: string) {
       // Read the desktop renderer's selection even for a paired workspace. The remote
       // runtime can have a different tab selected by another client.
       const cli = resolveOrcaCli(await getPath())
-      const worktree = workspaceId.startsWith('folder:') ? workspaceId : `id:${workspaceId}`
-      return focusedTabIn(await localRuntimeRequest(cli, 'session.tabs.list', { worktree }))
+      const snapshot = await localRuntimeRequest(cli, 'session.tabs.list', { worktree: worktreeSelector(workspaceId) })
+      const tab = focusedTabIn(snapshot)
+      if (!tab?.terminalId || tab.agent) return tab
+      // Focusing a terminal can clear the renderer's cached agent status. Resolve the agent
+      // from that exact handle while Orca rebuilds the status, including for adopted terminals.
+      const shown = await terminalRequest(cli, server, 'terminal.show', { terminal: tab.terminalId },
+        ['terminal', 'show', '--terminal', tab.terminalId]).catch(() => null)
+      const terminal = shown?.terminal
+      if (terminal?.connected === true && typeof terminal.agentIdentity === 'string') {
+        return { ...tab, agent: terminal.agentIdentity }
+      }
+      return tab
     },
     async visibleTerminals(server?: string) {
       return shownTerminalsIn(await terminalList(resolveOrcaCli(await getPath()), server), true)
@@ -446,9 +500,17 @@ export function focusedTabIn(snapshot: any): FocusedTab | undefined {
   const pane = tab?.type === 'terminal' ? tab : snapshot.tabs.find((row: any) =>
     row?.type === 'terminal' && row.parentTabId === id && row.leafId && row.leafId === row.parentLayout?.activeLeafId)
   if (pane?.type !== 'terminal') return { id }
+  const visibleTerminalIds: string[] = Array.from(new Set<string>(
+    snapshot.tabs
+      .filter((row: any) => row?.type === 'terminal' && (row.id === id || row.parentTabId === id) && typeof row.terminal === 'string' && row.terminal)
+      .map((row: any) => row.terminal as string)
+  ))
+  const terminalId = typeof pane.terminal === 'string' && pane.terminal ? pane.terminal : undefined
+  if (terminalId && !visibleTerminalIds.includes(terminalId)) visibleTerminalIds.unshift(terminalId)
   return {
     id: typeof pane.id === 'string' ? pane.id : id,
-    terminalId: typeof pane.terminal === 'string' && pane.terminal ? pane.terminal : undefined,
+    terminalId,
+    ...(visibleTerminalIds.length ? { visibleTerminalIds } : {}),
     agent: typeof pane.agentStatus?.agentType === 'string' ? pane.agentStatus.agentType : undefined
   }
 }

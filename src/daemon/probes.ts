@@ -346,6 +346,7 @@ const SERVICE_NAME: Record<Seat['provider'], string> = { claude: 'Claude', codex
 /** What a direct check of one saved profile needs (its Orca profile, the account id it must answer
  *  for, and its home on disk), or why this profile cannot be checked directly, in a few words. */
 function profileTarget(accounts: Json, seat: Seat): ProfileTarget | { why: string } {
+  if (seat.server) return { why: 'runs on a remote Orca server' }
   const claude = seat.provider === 'claude'
   if (!PROFILE_PROVIDERS.has(seat.provider)) return { why: `${SERVICE_NAME[seat.provider]} offers no direct check` }
   if (seat.accountId === 'system') return { why: "the agent's own login" }
@@ -370,6 +371,7 @@ function profileTarget(accounts: Json, seat: Seat): ProfileTarget | { why: strin
  *  "not available". Antigravity only for the account signed in to Antigravity on this Mac (its
  *  check reads the native sign-in). */
 export function directQuotaUnavailable(accounts: Json, seat: Seat): string | undefined {
+  if (seat.server) return 'runs on a remote Orca server'
   if (seat.accountId === 'system') return "the agent's own login"
   if (seat.provider === 'antigravity') {
     if (process.platform !== 'darwin') return 'only on macOS'
@@ -411,7 +413,7 @@ export function managedProfileQuota(now: () => number, persisted: {
     const pending: (() => Promise<void>)[] = []
     const managedIds = new Set<string>()
     for (const seat of seats) {
-      if (!PROFILE_PROVIDERS.has(seat.provider) || seat.accountId === 'system') continue
+      if (seat.server || !PROFILE_PROVIDERS.has(seat.provider) || seat.accountId === 'system') continue
       seat.directQuotaIssue = { reason: 'no-usage-api', retryAt: 0 }
       const target = profileTarget(accounts, seat)
       if ('why' in target) continue

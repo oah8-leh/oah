@@ -22,8 +22,11 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
   const out: string[] = []
   const mode = snap.mode === 'my-order' ? 'Custom order' : 'Auto'
   const timing = snap.atLimitOnly ? 'At limit' : 'Early when away'
-  const header = `OAH ${version} · ${snap.paused ? 'Paused' : `${mode} · ${timing}`}${snap.held ? ' · held' : ''}`
+  const where = snap.server ? ` · server ${snap.server}` : ''
+  const serverPaused = snap.server && snap.serverPaused ? ' (automation paused)' : ''
+  const header = `OAH ${version} · ${snap.paused ? 'Paused' : `${mode} · ${timing}`}${snap.held ? ' · held' : ''}${where}${serverPaused}`
   out.push(header)
+  if (snap.sshHost) out.push('', `SSH target ${snap.sshHost}: Orca manages no accounts there; sessions are left alone.`)
   if (snap.held === 'orca-account-switching') out.push('', HELD_WORDS[snap.held].body)
 
   const groups = accountGroups(snap, now)

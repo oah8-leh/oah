@@ -3,10 +3,11 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Rotator, restartNote, type ChatInfo, type Cli, type Deps } from './core/engine.ts'
 import { classify, draftOf } from './core/adapters.ts'
-import { focusedTabIn } from './core/cli.ts'
+import { focusedTabIn, orcaAutoSwitchEnabled, orcaPausedSeatKeys } from './core/cli.ts'
 import * as fx from './fixtures'
 import { likeOrca, type SettingsFaults } from './fixtures'
 import { activateWith, configFrom, nextTickMs, ticker } from './worker'
+import { memoryFiles } from './core/statusline-files.ts'
 import { settingValues, upgradedValues } from './core/settings.ts'
 
 /** What a setup reads as after the one-time 0.2 upgrade (worker.ts). */
@@ -110,6 +111,7 @@ function world(options: {
   terminalAgents?: () => { agent: string; state: string; hostId?: string }[]
   /** What the daemon finds of a Claude session Orca has no id for (session-lookup.ts). */
   claudeResume?: Deps['claudeResume']
+  readClaudeLogin?: (terminalId: string) => Promise<string | undefined>
   /** What a pane shows once `/exit` is typed into it: its agent ends (Orca lists it no more)
    *  and these lines are its screen (live: Codex prints how to resume, then the shell prompt). */
   exits?: Record<string, string[]>
@@ -342,6 +344,7 @@ function world(options: {
           now: () => clock,
           sleep: async (ms: number) => options.onSleep?.(ms),
           ...(options.claudeResume ? { claudeResume: options.claudeResume } : {}),
+          ...(options.readClaudeLogin ? { readClaudeLogin: options.readClaudeLogin } : {}),
           ...(options.paneJobs ? { paneJobs: options.paneJobs } : {}),
           // The status line's file for a terminal: the session in it, and its model when it says.
           sessionModel: async (terminalId: string) => {
@@ -2367,6 +2370,34 @@ test('the session on screen marks the account it runs on as in use, apart from w
   await worker.deactivate()
 })
 
+test('signing in again in the same Claude terminal updates the account shown in use', async () => {
+  let email = 'two@example.test'
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done' }],
+    tails: {},
+    activeTerminals: ['t1'],
+    state: { paneSeat: { t1: 'claude:c2' } },
+    readClaudeLogin: async () => email
+  })
+  const worker = await w.mount()
+  try {
+    const accountInUse = () => w.rotator.snapshot().seats.find((seat) => seat.inUse)?.key
+    await worker.request('rotator.focus', {})
+    assert.equal(accountInUse(), 'claude:c2')
+    email = 'me@example.test'
+    w.advance(5_000)
+    await worker.request('rotator.focus', {})
+    assert.equal(accountInUse(), 'claude:c3')
+    assert.equal(w.rotator.snapshot().seats.find((seat) => seat.provider === 'claude' && seat.active)?.key, 'claude:c1')
+    email = 'outside@example.test'
+    w.advance(5_000)
+    await worker.request('rotator.focus', {})
+    assert.equal(accountInUse(), undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('focus reads never overlap: the panel poll, the tick and an event share one terminal listing, and a read asked for meanwhile runs after it', async () => {
   let running = 0
   let most = 0
@@ -3611,8 +3642,8 @@ test('Orca setup blocks automatic terminal hand-offs and manual selections until
   assert.equal(w.rotator.snapshot().held, 'orca-account-switching')
   setup = 'off'
   await w.rotator.accounts(true)
-  await assert.rejects(w.rotator.selectNext('claude'), /OAH unlocks after it verifies both settings/)
-  await assert.rejects(w.rotator.forceTo('claude:c2'), /OAH unlocks after it verifies both settings/)
+  await assert.rejects(w.rotator.selectNext('claude'), /OAH unlocks once the host confirms it/)
+  await assert.rejects(w.rotator.forceTo('claude:c2'), /OAH unlocks once the host confirms it/)
   setup = 'on'
   await w.rotator.accounts(true)
   assert.equal(w.rotator.snapshot().held, undefined)
@@ -5039,22 +5070,30 @@ function twoServers(options: {
         ],
         truncated: false
       },
-      'workspace.readContext': () => ({ workspaceId: focused, branch: 'main', displayName: focused, terminals: [] }),
+      'workspace.readContext': () => ({
+        workspaceId: focused,
+        branch: 'main',
+        displayName: focused,
+        terminals: panes.filter((p) => p.ws === focused).map((p) => ({ id: p.terminalId }))
+      }),
       'notifications.show': { delivered: true },
       'statusBar.update': { ok: true }
     }
   })
+  const files = memoryFiles('/home/u')
   let rotator!: Rotator
   const mod = {
     default: async (orca: OrcaWorkerApi) => {
       rotator = await activateWith(likeOrca(orca), {
         cli, now: () => clock, sleep: async () => undefined,
         ...(options.claudeResume ? { claudeResume: options.claudeResume } : {})
-      }, { tick: false })
+      }, { tick: false, files })
     }
   }
   return {
     host,
+    cli,
+    files,
     cliCalls,
     panes,
     get rotator() {
@@ -5288,12 +5327,12 @@ test('per server: a session in the middle of a turn on a paired server does not 
   })
   const worker = await w.mount()
   await w.rotator.tick()
-  // No change of selection, so Orca shows no restart prompt for a session that is elsewhere.
-  assert.deepEqual(selects(w), [])
+  // No change of selection on this computer, so Orca shows no restart prompt for a session elsewhere.
+  assert.deepEqual(selects(w).filter((c) => !c.includes('@')), [])
   // With a session of this computer's own in the middle of a turn there, it does change.
   w.panes.find((p) => p.terminalId === 'tl1')!.state = 'blocked'
   await w.rotator.tick()
-  assert.deepEqual(selects(w), ['select claude c2'])
+  assert.deepEqual(selects(w).filter((c) => !c.includes('@')), ['select claude c2'])
   await worker.deactivate()
 })
 
@@ -10326,4 +10365,137 @@ test('the account for new sessions and chats is not changed for a model\'s windo
   await own.rotator.tick()
   assert.deepEqual(selects(own), ['select claude c2'])
   await worker.deactivate()
+})
+
+test('remote machine: shownPane trusts desktop renderer focusedTab over remote visibleTerminals, and switching tabs unblocks waiting', async () => {
+  let rendererTab: { id: string; terminalId?: string; visibleTerminalIds?: string[]; agent?: string } = {
+    id: 'tab-1',
+    terminalId: 'tr1',
+    visibleTerminalIds: ['tr1'],
+    agent: 'claude'
+  }
+  // Remote Mac Studio runtime disagrees with MacBook's renderer (reports tr2 active, then tr1).
+  let remoteVisible = ['tr2']
+  const w = twoServers({
+    panes: [
+      { terminalId: 'tr1', agent: 'claude', state: 'done', sessionId: 'sr1', ws: 'w-remote' },
+      { terminalId: 'tr2', agent: 'claude', state: 'done', sessionId: 'sr2', ws: 'w-remote' }
+    ],
+    tails: { tr1: fx.CLAUDE_SESSION_LIMIT, tr2: ['idle'] },
+    settings: { active_terminal: 'wait' }
+  })
+  w.focus('w-remote')
+  w.cli.focusedTab = async () => rendererTab
+  w.cli.visibleTerminals = async () => remoteVisible
+  const worker = await w.mount()
+  try {
+    // 1. MacBook is viewing tr1 even though Mac Studio's layout says tr2: tr1 must be held (not handed off under the user's nose).
+    await worker.emit('agent.status.changed', w.event('tr1', 'w-remote'))
+    assert.equal(w.host.callsOf('agent.resume').length, 0)
+    assert.ok(w.rotator.snapshot().waiting.some((x) => x.terminalId === 'tr1' && x.activeSince !== undefined))
+
+    // 2. MacBook switches to tr2 in the same remote workspace while Mac Studio still reports tr1 active: tr1 must unblock and hand off.
+    rendererTab = { id: 'tab-2', terminalId: 'tr2', visibleTerminalIds: ['tr2'], agent: 'claude' }
+    remoteVisible = ['tr1']
+    await w.rotator.tick()
+    assert.equal(w.host.callsOf('agent.resume').length, 1)
+    assert.deepEqual(w.rotator.snapshot().waiting, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('remote machine: switching to a paired server refreshes orcaSetupReady immediately and does not overwrite local status.tsv', async () => {
+  const w = twoServers({
+    panes: [{ terminalId: 'tr1', agent: 'claude', state: 'done', sessionId: 'sr1', ws: 'w-remote' }],
+    tails: {},
+    orcaSwitchesChatsAtLimit: async () => true
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    w.rotator.publishNow()
+    await new Promise((r) => setTimeout(r, 10))
+    const localStatus = w.files.read('/home/u/.orca/account-rotator/status.tsv')
+    assert.ok(localStatus && localStatus.includes('\tone\t'), `local status.tsv written: ${localStatus}`)
+
+    // Switch focus to remote-box via workspace.changed: orcaSetupReady must not flash held, and local status.tsv must stay local.
+    w.focus('w-remote')
+    await worker.emit('workspace.changed', { context: { workspaceId: 'w-remote', branch: 'main', displayName: 'w-remote', terminals: [] } })
+    await new Promise((r) => setTimeout(r, 10))
+    const snap = w.rotator.snapshot()
+    assert.equal(snap.server, 'remote-box')
+    assert.equal(snap.held, undefined)
+    assert.equal(w.files.read('/home/u/.orca/account-rotator/status.tsv'), localStatus)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('remote machine: setServerPaused stops MacBook automation on a paired server while keeping local automation active', async () => {
+  const w = twoServers({
+    panes: [
+      { terminalId: 'tr1', agent: 'claude', state: 'done', sessionId: 'sr1', ws: 'w-remote' },
+      { terminalId: 'tl1', agent: 'claude', state: 'done', sessionId: 'sl1', ws: 'w-local' }
+    ],
+    tails: { tr1: fx.CLAUDE_SESSION_LIMIT, tl1: fx.CLAUDE_SESSION_LIMIT },
+    settings: { active_terminal: 'now' }
+  })
+  const worker = await w.mount()
+  try {
+    w.focus('w-remote')
+    await worker.request('rotator.setServerPaused', { server: 'remote-box', paused: true })
+    await worker.emit('workspace.changed', { context: { workspaceId: 'w-remote', branch: 'main', displayName: 'w-remote', terminals: [] } })
+    assert.equal(w.rotator.snapshot().serverPaused, true)
+
+    // Remote limit is observed passively (no resume / no select on remote-box).
+    await worker.emit('agent.status.changed', w.event('tr1', 'w-remote'))
+    assert.equal(w.host.callsOf('agent.resume').length, 0)
+    assert.deepEqual(selects(w).filter((c) => c.includes('@remote-box')), [])
+
+    // Local limit still hands off normally.
+    await worker.emit('agent.status.changed', w.event('tl1', 'w-local'))
+    assert.equal(w.host.callsOf('agent.resume').length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Orca 1.4.292+ compatibility: boolean automaticAccountSwitching, legacy acceptedAt, pausedAccounts, and custom displayName', async () => {
+  // Orca >= 1.4.292 boolean automaticAccountSwitching
+  assert.equal(orcaAutoSwitchEnabled({ automaticAccountSwitching: true }), true)
+  assert.equal(orcaAutoSwitchEnabled({ automaticAccountSwitching: true, experimentalAccountSwitching: true }), true)
+  assert.equal(orcaAutoSwitchEnabled({ automaticAccountSwitching: true, experimentalAccountSwitching: false }), false)
+  assert.equal(orcaAutoSwitchEnabled({ automaticAccountSwitching: false, experimentalAccountSwitching: true }), false)
+  // Legacy Orca 1.4.261–1.4.291 object automaticAccountSwitching.acceptedAt
+  assert.equal(orcaAutoSwitchEnabled({ experimentalAccountSwitching: true, automaticAccountSwitching: { acceptedAt: 1_700_000_000_000 } }), true)
+  assert.equal(orcaAutoSwitchEnabled({ experimentalAccountSwitching: false, automaticAccountSwitching: { acceptedAt: 1_700_000_000_000 } }), false)
+  assert.equal(orcaAutoSwitchEnabled({ experimentalAccountSwitching: true, automaticAccountSwitching: {} }), false)
+  // Native pausedAccounts
+  assert.deepEqual(
+    orcaPausedSeatKeys({ pausedAccounts: { claude: ['c2'], codex: ['x1'], antigravity: ['a1'] } }),
+    ['claude:c2', 'codex:x1', 'antigravity:a1']
+  )
+  assert.deepEqual(
+    orcaPausedSeatKeys({ pausedAccounts: { claude: ['c2'] } }, 'mac-studio'),
+    ['mac-studio|claude:c2']
+  )
+  // Custom displayName in accounts.list overrides email as seat label
+  const { parseAccounts } = await import('./core/accounts.ts')
+  const parsed = parseAccounts({
+    claude: {
+      activeAccountId: 'c1',
+      accounts: [
+        { id: 'c1', email: 'one@example.test', displayName: 'Work Pro' },
+        { id: 'c2', email: 'two@example.test' }
+      ]
+    },
+    antigravity: {
+      selectedAccountId: 'a1',
+      accounts: [{ id: 'a1', email: 'ag@example.test', displayName: 'Studio AGY' }]
+    }
+  })
+  assert.equal(parsed.seats.find((s) => s.key === 'claude:c1')?.label, 'Work Pro')
+  assert.equal(parsed.seats.find((s) => s.key === 'claude:c2')?.label, 'two@example.test')
+  assert.equal(parsed.seats.find((s) => s.key === 'antigravity:a1')?.label, 'Studio AGY')
 })

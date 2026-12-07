@@ -310,7 +310,11 @@ export async function activateWith(
     readLive: async (liveKey) => (LIVE_KEY.test(liveKey) ? files.read(`${files.home}/${DATA_DIR}/${LIVE_DIR}/${liveFileName(liveKey)}`) : null),
     // Orca's `settings.get()` serves declared settings only, and the held-out accounts are not
     // one: here they come from the plugin's own storage.
-    config: async () => ({ ...(await readConfig()), heldOut: heldOutList(await Promise.resolve(orca.storage.get(HELD_OUT_KEY)).catch(() => null)) }),
+    config: async () => ({
+      ...(await readConfig()),
+      heldOut: heldOutList(await Promise.resolve(orca.storage.get(HELD_OUT_KEY)).catch(() => null)),
+      disabledServers: ((await Promise.resolve(orca.storage.get('disabledServers')).catch(() => null)) as string[] | null) ?? []
+    }),
     log: (message) => orca.log(message),
     notify: async (title, body) => {
       await orca.host.call('notifications.show', { title, body }).catch(() => undefined)
@@ -492,6 +496,19 @@ export async function activateWith(
     await rotator.setPaused(paused)
     return { paused }
   })
+  orca.panels.handle('rotator.setServerPaused', async ({ server, paused }) => {
+    if (typeof server !== 'string' || !server.trim() || typeof paused !== 'boolean') {
+      throw invalid('server and paused (boolean) are required')
+    }
+    rotator.notePresence()
+    const current = (await Promise.resolve(orca.storage.get('disabledServers')).catch(() => null)) as string[] | null
+    const list = Array.isArray(current) ? current.filter((id): id is string => typeof id === 'string' && id !== server.trim()) : []
+    if (paused) list.push(server.trim())
+    list.sort()
+    await orca.storage.set('disabledServers', list as never)
+    await rotator.refreshServices()
+    return { disabledServers: list }
+  })
   orca.panels.handle('rotator.setService', async ({ provider, enabled }) => {
     if (!PROVIDERS.includes(provider as Provider)) {
       throw invalid(`Unknown service ${provider}`)
@@ -531,11 +548,11 @@ export async function activateWith(
     return run
   }
   /** Custom order: moves an account up or down in its service's order (the `chain` setting). */
-  orca.panels.handle('rotator.moveSeat', async ({ seatKey, by }) => {
+  orca.panels.handle('rotator.moveSeat', async ({ seatKey, by, server }) => {
     if (typeof seatKey !== 'string' || (by !== -1 && by !== 1)) throw invalid('seatKey and by (-1 or 1) are required')
     rotator.notePresence()
     await inTurn(async () => {
-      const chain = await rotator.orderMoved(seatKey, by)
+      const chain = await rotator.orderMoved(seatKey, by, server)
       await store('chain', chain)
       // The panel draws the order from the settings as the engine last read them: read them again
       // before it is told, so it never shows the order as it was.
@@ -561,14 +578,14 @@ export async function activateWith(
     const message = enabled ? await consoleLine.install() : await consoleLine.uninstall()
     return { ...(await consoleLine.status()), message }
   })
-  orca.panels.handle('rotator.switchTo', async ({ seatKey, acceptDraft, draft: shown }) => {
+  orca.panels.handle('rotator.switchTo', async ({ seatKey, server, acceptDraft, draft: shown }) => {
     if (typeof seatKey !== 'string') throw invalid('seatKey is required')
     // An early hand-off by hand: automatic hand-off stays on and goes on by its usual rules.
     rotator.notePresence()
     // Unsent text is given up only by the panel's second confirmation, which names the text it
     // showed: `acceptDraft` must be exactly `true`, and without the text nothing is accepted.
     const accepted = acceptDraft === true && typeof shown?.terminalId === 'string' && typeof shown?.text === 'string' ? { terminalId: shown.terminalId, text: shown.text } : undefined
-    const { message, switched, draft } = await rotator.forceTo(seatKey, undefined, accepted)
+    const { message, switched, draft } = await rotator.forceTo(seatKey, undefined, accepted, server)
     // The pane shows unsent text that cannot go along: nothing was handed off, the panel asks.
     if (draft !== undefined) return { message, draft }
     if (switched) rotator.publishNow()
@@ -620,17 +637,17 @@ export async function activateWith(
     await rotator.declineHandoff(terminalId)
     return { ok: true as const }
   })
-  orca.panels.handle('rotator.clearCooldown', async ({ seatKey }) => {
+  orca.panels.handle('rotator.clearCooldown', async ({ seatKey, server }) => {
     if (typeof seatKey !== 'string') throw invalid('seatKey is required')
     rotator.notePresence()
-    await rotator.clearCooldown(seatKey)
+    await rotator.clearCooldown(seatKey, server)
     return { ok: true as const }
   })
-  orca.panels.handle('rotator.hold', async ({ seatKey, held }) => {
+  orca.panels.handle('rotator.hold', async ({ seatKey, held, server }) => {
     if (typeof seatKey !== 'string' || typeof held !== 'boolean') throw invalid('seatKey and held (boolean) are required')
     rotator.notePresence()
     // The accounts shown are those of the server in focus, and a hold is kept for that server.
-    const stored = rotator.heldOutKey(seatKey)
+    const stored = rotator.heldOutKey(seatKey, server)
     const keys = heldOutList(await orca.storage.get(HELD_OUT_KEY)).filter((key) => key !== stored)
     if (held) keys.push(stored)
     await orca.storage.set(HELD_OUT_KEY, keys.sort() as never)

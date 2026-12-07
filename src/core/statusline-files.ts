@@ -1,10 +1,10 @@
 // The console status line's side effects: the script and status file under `~/.orca/account-
 // rotator/`, and the focused workspace's `.claude/settings.local.json`. `Files` is injected so the
 // worker tests run against memory; `nodeFiles` is what Orca runs.
-import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname } from 'node:path'
-import type { Deps } from './engine.ts'
+import { hostFromWorkspaceIdentity, type Deps } from './engine.ts'
 import {
   DATA_DIR,
   DEFAULT_BAR_WIDTH,
@@ -32,6 +32,8 @@ export type Files = {
   remove(path: string): void
   /** The names of the files in a folder; none when it does not exist. */
   list?(dir: string): string[]
+  /** Whether a path exists on disk (omitted on in-memory stand-ins). */
+  exists?(path: string): boolean
 }
 
 export function nodeFiles(): Files {
@@ -67,6 +69,9 @@ export function nodeFiles(): Files {
       } catch {
         return []
       }
+    },
+    exists(path) {
+      return existsSync(path)
     }
   }
 }
@@ -205,8 +210,10 @@ export class ConsoleStatusLine {
     return (this.dirs = dirs)
   }
 
-  /** Called on every publish; writes only when the rendered file differs. */
+  /** Called on every publish; writes only when the rendered file differs.
+   *  Remote server snapshots are never written to this computer's local status file. */
   async writeStatus(snapshot: Snapshot): Promise<void> {
+    if (snapshot.server) return
     try {
       const { format, barWidth } = await this.format()
       const text = renderStatusFile(snapshot, format, this.ctx.now(), barWidth, this.configDirs(snapshot))
@@ -223,13 +230,14 @@ export class ConsoleStatusLine {
    *  or a paired Orca server has its path on that machine: the same path here is another folder,
    *  or none. The row names its host, or else its project does. */
   private settingsFileOf(
-    ws: { path?: string; name: string; hostId?: unknown; projectId?: string } | undefined,
+    ws: { id?: string; path?: string; name: string; hostId?: unknown; projectId?: string } | undefined,
     projects: { id: string; hostId?: unknown }[] | undefined
   ): { file: string; name: string } | string {
     if (!ws?.path) return 'The focused workspace has no local path'
-    let hostId: unknown = ws.hostId
+    let hostId: unknown = ws.hostId ?? hostFromWorkspaceIdentity(ws.id)
     if ((typeof hostId !== 'string' || !hostId) && ws.projectId) hostId = projects?.find((p) => p.id === ws.projectId)?.hostId
     if (typeof hostId === 'string' && hostId && hostId !== 'local') return 'The focused workspace is not on this computer'
+    if (this.files.exists && !this.files.exists(ws.path)) return 'The focused workspace is not on this computer'
     return { file: `${ws.path}/.claude/settings.local.json`, name: ws.name }
   }
 

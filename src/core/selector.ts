@@ -36,7 +36,9 @@ export function buildChain(seats: readonly Seat[], provider: Provider, config: C
   const add = (s: Seat) => {
     if (!ordered.includes(s)) ordered.push(s)
   }
-  for (const token of tokens(config.chain)) seats.filter((s) => matches(s, token)).forEach(add)
+  const server = seats.find((s) => s.provider === provider)?.server ?? seats[0]?.server
+  const rawChain = server ? (config.serverChains?.[server] ?? '') : config.chain
+  for (const token of tokens(rawChain)) seats.filter((s) => matches(s, token)).forEach(add)
   // Seats of this provider that the chain does not mention still belong to its pool.
   seats.filter((s) => s.provider === provider).forEach(add)
   return ordered.filter((s) => s.provider === provider)

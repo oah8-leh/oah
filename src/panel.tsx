@@ -85,7 +85,10 @@ const draftAsk = atom<{ seatKey: string; draft: UnsentDraft } | null>(null)
 /** Takes a new snapshot. A project on another server lists other accounts under the same keys,
  *  and has another session in front: a question about unsent text asked before is dropped. */
 function show(next: Snapshot): void {
-  if ((next.server ?? '') !== (read(snapshot)?.server ?? '')) set(draftAsk, null)
+  if ((next.server ?? '') !== (read(snapshot)?.server ?? '')) {
+    set(draftAsk, null)
+    set(confirming, null)
+  }
   set(snapshot, whole(next))
   // The Settings tab has nothing to show yet (Orca could not be asked when the panel opened):
   // the worker's pushes are the sign to ask again.
@@ -172,7 +175,13 @@ function switchTo(seatKey: string, accepted?: UnsentDraft): Promise<void> {
   return act(
     `switch:${seatKey}`,
     async () => {
-      const result = await plugin.request('rotator.switchTo', accepted ? { seatKey, acceptDraft: true, draft: accepted } : { seatKey }, { timeoutMs: SWITCH_TIMEOUT_MS })
+      const server = read(snapshot)?.server
+      const target = server ? { server } : {}
+      const result = await plugin.request(
+        'rotator.switchTo',
+        accepted ? { seatKey, ...target, acceptDraft: true, draft: accepted } : { seatKey, ...target },
+        { timeoutMs: SWITCH_TIMEOUT_MS }
+      )
       if (!result.draft) return result.message
       // Nothing changed yet (also when the text changed since it was shown): ask.
       asked = true
@@ -616,7 +625,8 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
               tooltip="Count this account as free again now"
               disabled={isBusy(`clear:${seat.key}`)}
               onPress={() => act(`clear:${seat.key}`, async () => {
-                await plugin.request('rotator.clearCooldown', { seatKey: seat.key })
+                const server = read(snapshot)?.server
+                await plugin.request('rotator.clearCooldown', { seatKey: seat.key, ...(server ? { server } : {}) })
               })}
             />
           ) : null}
@@ -630,7 +640,8 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
             }
             disabled={isBusy(`hold:${seat.key}`)}
             onPress={() => act(`hold:${seat.key}`, async () => {
-              await plugin.request('rotator.hold', { seatKey: seat.key, held: !seat.heldOut })
+              const server = read(snapshot)?.server
+              await plugin.request('rotator.hold', { seatKey: seat.key, held: !seat.heldOut, ...(server ? { server } : {}) })
             })}
           />
           {/* While it asks, the question sits below and the button gives way to it. */}
@@ -740,7 +751,8 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
 
 function moveSeat(seatKey: string, by: -1 | 1): void {
   void act(`move:${seatKey}`, async () => {
-    await plugin.request('rotator.moveSeat', { seatKey, by })
+    const server = read(snapshot)?.server
+    await plugin.request('rotator.moveSeat', { seatKey, by, ...(server ? { server } : {}) })
   })
 }
 
@@ -1046,7 +1058,7 @@ function ServiceSection({ provider, seats, snap, now }: { provider: Provider; se
  *  session's next turn. */
 function LowOnScreen({ snap }: { snap: Snapshot }) {
   const low = snap.lowOnScreen
-  if (!low || !snap.seats.some((s) => s.key === low.to)) return null
+  if (!low || (low.server ?? undefined) !== snap.server || !snap.seats.some((s) => s.key === low.to)) return null
   const name = (key: string) => snap.seats.find((s) => s.key === key)?.label ?? key
   return (
     <Callout tone="warning" title="Account nearly used up">
@@ -1074,9 +1086,32 @@ function Accounts({ snap }: { snap: Snapshot }) {
   const where = (
     <>
       {snap.server ? (
-        <Text size="xs" muted>
-          This project runs on Orca server {snap.server}; the accounts below are that server's.
-        </Text>
+        <Callout tone={snap.serverPaused ? 'warning' : 'neutral'} title={`Remote Orca server: ${snap.server}`}>
+          <SplitRow
+            actions={
+              <SmallAction
+                label={snap.serverPaused ? 'Resume automation' : 'Pause on this server'}
+                tooltip={
+                  snap.serverPaused
+                    ? `Let this computer's OAH hand off sessions on ${snap.server} automatically again`
+                    : `Stop this computer's OAH from automatically handing off sessions on ${snap.server} (use this if ${snap.server} runs its own OAH)`
+                }
+                disabled={isBusy(`serverPause:${snap.server}`)}
+                onPress={() =>
+                  act(`serverPause:${snap.server}`, async () => {
+                    await plugin.request('rotator.setServerPaused', { server: snap.server!, paused: !snap.serverPaused })
+                  })
+                }
+              />
+            }
+          >
+            <Text size="xs" muted>
+              {snap.serverPaused
+                ? `Automatic hand-off from this computer is paused for ${snap.server} (manual actions still work).`
+                : `This project runs on Orca server ${snap.server}; the accounts below are that server's.`}
+            </Text>
+          </SplitRow>
+        </Callout>
       ) : null}
       {snap.sshHost ? (
         <Callout tone="warning" title={`This project runs on SSH target ${snap.sshHost}`}>
@@ -1125,15 +1160,16 @@ function dayLabel(at: number, now: number): string {
 }
 
 function History({ snap }: { snap: Snapshot }) {
-  const label = (key: string | undefined) => snap.seats.find((s) => s.key === key)?.label ?? key ?? ''
+  const labelFor = (h: Snapshot['history'][number], key: string | undefined) =>
+    (h.server ?? undefined) === snap.server ? (snap.seats.find((s) => s.key === key)?.label ?? key ?? '') : (key ?? '')
   const entries = [...snap.history].reverse()
   if (entries.length === 0) {
     return <EmptyState title="No hand-offs yet" description="Hand-offs of the last 7 days appear here." icon="activity" />
   }
   const now = Date.now()
-  // *Move back* goes with the newest hand-off that resumed a session, for a few minutes, while
-  // the account it left is not cooling: a hand-off the user did not want is undone in one press.
-  const newest = entries.find((h) => h.result === 'resumed')
+  // *Move back* goes with the newest hand-off that resumed a session on the focused server, for a
+  // few minutes, while the account it left is not cooling.
+  const newest = entries.find((h) => h.result === 'resumed' && (h.server ?? undefined) === snap.server)
   const left = snap.seats.find((s) => s.key === newest?.from)
   const back =
     newest?.terminalId && left && now - newest.at < MOVE_BACK_MS && !(left.cooldownUntil && left.cooldownUntil > now) ? newest : undefined
@@ -1162,17 +1198,18 @@ function History({ snap }: { snap: Snapshot }) {
                   <Row gap="xs" align="center" wrap>
                     <Text size="sm" weight="medium">
                       {PROVIDER_NAME[h.provider] ?? h.provider} · {REASON_WORDS[h.reason] ?? h.reason}
+                      {(h.server ?? undefined) !== snap.server ? ` · ${h.server ?? 'this Mac'}` : ''}
                     </Text>
                     <Badge tone={RESULT_TONE[h.result] ?? 'neutral'}>{resultWords(h)}</Badge>
                   </Row>
                 </SplitRow>
                 <Text size="xs" muted truncate>
-                  {h.to && h.to !== h.from ? `${label(h.from)} → ${label(h.to)}` : label(h.from)}
+                  {h.to && h.to !== h.from ? `${labelFor(h, h.from)} → ${labelFor(h, h.to)}` : labelFor(h, h.from)}
                 </Text>
                 {h === back ? (
                   <SplitRow actions={<SmallAction label="Move back" disabled={moving()} onPress={() => moveBack(h.terminalId!)} />}>
                     <Text size="xs" muted>
-                      {`Not what you wanted? Move the session back to ${label(h.from)}.`}
+                      {`Not what you wanted? Move the session back to ${labelFor(h, h.from)}.`}
                     </Text>
                   </SplitRow>
                 ) : null}
@@ -1251,7 +1288,11 @@ const notPlain = (w: Snapshot['waiting'][number]) => !!w.queued || /\[(Image|Pas
 /** *Wait here for reset* is offered for a session waiting at a limit (not a sign-in problem, nor
  *  a wait it chose already) whose account is listed: it can wait for that account instead. */
 const canWaitHere = (w: Snapshot['waiting'][number], snap: Snapshot) =>
-  w.hold === undefined && (w.reason === undefined || w.reason === 'rate_limit' || w.reason === 'model_cap') && !!w.fromSeat && snap.seats.some((s) => s.key === w.fromSeat)
+  w.hold === undefined &&
+  (w.server ?? undefined) === snap.server &&
+  (w.reason === undefined || w.reason === 'rate_limit' || w.reason === 'model_cap') &&
+  !!w.fromSeat &&
+  snap.seats.some((s) => s.key === w.fromSeat)
 
 /** *Not now*: the session on screen waits for another tab, with no countdown. */
 function notNow(terminalId: string): Promise<void> {
@@ -1263,14 +1304,18 @@ function notNow(terminalId: string): Promise<void> {
 
 function Waiting({ snap }: { snap: Snapshot }) {
   if (snap.waiting.length === 0) return null
+  const sameServer = (w: Snapshot['waiting'][number]) => (w.server ?? undefined) === snap.server
   // Paused, or the service off: nothing hands off by itself, so no countdown is shown as if it ran.
-  const stopped = (w: Snapshot['waiting'][number]) => snap.paused || snap.services?.[w.agent] === false
+  const stopped = (w: Snapshot['waiting'][number]) =>
+    snap.paused || (sameServer(w) && (snap.serverPaused || snap.services?.[w.agent] === false))
   const stoppedWords = (w: Snapshot['waiting'][number]) =>
     snap.paused
       ? 'Automatic hand-off is paused, so it waits until you turn it on.'
-      : snap.held
-        ? `${HELD_WORDS[snap.held]?.title ?? 'Auto Hand-off is not ready'}, so it waits.`
-        : `Automatic hand-off is off for ${PROVIDER_NAME[w.agent] ?? w.agent}, so it waits until you turn it on.`
+      : sameServer(w) && snap.serverPaused
+        ? `Automatic hand-off from this computer is paused for ${snap.server}, so it waits.`
+        : sameServer(w) && snap.held
+          ? `${HELD_WORDS[snap.held]?.title ?? 'Auto Hand-off is not ready'}, so it waits.`
+          : `Automatic hand-off is off for ${PROVIDER_NAME[w.agent] ?? w.agent}, so it waits until you turn it on.`
   // Text that cannot go along keeps the session where it is whatever is answered: its line says
   // that, not the question or a countdown.
   // (Asked under "Ask me first" and the setting changed since: its line then says what the new
@@ -1281,7 +1326,8 @@ function Waiting({ snap }: { snap: Snapshot }) {
   const retrying = (w: Snapshot['waiting'][number]) => w.reason !== undefined && w.reason !== 'reset' && w.activeSince === undefined && !w.draftAt && !w.jobsAt
   // Held for jobs in its tab: only the user's answer (or the jobs ending) moves it.
   const forJobs = (w: Snapshot['waiting'][number]) => w.jobsAt !== undefined && !w.jobsOk && !w.draftAt
-  const name = (key: string | undefined) => snap.seats.find((s) => s.key === key)?.label ?? key ?? 'its account'
+  const name = (key: string | undefined, w?: Snapshot['waiting'][number]) =>
+    (!w || sameServer(w) ? snap.seats.find((s) => s.key === key)?.label : undefined) ?? key ?? 'its account'
   const held = snap.waiting.some((w) => w.activeSince !== undefined || w.draftAt !== undefined || forJobs(w) || retrying(w))
   const asking = snap.waiting.some(asks)
   return (
@@ -1707,7 +1753,7 @@ export default function Panel() {
                 variant="ghost"
                 size="sm"
                 disabled={isBusy('refresh')}
-                onPress={() => act('refresh', () => load(true, snap.seats.some((s) => s.quotaLinked)))}
+                onPress={() => act('refresh', () => load(true, !snap.server && snap.seats.some((s) => s.quotaLinked)))}
               />
             </Row>
           </Row>

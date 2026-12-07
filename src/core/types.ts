@@ -175,6 +175,8 @@ export type HistoryEntry = {
    *  back (the hand-off failed, or the new session's input box was not free): kept here in full
    *  so it is never lost. The panel shows it with the entry, to copy. */
   unsent?: string
+  /** Remote Orca server (`environmentId`) when the swap happened on a paired server. */
+  server?: string
   /** The session a failed hand-off left without a pane (closed to resume it, or ended to read
    *  its id), and the command that resumes it by hand (`claude --resume <id>`). The panel shows
    *  the command with the entry, to copy. */
@@ -286,6 +288,10 @@ export type Config = {
   maxApiRetries: number
   /** Comma-separated chain: seat keys, emails, or `provider:*`. Empty = every seat of the provider. */
   chain: string
+  /** Per-server Custom Order chains (`server -> chain`), so remote servers never collide with local `chain`. */
+  serverChains?: Record<string, string>
+  /** Remote paired servers whose automatic hand-offs are paused on this machine (e.g. managed by OAH on that server). */
+  disabledServers?: string[]
   /** Comma-separated per provider, e.g. `claude=sonnet,haiku; codex=gpt-5-mini`. */
   modelFallback: string
   defaultCooldownMinutes: number
@@ -411,6 +417,8 @@ export type RotatorState = {
   health: Record<string, SeatHealth>
   /** Which seat each agent terminal runs on, as far as the plugin knows. */
   paneSeat: Record<string, string>
+  /** Remote Orca server (`environmentId`) for terminals on paired servers; persisted across restarts. */
+  paneServer?: Record<string, string>
   /** Last signal fingerprint handled per terminal (dedupe). */
   seen: Record<string, SeenSignal>
   apiRetries: Record<string, number>
@@ -489,7 +497,7 @@ export type Snapshot = {
    *  screen, it is not handed off early by itself. The panel offers to hand it off to `to` before
    *  the next prompt; the Claude status line marks it. `from` and `to` are seat keys; `why` is how
    *  low `from` is, in words. */
-  lowOnScreen?: { terminalId: string; provider: Provider; from: string; to: string; why: string }
+  lowOnScreen?: { terminalId: string; provider: Provider; from: string; to: string; why: string; server?: string }
   /** Custom order: each service's accounts in that order, by seat key. */
   order?: Partial<Record<Provider, string[]>>
   /** The chats in use in Orca's chat view (working, or changed within a day), newest first.
@@ -501,6 +509,8 @@ export type Snapshot = {
   focused?: Provider
   /** Remote Orca server (`environmentId`) when the focused project runs on another server. */
   server?: string
+  /** True when automatic hand-offs are paused specifically for `server` (e.g. managed remotely). */
+  serverPaused?: boolean
   /** SSH target when the focused project runs on a direct SSH host. Orca manages no accounts
    *  there, so the seats shown do not apply to it and its panes are never switched. */
   sshHost?: string

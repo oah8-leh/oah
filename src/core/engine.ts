@@ -6,7 +6,7 @@ import { HELD_WORDS, PROVIDER_NAME, clockWords, displayLabels, notice, whyMove }
 import { parseLive } from './live-usage.ts'
 import type { ResumeHint } from './session-lookup.ts'
 import { emptyUsageCache, loadedUsageCache, observe, observeLive, resolve, type UsageCache } from './usage-cache.ts'
-import { addSample, emptyUsageSamples, loadedUsageSamples, pruneSamples, runwayMs, type SeatSamples, type UsageSamples } from './usage-history.ts'
+import { addSample, emptyUsageSamples, loadedUsageSamples, pruneSamples, runwayMs, samplesForScope, type SeatSamples, type UsageSamples } from './usage-history.ts'
 import {
   assess,
   betterExpiring,
@@ -64,13 +64,15 @@ import {
 
 export type HostLike = { call(method: string, params?: unknown): Promise<any> }
 export type TerminalScreen = { lines: string[]; truncated: boolean }
-export type FocusedTab = { id: string; terminalId?: string; agent?: string }
+export type FocusedTab = { id: string; terminalId?: string; visibleTerminalIds?: string[]; agent?: string }
 
 export type Cli = {
   /** `orca account list --json` (or RuntimeClient `accounts.list`) → its `result`. */
   listAccounts(server?: string, options?: { refreshUsage?: boolean; refreshStaleUsage?: boolean }): Promise<Record<string, any>>
-  /** Whether this host has opted into Orca's native Claude and Codex chat limit switching. */
+  /** Whether this host has opted into Orca's native automatic account switching. */
   orcaSwitchesChatsAtLimit?(server?: string): Promise<boolean>
+  /** Accounts paused from automatic switching in Orca's own Settings (`pausedAccounts`), as `heldOutKey` entries. */
+  orcaPausedAccounts?(server?: string): string[]
   /** Changes the account Orca has selected. `keepRunningSessions` asks Orca to leave the running
    *  terminal sessions where they are (the caller moves them itself); the answer says whether
    *  Orca was asked that. Without it, Orca restarts them on the new account unless its own
@@ -89,7 +91,7 @@ export type Cli = {
    *  --include-visual-layouts`); the host API does not say which pane is focused. */
   activeTerminals?(server?: string, workspaceId?: string): Promise<string[]>
   /** The tab the desktop renderer selected, or undefined if it has no snapshot. */
-  focusedTab?(workspaceId: string): Promise<FocusedTab | undefined>
+  focusedTab?(workspaceId: string, server?: string): Promise<FocusedTab | undefined>
   /** Every terminal on screen in the active tab of every workspace: as `activeTerminals`, with
    *  the other panes of a split tab too. They are in front of the user as much as the pane with
    *  the cursor, so they get the care of the session on screen. */
@@ -187,6 +189,8 @@ export type Deps = {
    *  there is no such file. Read-only. It is how the plugin knows which model's own weekly limit
    *  counts for a session (`modelOf`). */
   sessionModel?(terminalId: string): Promise<{ sessionId: string; model?: string } | null>
+  /** Current sign-in email for a Claude terminal on this computer. */
+  readClaudeLogin?(terminalId: string): Promise<string | undefined>
   /** The persisted usage history (storage key `usage-samples`; see usage-history.ts). */
   loadSamples(): Promise<unknown>
   saveSamples(samples: UsageSamples): Promise<void>
@@ -400,7 +404,7 @@ export function parseSshTarget(hostId: string | null | undefined): string | unde
   }
 }
 
-function hostFromWorkspaceIdentity(id: string | null | undefined): string | undefined {
+export function hostFromWorkspaceIdentity(id: string | null | undefined): string | undefined {
   if (!id) return undefined
   const m = id.match(/^(?:identity:)?wt2:([^:]+):/)
   if (!m?.[1]) return undefined
@@ -504,7 +508,7 @@ export class Rotator {
   private viewAt = 0
   private viewError: string | undefined
   private views = new Map<string, ServerView>()
-  private locks = new Map<Provider, Promise<unknown>>()
+  private locks = new Map<string, Promise<unknown>>()
   private inflight = new Set<string>()
   /** Services with automatic hand-off on (from settings). */
   services: Record<Provider, boolean> = allServices(true)
@@ -622,7 +626,7 @@ export class Rotator {
         select: async (provider: Provider, accountId: string, server?: string, options?: { keepRunningSessions?: boolean }) => {
           const done = await (options ? select(provider, accountId, server, options) : select(provider, accountId, server))
           this.activeSinceFor(server)[provider] = this.deps.now()
-          if (!server) this.readAfterSwitch()
+          this.readAfterSwitch(server)
           return done
         }
       }
@@ -649,8 +653,13 @@ export class Rotator {
     // cannot be looked at (no pane, no service the plugin knows) is dropped.
     const fresh = emptyState()
     const st = this.state as unknown as Record<string, unknown>
-    for (const k of ['health', 'paneSeat', 'seen', 'apiRetries', 'modelStep', 'lastAutoSwitchAt', 'probation', 'leftLow', 'modelOut'] as const) {
-      if (!st[k] || typeof st[k] !== 'object' || Array.isArray(st[k])) st[k] = fresh[k]
+    for (const k of ['health', 'paneSeat', 'paneServer', 'seen', 'apiRetries', 'modelStep', 'lastAutoSwitchAt', 'probation', 'leftLow', 'modelOut'] as const) {
+      if (!st[k] || typeof st[k] !== 'object' || Array.isArray(st[k])) st[k] = fresh[k] ?? {}
+    }
+    this.remotePanes.clear()
+    for (const [id, srv] of Object.entries(this.state.paneServer ?? {})) {
+      if (typeof srv === 'string' && srv) this.remotePanes.add(id)
+      else delete this.state.paneServer![id]
     }
     // Likewise one entry that is not a record where the others are (the tick reads each of them).
     for (const k of ['health', 'seen', 'probation', 'leftLow', 'modelOut'] as const) {
@@ -676,14 +685,14 @@ export class Rotator {
 
   /** Orca fetches inactive accounts right after a switch, at most once a minute: read at +8 s and
    *  again after its throttle (+70 s). A newer switch supersedes the pending reads. */
-  private readAfterSwitch(): void {
+  private readAfterSwitch(server?: string): void {
     const generation = ++this.followUp
     void (async () => {
       for (const wait of [8_000, 62_000]) {
         await this.deps.sleep(wait)
         if (this.disposed || generation !== this.followUp) return
-        await this.accounts(true)
-        this.publishNow()
+        await this.accountsFor(server, true)
+        if (server === this.server) this.publishNow()
       }
     })().catch((error) => this.deps.log(`usage read after switch failed: ${String((error as Error)?.message ?? error)}`))
   }
@@ -711,7 +720,13 @@ export class Rotator {
    *  of being at Orca and for `awayMinutes` after the last one: then only a limit moves a session,
    *  as with "At limit". */
   private async config(): Promise<Config> {
-    const chosen = await this.deps.config()
+    const raw = await this.deps.config()
+    const orcaPaused = this.deps.cli.orcaPausedAccounts
+      ? this.knownServers().flatMap((srv) => this.deps.cli.orcaPausedAccounts!(srv))
+      : []
+    const chosen: Config = orcaPaused.length
+      ? { ...raw, heldOut: Array.from(new Set([...(raw.heldOut ?? []), ...orcaPaused])) }
+      : raw
     this.chosenConfig = chosen
     return this.userHere(chosen) ? atTheLimit(chosen) : chosen
   }
@@ -775,7 +790,8 @@ export class Rotator {
   }
 
   private record(entry: Omit<HistoryEntry, 'at'>): HistoryEntry {
-    const stored: HistoryEntry = { at: this.deps.now(), ...entry }
+    const inferredServer = entry.server ?? (entry.terminalId ? this.state.paneServer?.[entry.terminalId] : undefined)
+    const stored: HistoryEntry = { at: this.deps.now(), ...entry, ...(inferredServer ? { server: inferredServer } : {}) }
     this.state.history.push(stored)
     return stored
   }
@@ -803,9 +819,9 @@ export class Rotator {
 
   // ---- smart: what the engine knows beyond the accounts -----------------------------------
 
-  /** Usage history covers this computer's accounts only. */
+  /** Usage history for `server` (bare keys for local, `<server>|<key>` for paired servers). */
   private samplesOn(server: string | undefined): Readonly<Record<string, SeatSamples>> {
-    return server ? {} : this.samples.seats
+    return samplesForScope(this.samples, server)
   }
 
   private recentOf(seat: Seat, server: string | undefined) {
@@ -904,7 +920,9 @@ export class Rotator {
       }
       this.chatLists.set(key, entry)
     }
-    return entry.chats.filter((c) => !parseSshTarget(c.hostId) && (parseServer(c.hostId) ?? server) === server)
+    return entry.chats.filter(
+      (c) => !parseSshTarget(c.hostId) && c.hostId !== 'runtime:unresolved-owner' && (parseServer(c.hostId) ?? server) === server
+    )
   }
 
   /** A chat left on a question nobody answers (`waiting`, `blocked`) is not in use for ever: only
@@ -1155,14 +1173,16 @@ export class Rotator {
     const worktreePath = sep > 0 && workspaceId ? workspaceId.slice(sep + 2) : undefined
     let matchedWorkspace: any
     let projectId: string | undefined = repoId
+    let hostKnown = false
     try {
       const { workspaces } = await this.deps.host.call('workspace.list')
       if (Array.isArray(workspaces)) {
         matchedWorkspace =
           workspaces.find((w: any) => (workspaceId && w.id === workspaceId) || (workspaceListId && w.id === workspaceListId)) ??
           (repoId
-            ? workspaces.find((w: any) => w.projectId === repoId && worktreePath && w.path === worktreePath) ??
-              workspaces.find((w: any) => w.projectId === repoId)
+            ? worktreePath
+              ? workspaces.find((w: any) => w.projectId === repoId && w.path === worktreePath)
+              : workspaces.find((w: any) => w.projectId === repoId)
             : undefined)
         if (matchedWorkspace) {
           if (matchedWorkspace.hostId === 'local') return undefined
@@ -1185,14 +1205,17 @@ export class Rotator {
             if (project.hostId === 'local') return undefined
             const srv = parseServer(project.hostId)
             if (srv) return srv
-            return undefined
+            if (typeof project.hostId === 'string' && project.hostId && project.hostId !== 'runtime:unresolved-owner') {
+              hostKnown = true
+              return undefined
+            }
           }
         }
       } catch {
         // `project.list` may not be mocked in tests or available.
       }
     }
-    if (matchedWorkspace) return undefined
+    if (matchedWorkspace && hostKnown) return undefined
     try {
       return parseServer(await this.deps.cli.workspaceServer?.(workspaceId ?? undefined))
     } catch {
@@ -1204,18 +1227,32 @@ export class Rotator {
    *  project), or undefined when it runs on this Orca or a paired server. */
   async sshTargetOfWorkspace(workspaceId?: string | null): Promise<string | undefined> {
     if (!workspaceId) return undefined
+    const fromIdentity = parseSshTarget(hostFromWorkspaceIdentity(workspaceId))
+    if (fromIdentity) return fromIdentity
     try {
       const { workspaces } = await this.deps.host.call('workspace.list')
-      const ws = Array.isArray(workspaces) ? workspaces.find((w: any) => w.id === workspaceId) : undefined
+      const sep = workspaceId.indexOf('::')
+      const repoId = sep > 0 ? workspaceId.slice(0, sep) : undefined
+      const worktreePath = sep > 0 ? workspaceId.slice(sep + 2) : undefined
+      const ws = Array.isArray(workspaces)
+        ? workspaces.find((w: any) => w.id === workspaceId) ??
+          (repoId && worktreePath ? workspaces.find((w: any) => w.projectId === repoId && w.path === worktreePath) : undefined)
+        : undefined
       const fromWorkspace = parseSshTarget(ws?.hostId)
       if (fromWorkspace) return fromWorkspace
-      if (typeof ws?.hostId === 'string' && ws.hostId) return undefined
-      const sep = workspaceId.indexOf('::')
-      const projectId: string | undefined = ws?.projectId ?? (sep > 0 ? workspaceId.slice(0, sep) : undefined)
-      if (!projectId) return undefined
-      const { projects } = await this.deps.host.call('project.list')
-      const project = Array.isArray(projects) ? projects.find((p: any) => p.id === projectId) : undefined
-      return parseSshTarget(project?.hostId)
+      if (typeof ws?.hostId === 'string' && ws.hostId && ws.hostId !== 'runtime:unresolved-owner') return undefined
+      const projectId: string | undefined = ws?.projectId ?? repoId
+      if (projectId) {
+        const { projects } = await this.deps.host.call('project.list').catch(() => ({ projects: [] }))
+        const project = Array.isArray(projects)
+          ? projects.find((p: any) => p.id === projectId && worktreePath && typeof p.path === 'string' && worktreePath.startsWith(p.path)) ??
+            projects.find((p: any) => p.id === projectId)
+          : undefined
+        const fromProject = parseSshTarget(project?.hostId)
+        if (fromProject) return fromProject
+        if (typeof project?.hostId === 'string' && project.hostId && project.hostId !== 'runtime:unresolved-owner') return undefined
+      }
+      return parseSshTarget(await this.deps.cli.workspaceServer?.(workspaceId).catch(() => undefined))
     } catch {
       return undefined
     }
@@ -1244,10 +1281,9 @@ export class Rotator {
     return place
   }
 
-  /** Resolves the Orca server of the currently focused project/workspace (`undefined` for `local`). */
-  async currentServer(): Promise<string | undefined> {
+  /** Resolves the Orca server from an already-read `workspace.readContext` result. */
+  private async serverOfContext(context: any): Promise<string | undefined> {
     try {
-      const context = await this.deps.host.call('workspace.readContext')
       if (context?.workspaceId) {
         return await this.serverOfWorkspace(context.workspaceId)
       }
@@ -1269,17 +1305,29 @@ export class Rotator {
     }
   }
 
-  async accounts(force = false, refreshUsage = false, directQuota = false): Promise<AccountView> {
-    const server = await this.currentServer()
+  /** Resolves the Orca server of the currently focused project/workspace (`undefined` for `local`). */
+  async currentServer(): Promise<string | undefined> {
+    const context = await this.deps.host.call('workspace.readContext').catch(() => null)
+    return this.serverOfContext(context)
+  }
+
+  async accounts(force = false, refreshUsage = false, directQuota = false, targetServer?: string): Promise<AccountView> {
+    const server = targetServer !== undefined ? (targetServer || undefined) : await this.currentServer()
+    let effectiveDirect = directQuota
     if (directQuota) {
-      if (server || !this.deps.refreshProfileQuota) throw new Error('Direct quota checks are available for local profiles only.')
-      if (!(await this.config()).directQuota) throw new Error('Live quota is off in Settings.')
-      force = refreshUsage = true
+      if (server) {
+        effectiveDirect = false
+        force = refreshUsage = true
+      } else {
+        if (!this.deps.refreshProfileQuota) throw new Error('Direct quota checks are available for local profiles only.')
+        if (!(await this.config()).directQuota) throw new Error('Live quota is off in Settings.')
+        force = refreshUsage = true
+      }
     }
     this.server = server
     const [, view] = await Promise.all([
       this.orcaSetupReady(server, force),
-      this.accountsFor(server, force, refreshUsage, directQuota)
+      this.accountsFor(server, force, refreshUsage, effectiveDirect)
     ])
     return view
   }
@@ -1433,12 +1481,10 @@ export class Rotator {
       const maxAgeMs = config.usageCacheMaxAgeHours * 3_600_000
       for (const seat of parsed.seats) seat.usage = resolve(seat, this.usage, now, maxAgeMs, activeSince, server)
       if (changed) await this.deps.saveUsage(this.usage).catch(() => undefined)
-      if (!server) {
-        // Observe only: the pace of use, for the runway the panel shows (local accounts only).
-        let sampled = pruneSamples(this.samples, parsed.seats.map((s) => s.key))
-        for (const seat of parsed.seats) if (addSample(this.samples, seat, now)) sampled = true
-        if (sampled) await this.deps.saveSamples(this.samples).catch(() => undefined)
-      }
+      // Observe the pace of use, per server scope (bare keys locally, `<server>|<key>` remotely).
+      let sampled = pruneSamples(this.samples, parsed.seats.map((s) => s.key), server)
+      for (const seat of parsed.seats) if (addSample(this.samples, seat, now, server)) sampled = true
+      if (sampled) await this.deps.saveSamples(this.samples).catch(() => undefined)
       if (!nextError) {
         const freed = this.clearLeftLow(parsed.seats, now, server)
         if (this.clearStrikesByReading(parsed.seats, now, server) || freed || changedSelection) await this.save()
@@ -1663,10 +1709,11 @@ export class Rotator {
     let known = !!key
     if (!key) {
       // Unknown pane (started before the plugin). If the plugin just moved this provider off a
-      // seat, a pane still hitting a limit is almost certainly on that old seat, not the new one.
+      // seat on this same server, a pane still hitting a limit is almost certainly on that old seat.
+      const viewServer = view.seats.find((s) => s.provider === provider)?.server ?? view.seats[0]?.server
       const recent = [...this.state.history]
         .reverse()
-        .find((h) => h.provider === provider && h.to && (h.result === 'resumed' || h.result === 'handoff' || h.result === 'selected'))
+        .find((h) => h.provider === provider && (h.server ?? undefined) === viewServer && h.to && (h.result === 'resumed' || h.result === 'handoff' || h.result === 'selected'))
       const fresh = recent && this.deps.now() - recent.at < 10 * 60_000
       // Where Orca restarts the running sessions on the new account itself ("Who restarts
       // terminal sessions: Orca", or a change whose restart was left to it), the pane may be on
@@ -1716,11 +1763,16 @@ export class Rotator {
     }
   }
 
+  /** Whether automatic hand-offs from this computer are paused specifically for `server`. */
+  private serverDisabled(server: string | undefined, config?: Config): boolean {
+    return !!server && !!config?.disabledServers?.includes(server)
+  }
+
   /** Automatic action allowed for this provider right now (re-read after every wait). */
   private async allowed(provider: Provider, server?: string): Promise<boolean> {
     const config = await this.config()
     this.noteConfig(config)
-    return !this.state.paused && config.services[provider] !== false && await this.orcaSetupReady(server)
+    return !this.state.paused && !this.serverDisabled(server, config) && config.services[provider] !== false && await this.orcaSetupReady(server)
   }
 
   // ---- events -----------------------------------------------------------------------------
@@ -1730,20 +1782,60 @@ export class Rotator {
     return this.orcaSetupReady(server)
   }
 
+  /** Host metadata for `agent.launch.before`: setup readiness plus whether the workspace is local or SSH. */
+  async launchHostInfo(workspaceId?: string): Promise<{ setupReady: boolean; isLocal: boolean; isSsh: boolean }> {
+    const ssh = workspaceId ? await this.sshTargetOfWorkspace(workspaceId) : this.sshHost
+    if (ssh) return { setupReady: false, isLocal: false, isSsh: true }
+    const server = workspaceId ? await this.serverOfWorkspace(workspaceId) : await this.currentServer()
+    const setupReady = await this.orcaSetupReady(server)
+    return { setupReady, isLocal: !server, isSsh: false }
+  }
+
   /** `agent.launch.before`: remember which seat a new pane starts on. */
   noteLaunch(agent: string, terminalId: string | undefined, workspaceId?: string | null): void {
     const provider = providerOf(agent)
     if (!provider || !terminalId) return
-    const hostServer = parseServer(hostFromWorkspaceIdentity(workspaceId))
-    if (hostServer) this.remotePanes.add(terminalId)
+    const identityHost = hostFromWorkspaceIdentity(workspaceId)
+    const placed = workspaceId ? this.places.get(workspaceId) : undefined
+    const hostServer = parseServer(identityHost) ?? placed?.server
+    const confirmedLocal = identityHost === 'local' || (placed !== undefined && !placed.server && !placed.sshHost)
+    if (hostServer) {
+      this.remotePanes.add(terminalId)
+      this.state.paneServer = { ...(this.state.paneServer ?? {}), [terminalId]: hostServer }
+    }
     this.absentSince.delete(terminalId)
-    const view = (hostServer ? this.views.get(hostServer)?.view : undefined) ?? this.cachedView()
-    if (!view) return
-    const key = view.active[provider]
+    // Never fall back to another server's cached view when the target server is known.
+    const view = hostServer
+      ? this.views.get(hostServer)?.view
+      : confirmedLocal
+        ? this.views.get('local')?.view
+        : !this.server
+          ? this.cachedView()
+          : undefined
+    const key = view?.active[provider]
     if (key) {
       this.state.paneSeat[terminalId] = key
       // The hook does not wait for the save; a storage failure must not go unhandled.
       void this.save().catch((error) => this.deps.log(`could not save the account of ${terminalId}: ${String((error as Error)?.message ?? error)}`))
+    } else if (hostServer) {
+      void this.save().catch(() => undefined)
+    }
+    // If the workspace wasn't placed synchronously (e.g. non-identity workspaceId on a remote server),
+    // backfill paneServer & paneSeat asynchronously without blocking the 2s hook budget.
+    if (!hostServer && !confirmedLocal && workspaceId) {
+      void this.placeOf(workspaceId)
+        .then((place) => {
+          if (!place || place.sshHost) return
+          if (place.server) {
+            this.remotePanes.add(terminalId)
+            this.state.paneServer = { ...(this.state.paneServer ?? {}), [terminalId]: place.server }
+          }
+          const resolvedView = this.views.get(place.server ?? 'local')?.view
+          const resolvedKey = resolvedView?.active[provider]
+          if (resolvedKey && !this.state.paneSeat[terminalId]) this.state.paneSeat[terminalId] = resolvedKey
+          if (place.server || resolvedKey) return this.save()
+        })
+        .catch(() => undefined)
     }
   }
 
@@ -1779,34 +1871,53 @@ export class Rotator {
   private focusNext: Promise<boolean> | undefined
   private focusNextPoll = false
   private lastFocusedWorkspaceId: string | undefined
+  private screenLogin: { terminalId: string; checkedAt: number; email?: string } | undefined
 
   private async readFocus(options?: { focusPoll?: boolean }): Promise<boolean> {
     const usedBefore = this.inUseKey()
     const moved = await this.readFocusOnce(options)
+    const pane = this.onScreen
+    if (pane?.provider === 'claude' && !this.server && !this.sshHost && this.deps.readClaudeLogin) {
+      const now = this.deps.now()
+      if (this.screenLogin?.terminalId !== pane.terminalId || now - this.screenLogin.checkedAt >= 3_000) {
+        const email = await this.deps.readClaudeLogin(pane.terminalId).catch(() => undefined)
+        this.screenLogin = { terminalId: pane.terminalId, checkedAt: now, email }
+      }
+    } else {
+      this.screenLogin = undefined
+    }
     return moved || this.inUseKey() !== usedBefore
   }
 
-  /** The account the session on screen runs on, when the plugin knows it: recorded when the pane
-   *  was launched (`noteLaunch`) or handed off by the plugin. Never assumed from the account new
-   *  sessions start on, which can differ (a pane keeps the account it started on). */
+  /** The account in the terminal on screen. Prefer live login evidence over the account
+   *  recorded at launch or handoff, since Claude's /login can change it in the same pane. */
   inUseKey(): string | undefined {
     const pane = this.onScreen
     if (!pane) return undefined
+    const view = this.views.get(this.server ?? 'local')?.view ?? this.view
+    const login = this.screenLogin
+    if (pane.provider === 'claude' && login?.terminalId === pane.terminalId && login.email) {
+      const email = login.email
+      const matches = view?.seats.filter((seat) =>
+        seat.provider === 'claude' && (seat.accountId === 'system' ? seat.label.toLowerCase() === `system (${email})` : seat.label.toLowerCase() === email))
+      return matches?.length === 1 ? matches[0]?.key : undefined
+    }
     const key = this.state.paneSeat[pane.terminalId]
     if (!key || !key.startsWith(`${pane.provider}:`)) return undefined
-    const view = this.views.get(this.server ?? 'local')?.view ?? this.view
     return view?.seats.some((s) => s.key === key) ? key : undefined
   }
 
   private async readFocusOnce(options?: { focusPoll?: boolean }): Promise<boolean> {
-    const nextServer = await this.currentServer()
+    const context = await this.deps.host.call('workspace.readContext').catch(() => null)
+    const workspaceId: string | undefined = context?.workspaceId
+    const nextServer = await this.serverOfContext(context)
     const serverMoved = nextServer !== this.server
     if (serverMoved) {
       this.server = nextServer
+      if (this.deps.cli.orcaSwitchesChatsAtLimit) await this.orcaSetupReady(nextServer)
       await this.accountsFor(nextServer)
+      await this.lookAtChats()
     }
-    const context = await this.deps.host.call('workspace.readContext').catch(() => null)
-    const workspaceId: string | undefined = context?.workspaceId
     const workspaceMoved = workspaceId !== this.lastFocusedWorkspaceId
     this.lastFocusedWorkspaceId = workspaceId
     const nextSsh = await this.sshTargetOfWorkspace(workspaceId)
@@ -1815,14 +1926,18 @@ export class Rotator {
     // A Claude agent team uses Claude's accounts but is excluded from handoffs by providerOf.
     const focusProvider = (agent: string | null | undefined): Provider | undefined =>
       agent === 'claude-agent-teams' ? 'claude' : providerOf(agent) ?? undefined
-    const tab = await this.readFocusedTab(workspaceId)
+    const tab = await this.readFocusedTab(workspaceId, nextServer)
     if (tab) {
       const terminalId = tab.terminalId
+      const visible = tab.visibleTerminalIds?.length ? tab.visibleTerminalIds : terminalId ? [terminalId] : []
       const agent = tab.agent ?? (terminalId
-        ? (await this.deps.host.call('agents.list').catch(() => null))?.agents?.find((row: any) => row?.terminalId === terminalId)?.agent
+        ? (await (workspaceId
+            ? this.deps.host.call('agents.list', { workspaceId }).catch(() => this.deps.host.call('agents.list'))
+            : this.deps.host.call('agents.list')
+          ).catch(() => null))?.agents?.find((row: any) => row?.terminalId === terminalId)?.agent
         : undefined)
       const next = focusProvider(agent)
-      this.shownNow = new Set(terminalId ? [terminalId] : [])
+      this.shownNow = new Set(visible)
       this.onScreen = terminalId && next ? { terminalId, provider: next } : undefined
       if (this.moving.size === 0) {
         const scene = `${workspaceId ?? ''}|tab:${tab.id}`
@@ -1937,9 +2052,9 @@ export class Rotator {
     return true
   }
 
-  private readFocusedTab(workspaceId: string | undefined): Promise<FocusedTab | undefined> {
+  private readFocusedTab(workspaceId: string | undefined, server?: string): Promise<FocusedTab | undefined> {
     if (!workspaceId || !this.deps.cli.focusedTab) return Promise.resolve(undefined)
-    return this.deps.cli.focusedTab(workspaceId).catch(() => undefined)
+    return this.deps.cli.focusedTab(workspaceId, server).catch(() => undefined)
   }
 
   async onAgentStatus(event: StatusEvent): Promise<void> {
@@ -1955,7 +2070,11 @@ export class Rotator {
       // Only in the session on screen (as the last focus read found it; when that could not say,
       // it counts): a turn that starts in another tab is an agent going on by itself, or another
       // tool, not a sign of the user. No CLI call per event.
-      const onScreen = this.shownNow === undefined || this.shownNow.has(event.terminalId)
+      const onScreen =
+        this.shownNow !== undefined
+          ? this.shownNow.has(event.terminalId)
+          : (!this.lastFocusedWorkspaceId || event.workspaceId === this.lastFocusedWorkspaceId) &&
+            !parseServer(hostFromWorkspaceIdentity(event.workspaceId))
       if (event.state === 'working' && (before === 'waiting' || before === 'done' || before === 'blocked') && !byPlugin && onScreen) this.notePresence()
       // A turn starts: the heads-up for this pane is over (the prompt went where it went), and a
       // dismissal of it too: at the next turn end it is looked at afresh.
@@ -1968,7 +2087,10 @@ export class Rotator {
       }
     }
     if (await this.refreshFocus()) this.publishNow()
-    if (!this.server && (event.state === 'done' || event.state === 'waiting')) await this.syncLivePanes(true)
+    if (event.state === 'done' || event.state === 'waiting') {
+      const eventServer = event.workspaceId ? (await this.placeOf(event.workspaceId))?.server : this.server
+      if (!eventServer) await this.syncLivePanes(true)
+    }
     await this.look(event)
   }
 
@@ -1989,8 +2111,9 @@ export class Rotator {
       const cfg = await this.config()
       const pinned = cfg.pins?.[pane.terminalId] ?? cfg.pins?.[pane.workspaceId]
       if (pinned) this.deps.log(`${pane.agent} ${pane.terminalId}: pinned to ${pinned}, skipping automatic hand-off`)
-      // Paused or pinned: still note which banners exist, so un-pausing/unpinning never acts on stale ones.
-      await this.inspect(pane, this.state.paused || !!pinned, state === 'done')
+      // Paused, pinned, or server automation disabled: still note banners without acting.
+      const serverPaused = this.serverDisabled(pane.server, cfg)
+      await this.inspect(pane, this.state.paused || !!pinned || serverPaused, state === 'done')
     } catch (error) {
       this.deps.log(`status handling failed for ${terminalId}: ${String((error as Error)?.message ?? error)}`)
     } finally {
@@ -2497,13 +2620,14 @@ export class Rotator {
 
   // ---- swapping ---------------------------------------------------------------------------
 
-  private async withLock<T>(provider: Provider, fn: () => Promise<T>): Promise<T> {
-    const prev = this.locks.get(provider) ?? Promise.resolve()
+  private async withLock<T>(provider: Provider, fn: () => Promise<T>, server?: string): Promise<T> {
+    const lockKey = scopedKey(server, provider)
+    const prev = this.locks.get(lockKey) ?? Promise.resolve()
     this.locked++
     const run = prev.then(fn, fn).finally(() => {
       this.locked--
     })
-    this.locks.set(provider, run.catch(() => undefined))
+    this.locks.set(lockKey, run.catch(() => undefined))
     try {
       return await run
     } finally {
@@ -3036,6 +3160,15 @@ export class Rotator {
    *  cannot say whether anyone is in front of it, so a shown pane is handled with care
    *  (`activeGate`). */
   private async shownPane(pane: { terminalId: string; server?: string }): Promise<boolean | null> {
+    const context = await this.deps.host.call('workspace.readContext').catch(() => null)
+    if (context && !context.terminals.some((t: { id: string }) => t.id === pane.terminalId)) return false
+    if (context?.workspaceId && this.deps.cli.focusedTab) {
+      const tab = await this.readFocusedTab(context.workspaceId, pane.server)
+      if (tab) {
+        const visible = tab.visibleTerminalIds?.length ? tab.visibleTerminalIds : tab.terminalId ? [tab.terminalId] : []
+        return visible.includes(pane.terminalId)
+      }
+    }
     const fn = this.deps.cli.visibleTerminals ?? this.deps.cli.activeTerminals
     if (!fn) return false
     let active: string[]
@@ -3046,14 +3179,17 @@ export class Rotator {
     }
     if (!Array.isArray(active)) return null
     if (!active.includes(pane.terminalId)) return false
-    const context = await this.deps.host.call('workspace.readContext').catch(() => null)
     if (!context) return null
     return context.terminals.some((t: { id: string }) => t.id === pane.terminalId)
   }
 
   /** The pane's input box as it is now (its screen read afresh; `fallback` when that fails). */
   private async boxNow(pane: { terminalId: string; server?: string }, fallback: readonly string[]): Promise<Unsent> {
-    const screen = await this.deps.host.call('terminal.read', { terminalId: pane.terminalId, maxLines: 80 }).catch(() => null)
+    const screen =
+      (await this.deps.host.call('terminal.read', { terminalId: pane.terminalId, maxLines: 80 }).catch(() => null)) ??
+      (pane.server && this.deps.cli.terminalScreen
+        ? await this.deps.cli.terminalScreen(pane.terminalId, pane.server).catch(() => null)
+        : null)
     return this.unsentText(pane.terminalId, pane.server, screen?.lines ?? fallback)
   }
 
@@ -3236,9 +3372,10 @@ export class Rotator {
   /** Custom order: the account order (`chain`) with `seatKey` moved `by` places in its service, as
    *  seat keys of every service in the project in focus. Accounts the order did not name keep
    *  their place after the named ones, as they do when the order is read. */
-  async orderMoved(seatKey: string, by: -1 | 1): Promise<string> {
+  async orderMoved(seatKey: string, by: -1 | 1, targetServer?: string): Promise<string> {
     const config = this.listsKnown(await this.config())
-    const view = await this.accounts()
+    const server = targetServer !== undefined ? (targetServer || undefined) : await this.focusedServer()
+    const view = await this.accountsFor(server)
     const keys: string[] = []
     for (const provider of PROVIDERS) {
       const order = buildChain(view.seats, provider, config).map((s) => s.key)
@@ -3247,8 +3384,9 @@ export class Rotator {
       if (i >= 0 && j >= 0 && j < order.length) [order[i], order[j]] = [order[j]!, order[i]!]
       keys.push(...order)
     }
-    // Entries for accounts this project does not list (another Orca server's) are kept, after.
-    const others = config.chain.split(',').map((t) => t.trim()).filter((t) => t && !namesAny(view.seats, t))
+    const existing = server ? (config.serverChains?.[server] ?? '') : config.chain
+    // Entries for accounts this project does not list are kept, after.
+    const others = existing.split(',').map((t) => t.trim()).filter((t) => t && !namesAny(view.seats, t))
     return [...keys, ...others].join(', ')
   }
 
@@ -4188,6 +4326,8 @@ export class Rotator {
 
   private forget(terminalId: string): void {
     delete this.state.paneSeat[terminalId]
+    if (this.state.paneServer) delete this.state.paneServer[terminalId]
+    this.remotePanes.delete(terminalId)
     delete this.state.seen[terminalId]
     delete this.state.apiRetries[terminalId]
     delete this.state.modelStep[terminalId]
@@ -4221,11 +4361,18 @@ export class Rotator {
    *  `orca terminal switch`, focus returns here so the host window stays where the user left it. */
   private async focusBefore(pane: PaneInfo): Promise<string | undefined> {
     if (!this.deps.cli.focusTerminal) return undefined
-    const [context, active] = await Promise.all([
-      this.deps.host.call('workspace.readContext').catch(() => null),
-      this.activeTerminalsRead(pane.server)
-    ])
-    if (!context || !active) return undefined
+    const context = await this.deps.host.call('workspace.readContext').catch(() => null)
+    if (!context) return undefined
+    if (context.workspaceId && this.deps.cli.focusedTab) {
+      const tab = await this.readFocusedTab(context.workspaceId, pane.server)
+      if (tab) {
+        const shown = tab.visibleTerminalIds?.length ? tab.visibleTerminalIds : tab.terminalId ? [tab.terminalId] : []
+        if (shown.includes(pane.terminalId)) return undefined
+        return tab.terminalId ?? shown[0]
+      }
+    }
+    const active = await this.activeTerminalsRead(pane.server)
+    if (!active) return undefined
     const shown = context.terminals
       .map((t: { id: string }) => t.id)
       .filter((id: string) => active.includes(id))
@@ -4500,12 +4647,24 @@ export class Rotator {
 
   // ---- periodic -------------------------------------------------------------------------
 
+  /** All servers known to this daemon: `undefined` (local) plus any paired remote servers seen. */
+  private knownServers(): (string | undefined)[] {
+    const set = new Set<string | undefined>([undefined])
+    if (this.server) set.add(this.server)
+    for (const k of this.views.keys()) if (k !== 'local') set.add(k)
+    for (const w of this.state.waiting) if (w.server) set.add(w.server)
+    for (const srv of Object.values(this.state.paneServer ?? {})) if (srv) set.add(srv)
+    for (const place of this.places.values()) if (place.server) set.add(place.server)
+    return [...set]
+  }
+
   /** Catch a current Claude limit even when Orca did not deliver a turn-end event. */
-  private async sweepClaudeLimits(config: Config): Promise<void> {
+  private async sweepClaudeLimits(config: Config, targetServer?: string): Promise<void> {
     const { claudeTerminals, terminalScreen } = this.deps.cli
     if (!config.services.claude || !claudeTerminals || !terminalScreen) return
-    const servers = this.server ? [undefined, this.server] : [undefined]
+    const servers = targetServer !== undefined ? [targetServer || undefined] : this.knownServers()
     for (const server of servers) {
+      if (this.serverDisabled(server, config)) continue
       const terminals = await claudeTerminals(server).catch(() => [])
       for (const { terminalId, workspaceId } of terminals) {
         const skip = () => this.state.paused || this.inflight.has(terminalId) || this.state.waiting.some((w) => w.terminalId === terminalId)
@@ -4633,6 +4792,7 @@ export class Rotator {
       for (const w of [...this.state.waiting]) {
         if (!config.services[w.agent]) continue
         const wServer = w.server ?? (await this.serverOfWorkspace(w.workspaceId))
+        if (this.serverDisabled(wServer, config)) continue
         const wView = wServer === this.server ? view : await this.accountsFor(wServer)
         const chain = buildChain(wView.seats, w.agent, config)
         // A short wait ends at its time only; a wait for a model's bucket also ends once an
@@ -4652,10 +4812,12 @@ export class Rotator {
         // selection for new sessions and the idle sweep from their turn.
         if (ready) await this.wake(w).catch((error) => this.deps.log(`look at waiting ${w.terminalId} failed: ${String((error as Error)?.message ?? error)}`))
       }
-      if (await this.orcaSetupReady(this.server)) {
-        await this.sweepClaudeLimits(config)
-        await this.reselectForLaunches(config)
-        await this.sweepIdle(config)
+      for (const srv of this.knownServers()) {
+        if (this.serverDisabled(srv, config)) continue
+        if (!(await this.orcaSetupReady(srv))) continue
+        await this.sweepClaudeLimits(config, srv ?? '')
+        await this.reselectForLaunches(config, srv)
+        await this.sweepIdle(config, srv)
       }
     }
     // Passive (it lists, and at most says something once), so the panel's chats stay current
@@ -4732,8 +4894,9 @@ export class Rotator {
    * happens at most once per switch cooldown, and the notification says why and that no restart
    * is needed.
    */
-  private async reselectForLaunches(config: Config): Promise<void> {
-    const server = this.server
+  private async reselectForLaunches(config: Config, targetServer?: string): Promise<void> {
+    const server = targetServer !== undefined ? targetServer : this.server
+    if (this.serverDisabled(server, config)) return
     for (const provider of PROVIDERS) {
       if (!config.services[provider]) continue
       const view = await this.accountsFor(server)
@@ -4769,7 +4932,7 @@ export class Rotator {
         this.noteSelectionChange(provider, this.deps.now(), server)
         this.startProbation(preferred, config, this.deps.now(), server)
         if (plan.leftLow) this.markLeftLow(plan.leftLow, this.deps.now(), server)
-        this.record({ provider, reason: plan.reason, result: 'selected', ...(from ? { from } : {}), to: preferred.key, why: plan.why })
+        this.record({ provider, reason: plan.reason, result: 'selected', ...(from ? { from } : {}), to: preferred.key, ...(server ? { server } : {}), why: plan.why })
         await this.save()
         const chats = await this.chatsInUse(provider, server, this.deps.now(), !plan.leftLow)
         // Orca does not say which chats are open or stopped, so no number is given.
@@ -4780,7 +4943,7 @@ export class Rotator {
             : `Only new sessions start on ${preferred.label}.`
         await this.deps.notify('Auto Hand-off', `${PROVIDER_NAME[provider]}: ${plan.why}. ${starts} ${restartNote(config, provider, this.keptRunning.get(scopedKey(server, provider)))}`)
         this.publishNow()
-      })
+      }, server)
     }
   }
 
@@ -4814,7 +4977,19 @@ export class Rotator {
       const list = this.deps.cli.terminalAgents
       if (list) {
         const rows = await list.call(this.deps.cli, server)
-        if (rows.some((r) => providerOf(r.agent) === provider && !parseSshTarget(r.hostId) && (parseServer(r.hostId) ?? server) === server && r.state !== 'waiting' && r.state !== 'done')) return true
+        if (
+          rows.some(
+            (r) =>
+              providerOf(r.agent) === provider &&
+              !parseSshTarget(r.hostId) &&
+              r.hostId !== 'runtime:unresolved-owner' &&
+              (parseServer(r.hostId) ?? server) === server &&
+              r.state !== 'waiting' &&
+              r.state !== 'done'
+          )
+        ) {
+          return true
+        }
       }
       return false
     } catch {
@@ -4939,22 +5114,24 @@ export class Rotator {
   /** A session idle on an over-threshold seat, or on a
    *  lower seat while a higher-priority one is healthy, is moved without waiting for its next
    *  turn. Only looked at when some seat gives a reason to. */
-  private async sweepIdle(config: Config): Promise<void> {
+  private async sweepIdle(config: Config, targetServer?: string): Promise<void> {
     if (config.autoSwapIdleAfterSeconds <= 0) return
-    const view = await this.accountsFor(this.server)
+    const server = targetServer !== undefined ? targetServer : this.server
+    if (this.serverDisabled(server, config)) return
+    const view = await this.accountsFor(server)
     const now = this.deps.now()
     const due = PROVIDERS.filter((p) => {
-      if (!config.services[p] || this.probation(p, now, this.server)) return false
+      if (!config.services[p] || this.probation(p, now, server)) return false
       const chain = buildChain(view.seats, p, config)
       if (chain.length < 2) return false
-      const avoid = this.avoided(p, view, this.server, config, now)
-      const samples = this.samplesOn(this.server)
+      const avoid = this.avoided(p, view, server, config, now)
+      const samples = this.samplesOn(server)
       return chain.some(
         (s) =>
-          this.leaving(s, this.server, config, now).leave ||
+          this.leaving(s, server, config, now).leave ||
           // (A model's own window that is low or full: a session that runs that model may be due.)
-          modelBuckets(s.usage).some((b) => this.leaving(s, this.server, config, now, b.name).leave) ||
-          preferredOver(chain, s.key, this.healthOn(this.server), config, now, 'pane', avoid) ||
+          modelBuckets(s.usage).some((b) => this.leaving(s, server, config, now, b.name).leave) ||
+          preferredOver(chain, s.key, this.healthOn(server), config, now, 'pane', avoid) ||
           (config.mode === 'smart' && !heldOut(s, config) && expiring(s, samples[s.key], now))
       )
     })
@@ -4974,14 +5151,15 @@ export class Rotator {
       // is anything moved while Orca cannot say where the workspace runs.
       const place = await this.placeOf(ws.id)
       if (!place || place.sshHost) continue
+      const wsServer = parseServer(ws.hostId) ?? place.server
+      if (wsServer !== server) continue
       let agents: any[]
       try {
         agents = (await this.deps.host.call('agents.list', { workspaceId: ws.id })).agents
       } catch {
         continue
       }
-      const wsServer = parseServer(ws.hostId) ?? place.server
-      const wsView = wsServer === this.server ? view : await this.accountsFor(wsServer)
+      const wsView = view
       for (const row of agents) {
         const agent = providerOf(row.agent)
         if (!agent || !row.terminalId || !due.includes(agent)) continue
@@ -5316,8 +5494,8 @@ export class Rotator {
 
   /** The key under which an account the panel shows is held out of rotation: the accounts shown
    *  are those of the server in focus. */
-  heldOutKey(seatKey: string): string {
-    return heldOutKey(seatKey, this.server)
+  heldOutKey(seatKey: string, server?: string): string {
+    return heldOutKey(seatKey, server !== undefined ? (server || undefined) : this.server)
   }
 
   async selectSeat(seatKey: string, chosen?: (provider: Provider) => Promise<void>): Promise<string> {
@@ -5351,7 +5529,7 @@ export class Rotator {
       // Still under the lock: whatever automatic move waits behind this one sees what `chosen`
       // did (the panel's switch turns the service's automatic hand-off off) before it acts.
       await chosen?.(seat.provider)
-      this.record({ provider: seat.provider, reason: 'manual', result: 'selected', ...(from ? { from } : {}), to: seat.key, why: this.why('manual', view.seats.find((s) => s.key === from), seat, view, { selectionOnly: true }) })
+      this.record({ provider: seat.provider, reason: 'manual', result: 'selected', ...(from ? { from } : {}), to: seat.key, ...(server ? { server } : {}), why: this.why('manual', view.seats.find((s) => s.key === from), seat, view, { selectionOnly: true }) })
       await this.save()
       await this.accountsFor(server, true)
       this.publishNow()
@@ -5387,10 +5565,11 @@ export class Rotator {
   async forceTo(
     seatKey: string,
     chosen?: (provider: Provider) => Promise<void>,
-    acceptedDraft?: { terminalId: string; text: string }
+    acceptedDraft?: { terminalId: string; text: string },
+    targetServer?: string
   ): Promise<{ message: string; switched: boolean; provider: Provider; draft?: { terminalId: string; text: string; queued?: boolean } }> {
     const config = await this.config()
-    const server = await this.focusedServer()
+    const server = targetServer !== undefined ? (targetServer || undefined) : await this.focusedServer()
     await this.requireOrcaSetup(server)
     const view = await this.accountsFor(server, true)
     const seat = view.seats.find((s) => s.key === seatKey)
@@ -5519,7 +5698,7 @@ export class Rotator {
         this.deps.host.call('workspace.readContext')
       ])
       if (!context?.workspaceId) return null
-      const tab = await this.readFocusedTab(context.workspaceId)
+      const tab = await this.readFocusedTab(context.workspaceId, server)
       const active = tab ? (tab.terminalId ? [tab.terminalId] : []) : await this.activeTerminalsOn(server, context.workspaceId)
       const row = agents.find((a: any) => providerOf(a.agent) === provider && a.terminalId && active.includes(a.terminalId))
       if (!row) return null
@@ -5545,8 +5724,9 @@ export class Rotator {
     const context = await this.deps.host.call('workspace.readContext')
     // The selected terminal is the target. Older hosts without a tab snapshot can still use
     // the layout and agent listings.
-    const tab = await this.readFocusedTab(context?.workspaceId)
-    const active = tab ? (tab.terminalId ? [tab.terminalId] : []) : await this.activeTerminalsOn(await this.currentServer(), context?.workspaceId)
+    const focusedServer = await this.serverOfContext(context)
+    const tab = await this.readFocusedTab(context?.workspaceId, focusedServer)
+    const active = tab ? (tab.terminalId ? [tab.terminalId] : []) : await this.activeTerminalsOn(focusedServer, context?.workspaceId)
     const activeRow = agents.find((a: any) => providerOf(a.agent) && a.terminalId && active.includes(a.terminalId))
     const row =
       activeRow ?? (tab ? undefined : (
@@ -5629,7 +5809,14 @@ export class Rotator {
     const to = model ? (pick(this.modelRoom(chain, model, now, false, pane.server, chosen)) ?? pick(this.modelRoom(chain, model, now, true, pane.server, chosen))) : pick()
     if (!to || to.provider !== pane.agent || to.key === seat.key) return undefined
     this.lowModel = model
-    return { terminalId: pane.terminalId, provider: pane.agent, from: seat.key, to: to.key, why: lowWords(seat, assessment, now) }
+    return {
+      terminalId: pane.terminalId,
+      provider: pane.agent,
+      from: seat.key,
+      to: to.key,
+      why: lowWords(seat, assessment, now),
+      ...(pane.server ? { server: pane.server } : {})
+    }
   }
 
   /** The model of the session the heads-up is about, as read when it was given (`recheckLow`
@@ -5651,9 +5838,12 @@ export class Rotator {
     const low = this.lowOnScreen
     const chosen = this.chosenConfig
     if (!low || !chosen) return false
-    const seat = view.seats.find((s) => s.key === low.from)
+    const lowServer = low.server
+    const targetView = lowServer === this.server ? view : this.views.get(lowServer ?? 'local')?.view
+    if (!targetView) return false
+    const seat = targetView.seats.find((s) => s.key === low.from)
     const at = this.state.paneSeat[low.terminalId]
-    if (seat && (!at || at === low.from) && this.leaving(seat, this.server, chosen, now, this.lowModel).leave) return false
+    if (seat && (!at || at === low.from) && this.leaving(seat, lowServer, chosen, now, this.lowModel).leave) return false
     this.lowOnScreen = undefined
     return true
   }
@@ -5773,7 +5963,10 @@ export class Rotator {
    *  left (`moveSessionTo`), unless that account is cooling. */
   async moveBack(terminalId: string): Promise<{ message: string; moved: boolean }> {
     const now = this.deps.now()
-    const last = [...this.state.history].reverse().find((h) => h.result === 'resumed')
+    const entryServer = this.state.paneServer?.[terminalId]
+    const last = [...this.state.history]
+      .reverse()
+      .find((h) => h.result === 'resumed' && (entryServer === undefined || (h.server ?? undefined) === entryServer))
     if (!last || last.terminalId !== terminalId || !last.from) return { message: 'Only the newest hand-off can be moved back.', moved: false }
     const service = PROVIDER_NAME[last.provider]
     if (now - last.at >= MOVE_BACK_MS) return { message: `${service}: this hand-off is more than ${minutesWords(MOVE_BACK_MS)} old, so it is not moved back.`, moved: false }
@@ -5793,11 +5986,12 @@ export class Rotator {
     this.publishNow()
   }
 
-  /** The panel's *Clear*: `seatKey` is an account of the project in focus (the panel lists those). */
-  async clearCooldown(seatKey: string): Promise<void> {
-    delete this.state.health[scopedKey(this.server, seatKey)]
+  /** The panel's *Clear*: `seatKey` is an account of `targetServer` (or the project in focus). */
+  async clearCooldown(seatKey: string, targetServer?: string): Promise<void> {
+    const server = targetServer !== undefined ? (targetServer || undefined) : await this.currentServer()
+    delete this.state.health[scopedKey(server, seatKey)]
     // A model's own limit noted on it too: the account counts as free again, for every model.
-    if (this.state.modelOut) delete this.state.modelOut[scopedKey(this.server, seatKey)]
+    if (this.state.modelOut) delete this.state.modelOut[scopedKey(server, seatKey)]
     await this.save()
     this.publishNow()
   }
@@ -5851,8 +6045,7 @@ export class Rotator {
       seats: view.seats.map((s) => {
         const h = this.healthOf(s.key, this.server)
         const { liveKeys: _liveKeys, codexHome: _codexHome, server: _server, ...seat } = s
-        // The history covers this computer's accounts only.
-        const runway = this.server ? null : runwayMs(this.samples.seats[s.key]?.recent ?? [], now)
+        const runway = runwayMs(this.samplesOn(this.server)[s.key]?.recent ?? [], now)
         const circuit = circuitState(h, now)
         return {
           ...seat,
@@ -5876,14 +6069,19 @@ export class Rotator {
     } else if (this.held) snap.held = this.held
     if (this.mode) snap.mode = this.mode
     if (this.chosenConfig) snap.activeTerminal = this.chosenConfig.activeTerminal
-    if (this.lowOnScreen && snap.held !== 'orca-account-switching') snap.lowOnScreen = { ...this.lowOnScreen }
+    if (this.lowOnScreen && (this.lowOnScreen.server ?? undefined) === this.server && snap.held !== 'orca-account-switching') {
+      snap.lowOnScreen = { ...this.lowOnScreen }
+    }
     if (this.atLimitOnly) snap.atLimitOnly = true
     else if (this.chosenConfig && this.userHere(this.chosenConfig)) snap.userHere = true
     // Custom order: the panel lists each service's accounts in that order, with arrows.
     if (this.mode === 'my-order' && this.lastConfig) snap.order = this.orderOf(view, this.lastConfig)
     if (this.chatRows && this.chatRows.server === this.server) snap.chats = this.chatRows.rows
     if (this.focused) snap.focused = this.focused
-    if (this.server) snap.server = this.server
+    if (this.server) {
+      snap.server = this.server
+      if (this.serverDisabled(this.server, this.chosenConfig)) snap.serverPaused = true
+    }
     if (this.sshHost) snap.sshHost = this.sshHost
     if (error) snap.error = error
     return snap

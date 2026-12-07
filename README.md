@@ -1,8 +1,8 @@
-# OAH (Orca Auto Hand-off) v0.14.0
+# OAH (Orca Auto Hand-off) v0.15.0
 
 **Terminal hand-offs and early account switching for Orca.**
 
-OAH uses your saved **Claude, Codex and Antigravity** accounts to hand off terminal sessions and switch accounts before quota runs out. Orca handles confirmed Claude and Codex chat limits first, with OAH available as a fallback. Switching requires both Orca account-switching settings on each host.
+OAH uses your saved **Claude, Codex and Antigravity** accounts (including custom account names and paused accounts from Orca) to hand off terminal sessions and switch accounts before quota runs out. Orca handles confirmed chat limits first, with OAH available for terminals, early switching, and fallback. Switching requires Orca's **Switch accounts automatically** setting on each host.
 
 Product page: <https://oah8-leh.github.io/oah/>
 
@@ -19,7 +19,7 @@ Product page: <https://oah8-leh.github.io/oah/>
 
    Orca lists the requested capabilities and prints the exact approval command (`orca plugin install oah8-leh/oah --approve ap1-…`). Run that command to enable the plugin.
    *(The panel's **Update** tab tells you when a new version is out and updates OAH for you. Orca lists the plugin as `oah8-leh.oah` and puts that key in front of each notification. To install from a local checkout, run `orca plugin install . --json` and approve with the printed fingerprint. An install made from the old address (`ngoohebi/orca-auto-handoff`) keeps its key `ngoohebi.oah` and keeps updating, since GitHub forwards the old address; to get the new key, run `orca plugin uninstall ngoohebi.oah` and install again as above. Your accounts, settings and history are kept, since they live in `~/.orca/oah`.)*
-3. **Complete Orca setup.** On each Orca host you use with OAH, enable **Account order and auto-switching** in **Settings → Experimental**. Then turn on **Switch accounts automatically** in **Settings → Accounts** and confirm. OAH requires both settings for automatic and manual hand-offs. Its panel and `oah status` show the setup instructions until the host confirms both settings.
+3. **Complete Orca setup.** On each Orca host you use with OAH, turn on **Switch accounts automatically** in **Settings → AI Provider Accounts** (on older Orca builds before v1.4.292, first enable **Account order and auto-switching** in **Settings → Experimental**). OAH requires this opt-in for automatic and manual hand-offs, and respects any accounts you pause in Orca. Its panel and `oah status` show the setup instructions until the host confirms it.
 4. **Open the OAH panel.** Click the **OAH** gauge icon in Orca's right sidebar. The defaults are **Auto · Early when away**, **Live quota** on, and **Claude status line** on.
 
 ---
@@ -65,7 +65,7 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 
 ### Quiet 4-Tab Orca Panel
 - **Fits any sidebar width:** In a narrow sidebar, usage bars keep a readable track and their readings, account actions and waiting-session buttons wrap to the next line instead of squeezing, and only the tab strip scrolls sideways. In a wide sidebar, services and the main settings sit side by side in columns, and the panel stops at a readable width (960 px).
-- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.14.0`), with current state, reading age, and refresh icon directly below.
+- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.15.0`), with current state, reading age, and refresh icon directly below.
 - **Accounts:** Monochrome, hairline-divided rows with one-line service headers, status beside each account name, and right-aligned actions (**Early hand off**, **End cooldown**, **Hold out** / **Put back**). **Early hand off** moves the on-screen session and keeps automatic hand-off ON. The focused service follows tab switches within ~1 second.
 - **History:** Entries grouped by day (failed hand-offs highlighted in danger tone).
 - **Settings:** 6 core settings up front, grouped **Advanced** fine-tuning below, and explicit **Save / Undo** buttons for typed values.

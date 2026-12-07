@@ -114,7 +114,7 @@ export function parseAccounts(result: Json): AccountView {
         key: `${provider}:${a.id}`,
         provider,
         accountId: a.id,
-        label: name(a.email) ?? name(a.workspaceLabel) ?? a.id,
+        label: name(a.displayName) ?? name(a.email) ?? name(a.workspaceLabel) ?? a.id,
         active: isActive,
         usage: isActive ? usageFrom(rl[provider], undefined, a.id) : inactiveUsage(inactive, a.id)
       }
@@ -169,7 +169,7 @@ export function parseAccounts(result: Json): AccountView {
         key: `antigravity:${a.id}`,
         provider: 'antigravity',
         accountId: a.id,
-        label: name(a.email) ?? name(a.label) ?? a.id,
+        label: name(a.displayName) ?? name(a.email) ?? name(a.label) ?? a.id,
         active: isActive,
         // Orca includes a last reading per saved Antigravity account. Keep it as fallback for
         // inactive profiles; OAH's direct check still verifies the native agy identity separately.

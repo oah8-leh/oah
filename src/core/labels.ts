@@ -17,7 +17,7 @@ export const PROVIDER_NAME: Record<Provider, string> = {
 export const HELD_WORDS: Record<Held, { title: string; body: string }> = {
   'orca-account-switching': {
     title: 'Orca account switching setup required',
-    body: 'On the Orca host for this workspace, enable Account order and auto-switching in Settings → Experimental. Then turn on Switch accounts automatically in Settings → Accounts and confirm. OAH unlocks after it verifies both settings.'
+    body: 'On the Orca host for this workspace, turn on Switch accounts automatically in Settings → AI Provider Accounts (on older Orca builds, first enable Account order and auto-switching in Settings → Experimental). OAH unlocks once the host confirms it.'
   },
   settings: {
     title: "Auto Hand-off is waiting for Orca's settings",

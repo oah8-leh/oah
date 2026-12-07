@@ -20,14 +20,16 @@ export type UnsentDraft = { terminalId: string; text: string; queued?: boolean }
 declare module 'orca' {
   interface PluginRequests {
     /** Seats, cooldowns, parked sessions and recent history. */
-    'rotator.snapshot': { input: { refresh?: boolean; directQuota?: boolean }; output: Snapshot }
+    'rotator.snapshot': { input: { refresh?: boolean; directQuota?: boolean; server?: string }; output: Snapshot }
     /** Pause or resume automatic hand-off. */
     'rotator.pause': { input: { paused: boolean }; output: { paused: boolean } }
+    /** Pause or resume automatic hand-off for a specific paired remote server. */
+    'rotator.setServerPaused': { input: { server: string; paused: boolean }; output: { disabledServers: string[] } }
     /** Forget a seat's cooldown (e.g. after buying more usage). */
-    'rotator.clearCooldown': { input: { seatKey: string }; output: { ok: true } }
+    'rotator.clearCooldown': { input: { seatKey: string; server?: string }; output: { ok: true } }
     /** Hold an account out of rotation (automatic hand-offs skip it; handing off to it by hand
      *  still works), or put it back. Answers the held-out accounts, by seat key. */
-    'rotator.hold': { input: { seatKey: string; held: boolean }; output: { heldOut: string[] } }
+    'rotator.hold': { input: { seatKey: string; held: boolean; server?: string }; output: { heldOut: string[] } }
     /** Turn automatic hand-off on or off for one service. */
     'rotator.setService': {
       input: { provider: string; enabled: boolean }
@@ -38,7 +40,7 @@ declare module 'orca' {
     /** The Settings tab: read every shown setting (settings.ts), or with `key` and `value` change one first. */
     'rotator.settings': { input: { key?: string; value?: string | number | boolean }; output: SettingValues }
     /** Custom order: move an account one place up (-1) or down (1) in its service's order. */
-    'rotator.moveSeat': { input: { seatKey: string; by: number }; output: { ok: true } }
+    'rotator.moveSeat': { input: { seatKey: string; by: number; server?: string }; output: { ok: true } }
     /** Re-reads which service the current terminal's agent belongs to; the panel polls this
      *  while open because switching terminal tabs raises no event. */
     'rotator.focus': { input: Record<string, never>; output: { focused?: Provider } }
@@ -50,7 +52,7 @@ declare module 'orca' {
      *  anyway* sends the request again with `acceptDraft: true` and that same `draft`. The pane
      *  then moves only while it is that pane and its text is still exactly that; other text
      *  comes back as `draft` again. */
-    'rotator.switchTo': { input: { seatKey: string; acceptDraft?: boolean; draft?: UnsentDraft }; output: { message: string; draft?: UnsentDraft } }
+    'rotator.switchTo': { input: { seatKey: string; server?: string; acceptDraft?: boolean; draft?: UnsentDraft }; output: { message: string; draft?: UnsentDraft } }
     'rotator.cancelWaiting': { input: { terminalId: string }; output: { ok: true } }
     /** *Not now* to "Ask me first": the session on screen waits for another tab, with no countdown. */
     'rotator.declineHandoff': { input: { terminalId: string }; output: { ok: true } }
