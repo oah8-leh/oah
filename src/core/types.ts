@@ -76,6 +76,11 @@ export type Seat = {
   server?: string
 }
 
+/** A seat and the server it belongs to: `seatKey` and `server` always travel together in
+ *  seat-scoped requests (`switchTo`, `clearCooldown`, `hold`, `moveSeat`, `forceTo`,
+ *  `orderMoved`). `server` is unset on this computer. */
+export type SeatTarget = { seatKey: string; server?: string }
+
 export type SignalKind = 'rate_limit' | 'model_cap' | 'api_error' | 'auth'
 
 /** What an adapter read in a terminal tail. */

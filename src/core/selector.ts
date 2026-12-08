@@ -1,7 +1,7 @@
 // Which seat comes next: the chain, eligibility, Smart or the account order, switch-back, earliest reset.
 import { bucketFor } from './models.ts'
 import { NO_CONTEXT, candidateOf, headroom, rank, type SmartContext, type Tier } from './smart.ts'
-import { BLIND_COOLDOWN_CAP_MINUTES, STRIKE_TTL_MS, type CircuitState, type Config, type Provider, type Seat, type SeatHealth } from './types.ts'
+import { BLIND_COOLDOWN_CAP_MINUTES, STRIKE_TTL_MS, type CircuitState, type Config, type Provider, type Seat, type SeatHealth, type SeatTarget } from './types.ts'
 
 export type { Tier }
 
@@ -48,14 +48,14 @@ export function buildChain(seats: readonly Seat[], provider: Provider, config: C
  *  nothing the plugin decides picks it. An account the user names (the panel's hand-off to it,
  *  `oah use`) does not come through here. */
 export function heldOut(seat: Pick<Seat, 'key' | 'server'>, config: Pick<Config, 'heldOut'> | undefined): boolean {
-  return !!config?.heldOut?.includes(heldOutKey(seat.key, seat.server))
+  return !!config?.heldOut?.includes(heldOutKey({ seatKey: seat.key, server: seat.server }))
 }
 
 /** How a held-out account is stored: its seat key on this computer and `<server>|<seat key>` on a
  *  paired server, whose accounts are other accounts under the same keys (as the engine's
  *  `scopedKey`). A key that already names its server is kept. */
-export function heldOutKey(seatKey: string, server: string | undefined): string {
-  return server && !seatKey.includes('|') ? `${server}|${seatKey}` : seatKey
+export function heldOutKey(target: SeatTarget): string {
+  return target.server && !target.seatKey.includes('|') ? `${target.server}|${target.seatKey}` : target.seatKey
 }
 
 /** The held-out accounts as stored (`heldOut` in config.json): seat keys, each once. Anything

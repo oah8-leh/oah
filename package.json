@@ -1,6 +1,6 @@
 {
   "name": "orca-auto-handoff",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "Orca plugin with a background daemon and optional CLI for terminal hand-offs and early account switching. Requires Orca's account-switching experiment and automatic switching opt-in.",
   "type": "module",
   "license": "MIT",

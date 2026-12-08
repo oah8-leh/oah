@@ -110,13 +110,19 @@ export function parseAccounts(result: Json): AccountView {
 
     for (const a of accounts) {
       const isActive = activeId === a.id
+      const usage: SeatUsage =
+        a.needsSignIn === true
+          ? { known: false, source: 'unknown', reason: 'sign-in', detail: 'Sign in again in Orca Settings → AI Provider Accounts' }
+          : isActive
+            ? usageFrom(rl[provider], undefined, a.id)
+            : inactiveUsage(inactive, a.id)
       const seat: Seat = {
         key: `${provider}:${a.id}`,
         provider,
         accountId: a.id,
         label: name(a.displayName) ?? name(a.email) ?? name(a.workspaceLabel) ?? a.id,
         active: isActive,
-        usage: isActive ? usageFrom(rl[provider], undefined, a.id) : inactiveUsage(inactive, a.id)
+        usage
       }
       // Claude panes report their own usage per profile (live-usage.ts). Only the profile id is
       // taken from the account's home; the path stays out of seats, snapshots and storage.
@@ -173,7 +179,12 @@ export function parseAccounts(result: Json): AccountView {
         active: isActive,
         // Orca includes a last reading per saved Antigravity account. Keep it as fallback for
         // inactive profiles; OAH's direct check still verifies the native agy identity separately.
-        usage: isActive ? usageFrom(rl.antigravity) : usageFrom(a.usage, a)
+        usage:
+          a.needsSignIn === true
+            ? { known: false, source: 'unknown', reason: 'sign-in', detail: 'Sign in again in Orca Settings → AI Provider Accounts' }
+            : isActive
+              ? usageFrom(rl.antigravity)
+              : usageFrom(a.usage, a)
       })
       if (isActive) active.antigravity = `antigravity:${a.id}`
     }

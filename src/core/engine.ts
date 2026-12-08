@@ -55,6 +55,7 @@ import {
   type RotatorState,
   type Seat,
   type SeatHealth,
+  type SeatTarget,
   type SeenSignal,
   type Signal,
   type Snapshot,
@@ -1476,6 +1477,15 @@ export class Rotator {
           }
         }
       }
+      // Detect manual usage resets / refills (e.g. Orca's "Use reset" on Claude): a live reading
+      // dropping from >= 90% to <= 20% clears an active rate_limit cooldown on that account.
+      const prevPeak = new Map<string, number>()
+      for (const seat of parsed.seats) {
+        const cached = this.usage.seats[server ? `${server}|${seat.key}` : seat.key]
+        if (!cached) continue
+        const peak = Math.max(cached.session?.usedPercent ?? 0, cached.weekly?.usedPercent ?? 0)
+        if (peak >= 90) prevPeak.set(seat.key, peak)
+      }
       let changed = observe(this.usage, parsed.seats, now, activeSince, server)
       if (!server && (await this.observePanes(parsed.seats, now))) changed = true
       const maxAgeMs = config.usageCacheMaxAgeHours * 3_600_000
@@ -1486,8 +1496,9 @@ export class Rotator {
       for (const seat of parsed.seats) if (addSample(this.samples, seat, now, server)) sampled = true
       if (sampled) await this.deps.saveSamples(this.samples).catch(() => undefined)
       if (!nextError) {
+        const refilled = this.clearCooldownOnRefill(parsed.seats, prevPeak, now, server)
         const freed = this.clearLeftLow(parsed.seats, now, server)
-        if (this.clearStrikesByReading(parsed.seats, now, server) || freed || changedSelection) await this.save()
+        if (this.clearStrikesByReading(parsed.seats, now, server) || freed || refilled || changedSelection) await this.save()
       }
       nextView = parsed
       nextRaw = rawSeats
@@ -1608,6 +1619,29 @@ export class Rotator {
       // Oldest first, so the newest stands and one window never goes down between them.
       readings.sort((a, b) => a.asOf - b.asOf)
       for (const reading of readings) if (observeLive(this.usage, seat.key, reading, now)) changed = true
+    }
+    return changed
+  }
+
+  /** Clears an active `rate_limit` cooldown when a live Orca reading drops from >= 90% to <= 20%
+   *  (e.g. after triggering Orca's "Use reset" refill on Claude). */
+  private clearCooldownOnRefill(seats: readonly Seat[], prevPeak: ReadonlyMap<string, number>, now: number, server?: string): boolean {
+    let changed = false
+    for (const seat of seats) {
+      if (!prevPeak.has(seat.key)) continue
+      const u = seat.usage
+      if (!u.known || u.source !== 'live' || u.origin === 'pane' || exhausted(seat, now)) continue
+      const current = Math.max(u.session?.usedPercent ?? 0, u.weekly?.usedPercent ?? 0)
+      if (current > 20) continue
+      const key = scopedKey(server, seat.key)
+      const h = this.state.health[key]
+      if (!h?.cooldownUntil || h.cooldownUntil <= now) continue
+      if (h.reason && !h.reason.startsWith('rate_limit')) continue
+      delete h.cooldownUntil
+      delete h.reason
+      h.freedAt = now
+      if (Object.keys(h).length === 0) delete this.state.health[key]
+      changed = true
     }
     return changed
   }
@@ -3372,14 +3406,14 @@ export class Rotator {
   /** Custom order: the account order (`chain`) with `seatKey` moved `by` places in its service, as
    *  seat keys of every service in the project in focus. Accounts the order did not name keep
    *  their place after the named ones, as they do when the order is read. */
-  async orderMoved(seatKey: string, by: -1 | 1, targetServer?: string): Promise<string> {
+  async orderMoved(target: SeatTarget, by: -1 | 1): Promise<string> {
     const config = this.listsKnown(await this.config())
-    const server = targetServer !== undefined ? (targetServer || undefined) : await this.focusedServer()
+    const server = target.server !== undefined ? (target.server || undefined) : await this.focusedServer()
     const view = await this.accountsFor(server)
     const keys: string[] = []
     for (const provider of PROVIDERS) {
       const order = buildChain(view.seats, provider, config).map((s) => s.key)
-      const i = order.indexOf(seatKey)
+      const i = order.indexOf(target.seatKey)
       const j = i + by
       if (i >= 0 && j >= 0 && j < order.length) [order[i], order[j]] = [order[j]!, order[i]!]
       keys.push(...order)
@@ -5494,8 +5528,9 @@ export class Rotator {
 
   /** The key under which an account the panel shows is held out of rotation: the accounts shown
    *  are those of the server in focus. */
-  heldOutKey(seatKey: string, server?: string): string {
-    return heldOutKey(seatKey, server !== undefined ? (server || undefined) : this.server)
+  heldOutKey(target: SeatTarget): string {
+    const server = target.server !== undefined ? (target.server || undefined) : this.server
+    return heldOutKey({ seatKey: target.seatKey, server })
   }
 
   async selectSeat(seatKey: string, chosen?: (provider: Provider) => Promise<void>): Promise<string> {
@@ -5563,17 +5598,16 @@ export class Rotator {
    *  nothing else, passes it): the pane moves only while it is that pane and its text is still
    *  exactly that; any other text is asked about again. */
   async forceTo(
-    seatKey: string,
+    target: SeatTarget,
     chosen?: (provider: Provider) => Promise<void>,
-    acceptedDraft?: { terminalId: string; text: string },
-    targetServer?: string
+    acceptedDraft?: { terminalId: string; text: string }
   ): Promise<{ message: string; switched: boolean; provider: Provider; draft?: { terminalId: string; text: string; queued?: boolean } }> {
     const config = await this.config()
-    const server = targetServer !== undefined ? (targetServer || undefined) : await this.focusedServer()
+    const server = target.server !== undefined ? (target.server || undefined) : await this.focusedServer()
     await this.requireOrcaSetup(server)
     const view = await this.accountsFor(server, true)
-    const seat = view.seats.find((s) => s.key === seatKey)
-    if (!seat) throw Object.assign(new Error(`Unknown account ${seatKey}`), { code: 'invalid_params' })
+    const seat = view.seats.find((s) => s.key === target.seatKey)
+    if (!seat) throw Object.assign(new Error(`Unknown account ${target.seatKey}`), { code: 'invalid_params' })
     const provider = seat.provider
     const now = this.deps.now()
     const health = this.healthOf(seat.key, server)
@@ -5987,11 +6021,11 @@ export class Rotator {
   }
 
   /** The panel's *Clear*: `seatKey` is an account of `targetServer` (or the project in focus). */
-  async clearCooldown(seatKey: string, targetServer?: string): Promise<void> {
-    const server = targetServer !== undefined ? (targetServer || undefined) : await this.currentServer()
-    delete this.state.health[scopedKey(server, seatKey)]
+  async clearCooldown(target: SeatTarget): Promise<void> {
+    const server = target.server !== undefined ? (target.server || undefined) : await this.currentServer()
+    delete this.state.health[scopedKey(server, target.seatKey)]
     // A model's own limit noted on it too: the account counts as free again, for every model.
-    if (this.state.modelOut) delete this.state.modelOut[scopedKey(server, seatKey)]
+    if (this.state.modelOut) delete this.state.modelOut[scopedKey(server, target.seatKey)]
     await this.save()
     this.publishNow()
   }

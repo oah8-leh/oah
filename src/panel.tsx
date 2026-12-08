@@ -179,7 +179,7 @@ function switchTo(seatKey: string, accepted?: UnsentDraft): Promise<void> {
       const target = server ? { server } : {}
       const result = await plugin.request(
         'rotator.switchTo',
-        accepted ? { seatKey, ...target, acceptDraft: true, draft: accepted } : { seatKey, ...target },
+        accepted ? { target: { seatKey, ...target }, acceptDraft: true, draft: accepted } : { target: { seatKey, ...target } },
         { timeoutMs: SWITCH_TIMEOUT_MS }
       )
       if (!result.draft) return result.message
@@ -626,7 +626,7 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
               disabled={isBusy(`clear:${seat.key}`)}
               onPress={() => act(`clear:${seat.key}`, async () => {
                 const server = read(snapshot)?.server
-                await plugin.request('rotator.clearCooldown', { seatKey: seat.key, ...(server ? { server } : {}) })
+                await plugin.request('rotator.clearCooldown', { target: { seatKey: seat.key, ...(server ? { server } : {}) } })
               })}
             />
           ) : null}
@@ -641,7 +641,7 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
             disabled={isBusy(`hold:${seat.key}`)}
             onPress={() => act(`hold:${seat.key}`, async () => {
               const server = read(snapshot)?.server
-              await plugin.request('rotator.hold', { seatKey: seat.key, held: !seat.heldOut, ...(server ? { server } : {}) })
+              await plugin.request('rotator.hold', { target: { seatKey: seat.key, ...(server ? { server } : {}) }, held: !seat.heldOut })
             })}
           />
           {/* While it asks, the question sits below and the button gives way to it. */}
@@ -752,7 +752,7 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
 function moveSeat(seatKey: string, by: -1 | 1): void {
   void act(`move:${seatKey}`, async () => {
     const server = read(snapshot)?.server
-    await plugin.request('rotator.moveSeat', { seatKey, by, ...(server ? { server } : {}) })
+    await plugin.request('rotator.moveSeat', { target: { seatKey, ...(server ? { server } : {}) }, by })
   })
 }
 

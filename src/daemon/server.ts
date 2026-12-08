@@ -585,14 +585,15 @@ export class OahDaemon {
         return this.store.settingValues()
       }
       case 'moveSeat': {
-        if (typeof p.seatKey !== 'string' || (p.by !== -1 && p.by !== 1)) {
+        const target = p.target
+        if (typeof target?.seatKey !== 'string' || (p.by !== -1 && p.by !== 1)) {
           throw new Error('seatKey and by (-1 or 1) are required')
         }
-        const targetServer = typeof p.server === 'string' ? p.server : undefined
+        const targetServer = typeof target?.server === 'string' ? target.server : undefined
         this.rotator.notePresence()
         await this.inTurn(async () => {
           const resolved = targetServer !== undefined ? (targetServer || undefined) : await this.rotator.currentServer()
-          const chain = await this.rotator.orderMoved(p.seatKey, p.by, resolved ?? '')
+          const chain = await this.rotator.orderMoved(target, p.by)
           if (resolved) this.store.setServerChain(resolved, chain)
           else this.store.setSetting('chain', chain)
           await this.rotator.refreshServices()
@@ -600,19 +601,20 @@ export class OahDaemon {
         return { ok: true }
       }
       case 'clearCooldown': {
-        if (typeof p.seatKey !== 'string') throw new Error('seatKey is required')
-        const targetServer = typeof p.server === 'string' ? p.server : undefined
+        const target = p.target
+        if (typeof target?.seatKey !== 'string') throw new Error('seatKey is required')
         this.rotator.notePresence()
-        await this.rotator.clearCooldown(p.seatKey, targetServer)
+        await this.rotator.clearCooldown(target)
         return { ok: true }
       }
       case 'hold': {
         // Holds an account out of rotation, or puts it back (`heldOut` in config.json).
-        if (typeof p.seatKey !== 'string' || !p.seatKey.trim() || typeof p.held !== 'boolean') {
+        const target = p.target
+        if (typeof target?.seatKey !== 'string' || !target.seatKey.trim() || typeof p.held !== 'boolean') {
           throw new Error('seatKey and held (boolean) are required')
         }
-        const seatKey = p.seatKey.trim()
-        const targetServer = typeof p.server === 'string' ? p.server : undefined
+        const seatKey = target.seatKey.trim()
+        const targetServer = typeof target.server === 'string' ? target.server : undefined
         const resolved = targetServer !== undefined ? (targetServer || undefined) : await this.rotator.currentServer()
         // Only an account that is listed can be held out; any key can be put back (one that is
         // no longer listed too).
@@ -623,22 +625,22 @@ export class OahDaemon {
         }
         this.rotator.notePresence()
         // The accounts shown are those of the target server, and a hold is kept for that server.
-        const heldOut = this.store.setHeldOut(this.rotator.heldOutKey(seatKey, resolved ?? ''), p.held)
+        const heldOut = this.store.setHeldOut(this.rotator.heldOutKey({ seatKey, server: resolved }), p.held)
         await this.rotator.refreshServices()
         // What waits for an account may have somewhere to go now, or nowhere.
         this.scheduleTick()
         return { heldOut }
       }
       case 'switchTo': {
-        if (typeof p.seatKey !== 'string') throw new Error('seatKey is required')
-        const targetServer = typeof p.server === 'string' ? p.server : undefined
+        const target = p.target
+        if (typeof target?.seatKey !== 'string') throw new Error('seatKey is required')
         this.rotator.notePresence()
         const accepted =
           p.acceptDraft === true && typeof p.draft?.terminalId === 'string' && typeof p.draft?.text === 'string'
             ? { terminalId: p.draft.terminalId, text: p.draft.text }
             : undefined
         // An early hand-off by hand: automatic hand-off stays on and goes on by its usual rules.
-        const { message, switched, draft } = await this.rotator.forceTo(p.seatKey, undefined, accepted, targetServer)
+        const { message, switched, draft } = await this.rotator.forceTo(target, undefined, accepted)
         if (draft !== undefined) return { message, draft }
         if (switched) this.rotator.publishNow()
         return { message }

@@ -936,7 +936,7 @@ test('Who restarts terminal sessions: Orca. The session on screen is still held 
   const worker = await w.mount()
   w.advance(301_000)
   await worker.emit('agent.status.changed', statusEvent('t1'))
-  await worker.request('rotator.clearCooldown', { seatKey: 'claude:c9' })
+  await worker.request('rotator.clearCooldown', { target: { seatKey: 'claude:c9' }})
   w.advance(61_000)
   await w.rotator.tick()
   // Held like any session on screen: the selection is not changed under it (Orca would restart it).
@@ -2465,7 +2465,7 @@ test('early hand-off by hand: selects the account and leaves automatic hand-off 
   })
   const worker = await w.mount()
   // c1 is healthy and first in the chain; the user still wants another account.
-  const { message } = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  const { message } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
   assert.match(message, /new sessions start on/)
   assert.ok(!/automatic hand-off is now off/.test(message))
   assert.deepEqual(w.cliCalls.filter((c) => c.startsWith('select')), ['select claude c2'])
@@ -2493,7 +2493,7 @@ test('manual switch: the pane in the current tab moves at once when it is betwee
     activeTerminals: ['t1']
   })
   const worker = await w.mount()
-  const { message } = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  const { message } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
   assert.match(message, /this session was handed off/)
   assert.deepEqual(w.host.callsOf('terminal.close').map((c: any) => c.terminalId), ['t1'])
   assert.equal(w.host.callsOf('agent.resume').length, 1)
@@ -2513,7 +2513,7 @@ test('manual switch: the session on screen can be handed off to the account new 
     state: { paneSeat: { t1: 'claude:c2' } }
   })
   const worker = await w.mount()
-  const { message } = await worker.request('rotator.switchTo', { seatKey: 'claude:c1' })
+  const { message } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c1' }})
   assert.match(message, /this session was handed off/)
   assert.deepEqual(w.cliCalls.filter((c) => c.startsWith('select')), [])
   assert.deepEqual(w.host.callsOf('terminal.close').map((c: any) => c.terminalId), ['t1'])
@@ -2521,7 +2521,7 @@ test('manual switch: the session on screen can be handed off to the account new 
   assert.equal(state.paneSeat.t2, 'claude:c1')
   assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), reason: 'manual', from: 'claude:c2', to: 'claude:c1' })
   // Now on c1 itself: nothing left to hand off.
-  assert.match((await worker.request('rotator.switchTo', { seatKey: 'claude:c1' })).message, /already start on/)
+  assert.match((await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c1' }})).message, /already start on/)
   await worker.deactivate()
 })
 
@@ -2533,12 +2533,12 @@ test('manual switch: a working pane is left alone; an already selected or limite
     activeTerminals: ['t1']
   })
   const worker = await w.mount()
-  const { message } = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  const { message } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
   assert.match(message, /keeps its account while it works/)
   assert.equal(w.host.callsOf('terminal.close').length, 0)
-  assert.match((await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })).message, /already start on/)
+  assert.match((await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})).message, /already start on/)
   w.rotator.state.health['claude:c3'] = { cooldownUntil: w.rotator['deps'].now() + 3_600_000, reason: 'rate_limit' }
-  assert.match((await worker.request('rotator.switchTo', { seatKey: 'claude:c3' })).message, /limited until/)
+  assert.match((await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c3' }})).message, /limited until/)
   assert.deepEqual(w.cliCalls.filter((c) => c.startsWith('select')), ['select claude c2'])
   await worker.deactivate()
 })
@@ -2556,7 +2556,7 @@ test('manual switch: the chosen account takes the pane in the tab whatever its h
     state: { paneSeat: { t1: 'claude:c1' }, lastAutoSwitchAt: { claude: 1_000_000 - 1000 }, probation: { claude: { key: 'claude:c1', until: 1_000_000 + 10 * MIN } } }
   })
   const worker = await w.mount()
-  const { message } = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  const { message } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
   assert.match(message, /this session was handed off/)
   assert.deepEqual(selects(w), ['select claude c2'])
   assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 't1' }])
@@ -2582,7 +2582,7 @@ test('manual switch: the pane in the tab moves as the confirmation says, also wh
       state: { paneSeat: { t1: 'claude:c1' } }
     })
     const worker = await w.mount()
-    const { message } = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+    const { message } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
     assert.match(message, /this session was handed off/, label)
     assert.deepEqual(selects(w), ['select claude c2'], label)
     assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 't1' }], label)
@@ -2608,7 +2608,7 @@ test('manual switch: unsent text in the pane is asked about; without the answer 
   for (const how of ['screen', 'orca'] as const) {
     const w = idleInTab(how === 'screen' ? { tails: { t1: ['⏺ Done.', ...DRAFT_BOX] } } : { drafts: { t1: '  also update the docs ' } })
     const worker = await w.mount()
-    const answer = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+    const answer = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
     assert.deepEqual(answer.draft, { terminalId: 't1', text: 'also update the docs' }, how)
     assert.match(answer.message, /nothing was handed off/, how)
     // Nothing changed: no account selected, the service still on, the pane as it was.
@@ -2621,7 +2621,7 @@ test('manual switch: unsent text in the pane is asked about; without the answer 
     assert.deepEqual(stored(w)?.history ?? [], [], how)
     // `acceptDraft` alone, or anything but `true`, or the text without it, accepts nothing.
     for (const input of [{ acceptDraft: true }, { acceptDraft: 'yes' as never, draft: answer.draft! }, { draft: answer.draft! }, { acceptDraft: true, draft: 'also update the docs' as never }]) {
-      const again = await worker.request('rotator.switchTo', { seatKey: 'claude:c2', ...input })
+      const again = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }, ...input })
       assert.deepEqual(again.draft, answer.draft, `${how} ${JSON.stringify(input)}`)
       assert.deepEqual(selects(w), [], how)
       assert.equal(w.host.callsOf('terminal.close').length, 0, how)
@@ -2633,8 +2633,8 @@ test('manual switch: unsent text in the pane is asked about; without the answer 
 test('manual switch: with the text accepted by the second confirmation the pane moves; automatic hand-off stays on', async () => {
   const w = idleInTab({ drafts: { t1: 'also update the docs' } })
   const worker = await w.mount()
-  const asked = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
-  const { message, draft } = await worker.request('rotator.switchTo', { seatKey: 'claude:c2', acceptDraft: true, draft: asked.draft! })
+  const asked = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
+  const { message, draft } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }, acceptDraft: true, draft: asked.draft! })
   assert.equal(draft, undefined)
   assert.match(message, /new sessions start on two@example\.test; this session was handed off/)
   assert.ok(!/automatic hand-off is now off/.test(message))
@@ -2650,19 +2650,19 @@ test('manual switch: text that changed since it was shown, or another pane\u2019
   const drafts: Record<string, string> = { t1: 'also update the docs' }
   const w = idleInTab({ drafts })
   const worker = await w.mount()
-  const first = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  const first = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
   // The user typed on before pressing *Hand off anyway*.
   drafts.t1 = 'also update the docs and the changelog'
-  const second = await worker.request('rotator.switchTo', { seatKey: 'claude:c2', acceptDraft: true, draft: first.draft! })
+  const second = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }, acceptDraft: true, draft: first.draft! })
   assert.deepEqual(second.draft, { terminalId: 't1', text: 'also update the docs and the changelog' })
   assert.deepEqual(selects(w), [])
   assert.equal(w.host.callsOf('terminal.close').length, 0)
   // The same words accepted for another pane do not cover this one.
-  const other = await worker.request('rotator.switchTo', { seatKey: 'claude:c2', acceptDraft: true, draft: { terminalId: 't9', text: drafts.t1 } })
+  const other = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }, acceptDraft: true, draft: { terminalId: 't9', text: drafts.t1 } })
   assert.deepEqual(other.draft, second.draft)
   assert.equal(w.host.callsOf('terminal.close').length, 0)
   // Asked again and accepted as it is now: the pane moves.
-  const third = await worker.request('rotator.switchTo', { seatKey: 'claude:c2', acceptDraft: true, draft: second.draft! })
+  const third = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }, acceptDraft: true, draft: second.draft! })
   assert.match(third.message, /this session was handed off/)
   assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 't1' }])
   await worker.deactivate()
@@ -2674,7 +2674,7 @@ test('manual switch: text that changed since it was shown, or another pane\u2019
   Object.defineProperty(late, 't1', { enumerable: true, get: () => (reads++ === 0 ? 'also update the docs' : 'also update the docs, and then') })
   const race = idleInTab({ drafts: late })
   const worker2 = await race.mount()
-  const { message, draft } = await worker2.request('rotator.switchTo', { seatKey: 'claude:c2', acceptDraft: true, draft: { terminalId: 't1', text: 'also update the docs' } })
+  const { message, draft } = await worker2.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }, acceptDraft: true, draft: { terminalId: 't1', text: 'also update the docs' } })
   assert.equal(draft, undefined)
   assert.match(message, /new sessions start on two@example\.test; this session has unsent text in its input box and keeps its account/)
   assert.deepEqual(selects(race), ['select claude c2'])
@@ -2689,7 +2689,7 @@ test('manual switch: accepting the text lifts no other guard: never in the middl
   for (const busy of ['working', 'blocked'] as const) {
     const w = idleInTab({ panes: [{ terminalId: 't1', agent: 'claude', state: busy, sessionId: 's1' }], drafts: { t1: 'also update the docs' } })
     const worker = await w.mount()
-    const { message, draft } = await worker.request('rotator.switchTo', { seatKey: 'claude:c2', ...accepted })
+    const { message, draft } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }, ...accepted })
     assert.equal(draft, undefined, busy)
     assert.match(message, /keeps its account while it works/, busy)
     assert.equal(w.host.callsOf('terminal.close').length, 0, busy)
@@ -2705,7 +2705,7 @@ test('manual switch: accepting the text lifts no other guard: never in the middl
     }
   })
   let worker = await started.mount()
-  const late = await worker.request('rotator.switchTo', { seatKey: 'claude:c2', ...accepted })
+  const late = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }, ...accepted })
   assert.match(late.message, /keeps its account while it works/)
   assert.equal(started.host.callsOf('terminal.close').length, 0)
   await worker.deactivate()
@@ -2713,12 +2713,12 @@ test('manual switch: accepting the text lifts no other guard: never in the middl
   const cooled = idleInTab({ drafts: { t1: 'also update the docs' } })
   worker = await cooled.mount()
   cooled.rotator.state.health['claude:c2'] = { cooldownUntil: cooled.rotator['deps'].now() + 3_600_000, reason: 'rate_limit' }
-  const refused = await worker.request('rotator.switchTo', { seatKey: 'claude:c2', ...accepted })
+  const refused = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }, ...accepted })
   assert.match(refused.message, /limited until/)
   assert.deepEqual(selects(cooled), [])
   assert.equal(cooled.host.callsOf('terminal.close').length, 0)
   // Another service's account never takes the Claude pane.
-  const codex = await worker.request('rotator.switchTo', { seatKey: 'codex:x2', ...accepted })
+  const codex = await worker.request('rotator.switchTo', { target: { seatKey: 'codex:x2' }, ...accepted })
   assert.equal(codex.draft, undefined)
   assert.equal(cooled.host.callsOf('terminal.close').length, 0)
   await worker.deactivate()
@@ -2730,7 +2730,7 @@ test('queued messages ("Press up to edit queued messages") count as unsent input
   for (const extra of [{ drafts: { t1: HINT } }, { drafts: { t1: `  ${HINT}\n` } }]) {
     const w = idleInTab(extra)
     const worker = await w.mount()
-    const { draft } = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+    const { draft } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
     assert.equal(draft?.terminalId, 't1', JSON.stringify(extra))
     // Said as queued messages, not as text the user typed.
     assert.equal(draft?.queued, true, JSON.stringify(extra))
@@ -2771,7 +2771,7 @@ test('manual switch: a pane in the middle of a turn is left alone, also by the c
     assert.match(String(await worker.command('rotator.swapThisPane')), /in the middle of a turn/, busy)
     assert.deepEqual(selects(w), [], busy)
     assert.equal(w.host.callsOf('terminal.close').length, 0, busy)
-    const { message } = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+    const { message } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
     assert.match(message, /keeps its account while it works/, busy)
     assert.equal(w.host.callsOf('terminal.close').length, 0, busy)
     assert.equal(w.host.callsOf('agent.resume').length, 0, busy)
@@ -2800,7 +2800,7 @@ test('manual switch: a timer tick that comes while the switch is still being car
     }
   })
   const worker = await w.mount()
-  const { message } = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  const { message } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
   assert.ok(ticked, 'a tick ran during the switch')
   assert.match(message, /new sessions start on two@example\.test/)
   // Automatic hand-off stays on, and (Auto picks by room, with no going back) the choice stands.
@@ -3284,11 +3284,11 @@ test('the panel is told the mode and when sessions hand off', async () => {
   assert.equal(snap.atLimitOnly, true)
   assert.deepEqual(snap.order?.claude?.slice(0, 2), ['claude:c3', 'claude:c1'])
   // The arrows: c1 up, then c3 down again; the order is saved as the account order setting.
-  await worker.request('rotator.moveSeat', { seatKey: 'claude:c1', by: -1 })
+  await worker.request('rotator.moveSeat', { target: { seatKey: 'claude:c1' }, by: -1 })
   assert.match(String(ordered.host.data().settings.chain), /^claude:c1, claude:c3/)
   // An entry for an account this project does not list (another Orca server's) is kept.
   assert.match(String(ordered.host.data().settings.chain), /claude:elsewhere$/)
-  await assert.rejects(worker.request('rotator.moveSeat', { seatKey: 'claude:c1', by: 2 }))
+  await assert.rejects(worker.request('rotator.moveSeat', { target: { seatKey: 'claude:c1' }, by: 2 }))
   await worker.deactivate()
 })
 
@@ -3643,7 +3643,7 @@ test('Orca setup blocks automatic terminal hand-offs and manual selections until
   setup = 'off'
   await w.rotator.accounts(true)
   await assert.rejects(w.rotator.selectNext('claude'), /OAH unlocks once the host confirms it/)
-  await assert.rejects(w.rotator.forceTo('claude:c2'), /OAH unlocks once the host confirms it/)
+  await assert.rejects(w.rotator.forceTo({ seatKey: 'claude:c2' }), /OAH unlocks once the host confirms it/)
   setup = 'on'
   await w.rotator.accounts(true)
   assert.equal(w.rotator.snapshot().held, undefined)
@@ -5200,7 +5200,7 @@ test('per server: a limit and a switch on a paired server leave this computer’
   const remote = await worker.request('rotator.snapshot', { refresh: true })
   assert.equal(remote.server, 'remote-box')
   assert.ok(remote.seats.find((s) => s.key === 'claude:c1')?.cooldownUntil)
-  await worker.request('rotator.clearCooldown', { seatKey: 'claude:c1' })
+  await worker.request('rotator.clearCooldown', { target: { seatKey: 'claude:c1' }})
   state = stored(w)
   assert.equal(state.health['remote-box|claude:c1'], undefined)
   assert.ok(state.leftLow?.['claude:c1'])
@@ -5476,7 +5476,7 @@ test('per server: a choice made by hand goes to the server whose accounts were s
     const worker = await w.mount()
     armed = true
     if (how === 'command') await w.rotator.selectSeat('claude:c2')
-    else await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+    else await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
     assert.equal(w.rotator.server, 'remote-box', how)
     // This computer's c2, and nothing on the paired server: no selection, no pane closed there.
     assert.deepEqual(w.cliCalls.filter((c) => c.startsWith('select')), ['select claude c2'], how)
@@ -5687,7 +5687,7 @@ test('fail closed, by hand: "Hand off to this account" says it could not check t
   for (const how of ['draft-error', 'draft-no-answer', 'agents'] as const) {
     const w = idleInTab(how === 'agents' ? { agentsListFails: (params) => !!params?.workspaceId } : { drafts: { t1: how === 'draft-error' ? '!' : '?' } })
     const worker = await w.mount()
-    const answer = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+    const answer = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
     assert.match(answer.message, /^Claude: Orca could not be asked whether this session is between turns with an empty input box, so nothing was handed off/, how)
     assert.equal(answer.draft, undefined, how)
     assert.deepEqual(selects(w), [], how)
@@ -5695,7 +5695,7 @@ test('fail closed, by hand: "Hand off to this account" says it could not check t
     assert.equal(w.host.callsOf('terminal.close').length, 0, how)
     assert.equal(w.host.callsOf('agent.resume').length, 0, how)
     // Agreeing to lose text changes nothing: there is no text to agree about.
-    const again = await worker.request('rotator.switchTo', { seatKey: 'claude:c2', acceptDraft: true, draft: { terminalId: 't1', text: '' } })
+    const again = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }, acceptDraft: true, draft: { terminalId: 't1', text: '' } })
     assert.match(again.message, /could not be asked/, how)
     assert.equal(w.host.callsOf('terminal.close').length, 0, how)
     // The command that moves this workspace's agent says the same and moves nothing.
@@ -5716,7 +5716,7 @@ test('fail closed, by hand: a session that cannot be checked once the account is
     await select(provider, accountId, server)
     drafts.t1 = '!'
   }
-  const { message } = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  const { message } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
   assert.deepEqual(selects(w), ['select claude c2'])
   assert.match(message, /Orca could not be asked about this session, so it was not handed off and keeps its account/)
   assert.equal(w.host.callsOf('terminal.close').length, 0)
@@ -5814,7 +5814,7 @@ test('the first message is typed only where work was interrupted: not after an e
   // By hand: the user is there and types what they want.
   const hand = idleInTab()
   worker = await hand.mount()
-  assert.match((await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })).message, /this session was handed off/)
+  assert.match((await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})).message, /this session was handed off/)
   assert.deepEqual(hand.typed, [])
   await worker.deactivate()
 
@@ -5965,7 +5965,7 @@ test('the terminal you are on: a sign of you stops the countdown; Hand off now m
   w.advance(301_000)
   await worker.emit('agent.status.changed', statusEvent('t1'))
   // Using the panel is a sign of the user.
-  await worker.request('rotator.clearCooldown', { seatKey: 'claude:c9' })
+  await worker.request('rotator.clearCooldown', { target: { seatKey: 'claude:c9' }})
   w.advance(61_000)
   await w.rotator.tick()
   assert.equal(w.host.callsOf('agent.resume').length, 0)
@@ -6537,12 +6537,12 @@ test('the session on screen: one countdown notice and one "not handed off" notic
   await worker.emit('agent.status.changed', statusEvent('t1'))
   for (let i = 0; i < 3; i++) {
     // You show up (the countdown stops), then leave again (it starts over).
-    await worker.request('rotator.clearCooldown', { seatKey: 'claude:c9' })
+    await worker.request('rotator.clearCooldown', { target: { seatKey: 'claude:c9' }})
     w.advance(10_000)
     await w.rotator.tick()
     w.advance(301_000)
     await w.rotator.tick()
-    await worker.request('rotator.clearCooldown', { seatKey: 'claude:c9' })
+    await worker.request('rotator.clearCooldown', { target: { seatKey: 'claude:c9' }})
     await w.rotator.tick()
   }
   assert.equal(bodies(w).filter((b) => /hands off (to .* )?in 20 s/.test(b)).length, 1, bodies(w).join(' | '))
@@ -6553,7 +6553,7 @@ test('the session on screen: one countdown notice and one "not handed off" notic
 test('a hand-off by hand takes plain unsent text along and puts it back; no question is asked', async () => {
   const w = idleInTab({ drafts: { t1: 'also update the docs' }, settings: { restore_unsent_text: true } })
   const worker = await w.mount()
-  const answer = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  const answer = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
   assert.equal(answer.draft, undefined)
   assert.match(answer.message, /this session was handed off/)
   assert.equal(w.host.callsOf('agent.resume').length, 1)
@@ -6800,11 +6800,11 @@ test('panel requests: a value that is no yes or no changes nothing; the arrows s
   assert.equal(w.host.data().settings.service_claude, false)
   assert.equal(w.rotator.services.claude, false)
   await assert.rejects(worker.request('rotator.cancelWaiting', {} as never))
-  await assert.rejects(worker.request('rotator.clearCooldown', {} as never))
-  await assert.rejects(worker.request('rotator.switchTo', {} as never))
+  await assert.rejects(worker.request('rotator.clearCooldown', { target: {} as never }))
+  await assert.rejects(worker.request('rotator.switchTo', { target: {} as never }))
   // The answer to an arrow already has the new order (no tick in between).
   assert.deepEqual(w.rotator.snapshot().order?.claude?.slice(0, 2), ['claude:c3', 'claude:c1'])
-  await worker.request('rotator.moveSeat', { seatKey: 'claude:c1', by: -1 })
+  await worker.request('rotator.moveSeat', { target: { seatKey: 'claude:c1' }, by: -1 })
   assert.deepEqual(w.rotator.snapshot().order?.claude?.slice(0, 2), ['claude:c1', 'claude:c3'])
   await worker.deactivate()
 })
@@ -7970,7 +7970,7 @@ test('fail closed, said: while the settings cannot be read the snapshot says why
   // The Settings tab is not given the defaults as if they were chosen.
   await assert.rejects(worker.request('rotator.settings', {}))
   // The custom order starts from the stored list: no change while it cannot be read.
-  await assert.rejects(worker.request('rotator.moveSeat', { seatKey: 'claude:c2', by: -1 }), /could not be read yet/)
+  await assert.rejects(worker.request('rotator.moveSeat', { target: { seatKey: 'claude:c2' }, by: -1 }), /could not be read yet/)
   assert.deepEqual(w.host.callsOf('settings.set'), [])
   // The worker's next tick asks again (the upgrade check waited on the same answer).
   down = false
@@ -8003,7 +8003,7 @@ test('fail closed, said: an upgrade that cannot be finished is said in the snaps
   const failing = new Set(['timing'])
   faults.set = (key) => failing.has(key)
   // An early hand-off by hand still works while held, and turns nothing off.
-  const said = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  const said = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
   assert.ok(!/automatic hand-off is now off/.test(said.message), said.message)
   assert.notEqual(w.host.data().settings.service_claude, false)
   assert.ok(w.cliCalls.includes('select claude c2'), w.cliCalls.join(','))
@@ -8443,7 +8443,7 @@ test('very long unsent text: up to 4000 characters it goes along whole; longer, 
     assert.ok(bodies(w).some((b) => /Send or clear the text you were typing/.test(b)), bodies(w).join(' | '))
     assert.ok(JSON.stringify(stored(w)).length < 20_000, 'the text is not stored')
     // By hand the panel asks first, as for a pasted image: the text comes back to be shown.
-    const asked = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+    const asked = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
     assert.deepEqual(closed(w), [])
     assert.equal(w.rotator.snapshot().waiting.length, 1)
     assert.ok(asked.draft === undefined || asked.draft.text.length === text.length)
@@ -9214,7 +9214,7 @@ test('Antigravity early hand-off waits for agy sign-in, sends the dropped summar
     { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined }, { tick: false }) } },
     { host }
   )
-  const res = await worker.request('rotator.switchTo', { seatKey: 'antigravity:agy-2' })
+  const res = await worker.request('rotator.switchTo', { target: { seatKey: 'antigravity:agy-2' }})
   assert.match(res.message, /handed off/i)
   // Multi-line summary: pasted bracketed, then Enter on its own.
   assert.equal(typed.length, 2)
@@ -9274,7 +9274,7 @@ test('Antigravity early hand-off does not send a duplicate prompt when Orca alre
     { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined }, { tick: false }) } },
     { host }
   )
-  const res = await worker.request('rotator.switchTo', { seatKey: 'antigravity:agy-2' })
+  const res = await worker.request('rotator.switchTo', { target: { seatKey: 'antigravity:agy-2' }})
   assert.match(res.message, /handed off/i)
   assert.equal(typed.length, 0)
   assert.deepEqual(panes.map((p) => p.terminalId), ['t2'])
@@ -9322,7 +9322,7 @@ test('Antigravity early hand-off keeps the old pane open if the new agy session 
     { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined }, { tick: false }) } },
     { host }
   )
-  await worker.request('rotator.switchTo', { seatKey: 'antigravity:agy-2' })
+  await worker.request('rotator.switchTo', { target: { seatKey: 'antigravity:agy-2' }})
   assert.deepEqual(closed, ['t2'], 'stuck new agy terminal should be cleaned up while keeping old pane t1 open')
   assert.equal(panes.some((p) => p.terminalId === 't1'), true)
   await worker.deactivate()
@@ -9394,7 +9394,7 @@ test('summary hand-off blocked by an input choice surfaces the new terminal, wai
     { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined }, { tick: false }) } },
     { host }
   )
-  const res = await worker.request('rotator.switchTo', { seatKey: 'antigravity:agy-2' })
+  const res = await worker.request('rotator.switchTo', { target: { seatKey: 'antigravity:agy-2' }})
   assert.match(res.message, /handed off/i)
   assert.equal(focused[0], 't2', 'blocked new terminal must be surfaced into a tab immediately')
   assert.ok(notifications.some((n) => /waiting on an input choice/i.test(n)))
@@ -9453,7 +9453,7 @@ test('summary hand-off stuck on an unclassified input choice never types into it
     { default: async (orca: OrcaWorkerApi) => { await activateWith(likeOrca(orca), { cli, now: () => 1_000_000, sleep: async () => undefined }, { tick: false }) } },
     { host }
   )
-  const res = await worker.request('rotator.switchTo', { seatKey: 'antigravity:agy-2' })
+  const res = await worker.request('rotator.switchTo', { target: { seatKey: 'antigravity:agy-2' }})
   assert.match(res.message, /input choice/i)
   assert.deepEqual(typed, [], 'must never type the hand-off summary into an input choice menu')
   assert.deepEqual(closed, [], 'must keep both the old pane and the surfaced new pane open')
@@ -9752,7 +9752,7 @@ test('Move back: the newest hand-off goes back to the account it left, unless th
   // Not the newest hand-off's pane: refused.
   assert.equal((await worker.request('rotator.moveBack', { terminalId: 't1' })).moved, false)
   // Its cooldown ended (bought more usage): it moves back.
-  await worker.request('rotator.clearCooldown', { seatKey: 'claude:c1' })
+  await worker.request('rotator.clearCooldown', { target: { seatKey: 'claude:c1' }})
   const back = await worker.request('rotator.moveBack', { terminalId: 't2' })
   assert.equal(back.moved, true, back.message)
   assert.deepEqual(w.host.callsOf('terminal.close').at(-1), { terminalId: 't2' })
@@ -9763,7 +9763,7 @@ test('Move back: the newest hand-off goes back to the account it left, unless th
   const old = world({ panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }], tails: { t1: fx.CLAUDE_SESSION_LIMIT } })
   const w2 = await old.mount()
   await w2.emit('agent.status.changed', statusEvent('t1'))
-  await w2.request('rotator.clearCooldown', { seatKey: 'claude:c1' })
+  await w2.request('rotator.clearCooldown', { target: { seatKey: 'claude:c1' } })
   old.advance(11 * MIN)
   const late = await w2.request('rotator.moveBack', { terminalId: 't2' })
   assert.equal(late.moved, false)
@@ -9814,7 +9814,7 @@ test('heads-up: a Low account under the session on screen is shown, not moved; D
   // Hand off (the panel's early hand-off to that account): it moves, and the heads-up ends.
   await worker.emit('agent.status.changed', statusEvent('t1', 'done', 6))
   assert.ok(shown.rotator.snapshot().lowOnScreen)
-  const answer = await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  const answer = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
   assert.match(answer.message, /this session was handed off/)
   assert.equal(shown.host.callsOf('agent.resume').length, 1)
   assert.equal(shown.rotator.snapshot().lowOnScreen, undefined)
@@ -9971,7 +9971,7 @@ test('held out: with room only on a held-out account the session waits, the noti
   assert.deepEqual(selects(w), [])
   assert.equal(stored(w).waiting.length, 1)
   // Put back in rotation: the waiting session goes there at the next look.
-  assert.deepEqual(await worker.request('rotator.hold', { seatKey: 'claude:c2', held: false }), { heldOut: [] })
+  assert.deepEqual(await worker.request('rotator.hold', { target: { seatKey: 'claude:c2' }, held: false }), { heldOut: [] })
   await w.rotator.tick()
   assert.deepEqual(selects(w), ['select claude c2'])
   state = stored(w)
@@ -10072,7 +10072,7 @@ test('held out: chosen by hand it works, and the selection then stays on it; the
   // Not held out: Custom order takes the selection back to c1 once the switch cooldown is over.
   const plain = world({ panes: [], tails: {}, claudeUsage: { session: 5, weekly: 5 }, settings })
   let worker = await plain.mount()
-  await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })
+  await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})
   plain.advance(6 * MIN)
   await plain.rotator.tick()
   assert.deepEqual(selects(plain), ['select claude c2', 'select claude c1'])
@@ -10080,7 +10080,7 @@ test('held out: chosen by hand it works, and the selection then stays on it; the
 
   const w = world({ panes: [], tails: {}, claudeUsage: { session: 5, weekly: 5 }, settings, storage: { heldOut: ['claude:c2'] } })
   worker = await w.mount()
-  assert.match((await worker.request('rotator.switchTo', { seatKey: 'claude:c2' })).message, /Claude: new sessions start on two/)
+  assert.match((await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' }})).message, /Claude: new sessions start on two/)
   w.advance(6 * MIN)
   await w.rotator.tick()
   w.advance(6 * MIN)
@@ -10118,9 +10118,9 @@ test('held out: the heads-up for the session on screen never suggests a held-out
   const heldOf = () => w.rotator.snapshot().seats.filter((s) => s.heldOut).map((s) => s.key)
   assert.deepEqual(heldOf(), ['claude:c2'])
   // The panel's Hold out and Put back.
-  assert.deepEqual(await worker.request('rotator.hold', { seatKey: 'claude:c3', held: true }), { heldOut: ['claude:c2', 'claude:c3'] })
+  assert.deepEqual(await worker.request('rotator.hold', { target: { seatKey: 'claude:c3' }, held: true }), { heldOut: ['claude:c2', 'claude:c3'] })
   assert.deepEqual(heldOf(), ['claude:c2', 'claude:c3'])
-  await worker.request('rotator.hold', { seatKey: 'claude:c2', held: false })
+  await worker.request('rotator.hold', { target: { seatKey: 'claude:c2' }, held: false })
   assert.deepEqual(heldOf(), ['claude:c3'])
   await worker.deactivate()
 })
@@ -10309,7 +10309,7 @@ test('a model\'s own limit marks that model on the account and does not cool the
   // End cooldown: the account counts as free again, for that model too.
   const cleared = marked(FABLE)
   worker = await cleared.mount()
-  await worker.request('rotator.clearCooldown', { seatKey: 'claude:c2' })
+  await worker.request('rotator.clearCooldown', { target: { seatKey: 'claude:c2' }})
   assert.equal(cleared.rotator.state.modelOut?.['claude:c2'], undefined)
   await worker.emit('agent.status.changed', statusEvent('t1'))
   assert.deepEqual(selects(cleared), ['select claude c2'])
@@ -10498,4 +10498,60 @@ test('Orca 1.4.292+ compatibility: boolean automaticAccountSwitching, legacy acc
   assert.equal(parsed.seats.find((s) => s.key === 'claude:c1')?.label, 'Work Pro')
   assert.equal(parsed.seats.find((s) => s.key === 'claude:c2')?.label, 'two@example.test')
   assert.equal(parsed.seats.find((s) => s.key === 'antigravity:a1')?.label, 'Studio AGY')
+})
+
+test('Orca 1.4.299 compatibility: accounts marked needsSignIn are skipped in rotation, and a manual usage reset clears rate_limit cooldown', async () => {
+  const { parseAccounts } = await import('./core/accounts.ts')
+  const { isEligible } = await import('./core/selector.ts')
+  const parsed = parseAccounts({
+    claude: {
+      activeAccountId: 'c1',
+      accounts: [
+        { id: 'c1', email: 'one@example.test' },
+        { id: 'c2', email: 'two@example.test', needsSignIn: true }
+      ]
+    },
+    antigravity: {
+      selectedAccountId: 'a1',
+      accounts: [
+        { id: 'a1', email: 'ag1@example.test' },
+        { id: 'a2', email: 'ag2@example.test', needsSignIn: true }
+      ]
+    }
+  })
+  const c2 = parsed.seats.find((s) => s.key === 'claude:c2')!
+  const a2 = parsed.seats.find((s) => s.key === 'antigravity:a2')!
+  assert.equal(c2.usage.reason, 'sign-in')
+  assert.equal(a2.usage.reason, 'sign-in')
+  assert.equal(isEligible(c2, undefined, 1_000_000), false)
+  assert.equal(isEligible(a2, undefined, 1_000_000), false)
+
+  // Manual "Use reset": c1 observed at 100% with an active rate_limit cooldown, then drops to 0%.
+  let sessionUsed = 100
+  const w = world({
+    panes: [],
+    tails: {},
+    accounts: () =>
+      fx.accountList({
+        claudeActive: 'c1',
+        claudeUsage: { session: sessionUsed, weekly: 10 },
+        updatedAt: 2_000_000
+      }),
+    state: {
+      health: {
+        'claude:c1': { cooldownUntil: 1_000_000 + 3 * 3_600_000, reason: 'rate_limit: 5-hour limit reached', resetKnown: true }
+      }
+    }
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    assert.ok(w.rotator.state.health['claude:c1']?.cooldownUntil, 'cooldown remains while still at 100%')
+    sessionUsed = 0
+    w.advance(60_000)
+    await w.rotator.accounts(true)
+    assert.equal(w.rotator.state.health['claude:c1']?.cooldownUntil, undefined, 'cooldown cleared after refill drop to 0%')
+  } finally {
+    await worker.deactivate()
+  }
 })

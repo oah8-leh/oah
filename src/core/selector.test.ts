@@ -448,10 +448,10 @@ test('held out of rotation is kept per server: a paired server has other account
   assert.deepEqual([heldOut(here, { heldOut: ['srv|claude:system'] }), heldOut(there, { heldOut: ['srv|claude:system'] })], [false, true])
   assert.equal(heldOut(there, { heldOut: ['other|claude:system'] }), false)
   // How each is stored; a key that names its server already is kept as it is.
-  assert.equal(heldOutKey('claude:system', undefined), 'claude:system')
-  assert.equal(heldOutKey('claude:system', 'srv'), 'srv|claude:system')
-  assert.equal(heldOutKey('srv|claude:system', undefined), 'srv|claude:system')
-  assert.equal(heldOutKey('srv|claude:system', 'other'), 'srv|claude:system')
+  assert.equal(heldOutKey({ seatKey: 'claude:system' }), 'claude:system')
+  assert.equal(heldOutKey({ seatKey: 'claude:system', server: 'srv' }), 'srv|claude:system')
+  assert.equal(heldOutKey({ seatKey: 'srv|claude:system' }), 'srv|claude:system')
+  assert.equal(heldOutKey({ seatKey: 'srv|claude:system', server: 'other' }), 'srv|claude:system')
   // Picking on the server skips only the server's own held-out account.
   const seats = (server?: string): Seat[] =>
     ['c1', 'c2'].map((id) => ({ key: `claude:${id}`, provider: 'claude', accountId: id, label: id, active: id === 'c1', usage: { known: true, session: { usedPercent: 5, resetsAt: null } }, ...(server ? { server } : {}) }))

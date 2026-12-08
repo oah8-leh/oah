@@ -1,6 +1,7 @@
 import { assert, mockHost, mount, test, type TreeSnapshot } from 'orca/testing'
 import { formatStatus } from './cli/format.ts'
 import { renderStatusFile } from './core/statusline.ts'
+import type { SeatTarget } from './core/types.ts'
 import { VERSION } from './core/version.ts'
 import * as panel from './panel'
 import type { Snapshot } from './protocol'
@@ -139,7 +140,7 @@ test('worker pushes keep the panel current; waiting sessions are called out', as
   await view.press({ text: 'Cancel' })
   assert.deepEqual(cancelled, ['t1'])
   await view.post('rotator.changed', snapshot({ paused: true }))
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.15.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.15.1' }), false)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -284,7 +285,7 @@ test('Custom order: the accounts in that order, with arrows that move them', asy
   assert.deepEqual([...renderStatusFile(snap, '', NOW).matchAll(/^seat\tclaude\t([^\t]+)/gm)].map((m) => m[1]), ['c1', 'c2'])
   assert.equal(view.findAll({ label: 'Move up in custom order' }).length, 2)
   await view.press(view.findAll({ label: 'Move up in custom order' })[1]!)
-  assert.deepEqual(moves, [{ seatKey: 'claude:c2', by: -1 }])
+  assert.deepEqual(moves, [{ target: { seatKey: 'claude:c2' }, by: -1 }])
   await view.unmount()
 })
 
@@ -294,7 +295,7 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   const state = () => view.find({ text: /^(Early hand-offs on|Early once you step away|At limit only|Paused)$/ })
   assert.equal(state()?.text, 'Early hand-offs on')
   assert.equal(state()?.props.tone, 'success')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.15.0' }), true)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.15.1' }), true)
   await view.post('rotator.changed', snapshot({ mode: 'smart', userHere: true }))
   assert.equal(state()?.text, 'Early once you step away')
   assert.equal(state()?.props.tone, 'success')
@@ -304,9 +305,9 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   await view.post('rotator.changed', snapshot({ mode: 'smart', paused: true }))
   assert.equal(state()?.text, 'Paused')
   assert.equal(state()?.props.tone, 'warning')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.15.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.15.1' }), false)
   // The first line is named as the panel is in Orca's sidebar; refresh beside the state.
-  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.15.0' }))
+  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.15.1' }))
   assert.ok(view.find({ label: 'Refresh usage' }))
   await view.unmount()
 })
@@ -423,7 +424,7 @@ test('a standby offers "Early hand off", asks first in plain words; automatic ha
     requests: {
       'rotator.snapshot': () => snapshot({ seats, services: { claude: auto, codex: true, antigravity: true } }),
       'rotator.consoleLine': () => ({ installed: false }),
-      'rotator.switchTo': ({ seatKey }) => {
+      'rotator.switchTo': ({ target: { seatKey } }) => {
         calls.push(`switch ${seatKey}`)
         return { message: 'Claude: new sessions start on spare@example.test' }
       }
@@ -477,7 +478,7 @@ test('"Yes, hand off" on a session with unsent text asks once more, with the tex
   const view = await mount(panel, { host })
   await view.press({ text: 'Early hand off' })
   await view.press({ text: 'Yes, hand off' })
-  assert.deepEqual(calls, [{ seatKey: 'claude:b' }])
+  assert.deepEqual(calls, [{ target: { seatKey: 'claude:b' } }])
   // The second confirmation, in the same block, with the text.
   assert.ok(view.find({ text: 'This session shows unsent text that cannot go along: “keep going”.' }))
   assert.ok(view.find({ text: 'Hand off anyway? The text would be lost.' }))
@@ -496,12 +497,12 @@ test('"Yes, hand off" on a session with unsent text asks once more, with the tex
   await view.press({ text: 'Yes, hand off' })
   shown = { terminalId: 't1', text: LONG }
   await view.press({ text: 'Hand off anyway' })
-  assert.deepEqual(calls.at(-1), { seatKey: 'claude:b', acceptDraft: true, draft: { terminalId: 't1', text: 'keep going' } })
+  assert.deepEqual(calls.at(-1), { target: { seatKey: 'claude:b' }, acceptDraft: true, draft: { terminalId: 't1', text: 'keep going' } })
   assert.ok(view.find({ text: `This session shows unsent text that cannot go along: “${LONG.slice(0, 80)}…”.` }))
   assert.ok(!view.find({ text: /this session was handed off/ }))
   // "Hand off anyway" sends the explicit acceptance with the whole text it showed.
   await view.press({ text: 'Hand off anyway' })
-  assert.deepEqual(calls.at(-1), { seatKey: 'claude:b', acceptDraft: true, draft: { terminalId: 't1', text: LONG } })
+  assert.deepEqual(calls.at(-1), { target: { seatKey: 'claude:b' }, acceptDraft: true, draft: { terminalId: 't1', text: LONG } })
   assert.equal(calls.length, 4)
   assert.ok(view.find({ text: /this session was handed off/ }))
   assert.ok(!view.find({ text: /This session shows unsent text/ }))
@@ -1413,7 +1414,7 @@ test('the heads-up for the session on screen: Hand off is the early hand-off to 
   assert.ok(view.find({ text: 'two@example.test is nearly used up (5h 97 %). Hand this session off to one@example.test before your next prompt?' }))
   await view.press({ text: 'Hand off' })
   await view.press({ text: 'Dismiss' })
-  assert.deepEqual(calls, [['switchTo', { seatKey: 'claude:c1' }], ['dismissLow', { terminalId: 't1' }]])
+  assert.deepEqual(calls, [['switchTo', { target: { seatKey: 'claude:c1' } }], ['dismissLow', { terminalId: 't1' }]])
   // Gone once the worker says so.
   await view.post('rotator.changed', snapshot())
   assert.equal(view.find({ text: /nearly used up/ }), null)
@@ -1453,9 +1454,9 @@ test('Hold out and Put back: an account held out of rotation says so, is not cou
     requests: {
       'rotator.snapshot': () => snap,
       'rotator.consoleLine': () => ({ installed: false }),
-      'rotator.hold': (input: { seatKey: string; held: boolean }) => {
+      'rotator.hold': (input: { target: SeatTarget; held: boolean }) => {
         asked.push(input)
-        return { heldOut: input.held ? [input.seatKey] : [] }
+        return { heldOut: input.held ? [input.target.seatKey] : [] }
       }
     }
   })
@@ -1466,7 +1467,7 @@ test('Hold out and Put back: an account held out of rotation says so, is not cou
   assert.ok(view.find({ text: '2 of 3 ready · 1 limited' }))
   // (The Claude block lists the account in use, then the spare one, then the limited one.)
   await view.press(view.findAll({ text: 'Hold out' })[1]!)
-  assert.deepEqual(asked, [{ seatKey: 'claude:c3', held: true }])
+  assert.deepEqual(asked, [{ target: { seatKey: 'claude:c3' }, held: true }])
   // The worker's next snapshot says so: the row, its state and the count follow.
   snap = snapshot({ seats: [...snapshot().seats, { ...spare, heldOut: true }] })
   await view.post('rotator.changed', snap)
@@ -1477,7 +1478,7 @@ test('Hold out and Put back: an account held out of rotation says so, is not cou
   // Handing off to it by hand is still offered.
   assert.ok(view.findAll({ text: 'Early hand off' }).length >= 1)
   await view.press({ text: 'Put back' })
-  assert.deepEqual(asked.at(-1), { seatKey: 'claude:c3', held: false })
+  assert.deepEqual(asked.at(-1), { target: { seatKey: 'claude:c3' }, held: false })
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
