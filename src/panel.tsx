@@ -2,7 +2,7 @@
 // and the settings.
 //
 // What it changes goes through the worker: automatic hand-off on or off (all, or per service),
-// "Hand off to this account", the custom order's arrows, clearing a cooldown, answering
+// "Hand off to this account", clearing a cooldown, answering
 // for the session on screen (Hand off now, Not now, Don't hand off), and the Settings tab.
 //
 // Follows Orca's style guide (docs/STYLEGUIDE.md): monochrome and quiet, colour only for state
@@ -402,8 +402,8 @@ function seatStatus(seat: SeatRow, now: number, elsewhere = false): SeatStatus {
   if (left !== undefined && left <= 20) return { tone: 'warning', word: 'low', filled: true }
   if (seat.inUse) return { tone: 'success', word: 'active', filled: true }
   if (seat.active) return elsewhere ? { tone: 'success', word: 'new sessions', filled: false } : { tone: 'success', word: 'active', filled: true }
-  // Held out of rotation and not in use: not a standby, whatever its numbers.
-  if (seat.heldOut) return { tone: 'neutral', word: 'held out', filled: false, dim: true }
+  // Orca-paused and not in use: not a standby, whatever its numbers.
+  if (seat.heldOut) return { tone: 'neutral', word: 'paused in Orca', filled: false, dim: true }
   if (!seat.usage.known) return { tone: 'neutral', word: 'no data', filled: false, dim: true }
   return { tone: 'success', word: 'ready', filled: false }
 }
@@ -587,7 +587,7 @@ function SmallAction({ label, tooltip, disabled, main, onPress }: { label: strin
   )
 }
 
-function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; now: number; switchable: boolean; elsewhere: boolean; place?: { first: boolean; last: boolean } }) {
+function SeatCard({ seat, now, switchable, elsewhere }: { seat: SeatRow; now: number; switchable: boolean; elsewhere: boolean }) {
   const cooling = !!seat.cooldownUntil && seat.cooldownUntil > now
   const status = seatStatus(seat, now, elsewhere)
   const name = PROVIDER_NAME[seat.provider]
@@ -612,13 +612,6 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
           </Box>
         </Box>
         <Box direction="row" gap="xs" align="center" shrink={false}>
-          {/* Custom order: the account's place in its service's ranking. */}
-          {place ? (
-            <>
-              <IconButton icon="collapse" label="Move up in custom order" variant="ghost" size="xs" disabled={place.first || busyWith('move:')} onPress={() => moveSeat(seat.key, -1)} />
-              <IconButton icon="expand" label="Move down in custom order" variant="ghost" size="xs" disabled={place.last || busyWith('move:')} onPress={() => moveSeat(seat.key, 1)} />
-            </>
-          ) : null}
           {cooling ? (
             <SmallAction
               label="End cooldown"
@@ -630,20 +623,6 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
               })}
             />
           ) : null}
-          {/* In or out of rotation: automatic hand-offs skip a held-out account. */}
-          <SmallAction
-            label={seat.heldOut ? 'Put back' : 'Hold out'}
-            tooltip={
-              seat.heldOut
-                ? 'Let automatic hand-offs use this account again'
-                : 'Automatic hand-offs skip this account until you put it back; handing off to it by hand still works'
-            }
-            disabled={isBusy(`hold:${seat.key}`)}
-            onPress={() => act(`hold:${seat.key}`, async () => {
-              const server = read(snapshot)?.server
-              await plugin.request('rotator.hold', { target: { seatKey: seat.key, ...(server ? { server } : {}) }, held: !seat.heldOut })
-            })}
-          />
           {/* While it asks, the question sits below and the button gives way to it. */}
           {handOff && !asking ? (
             <SmallAction
@@ -696,7 +675,7 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
       ))}
       {seat.heldOut ? (
         <Text size="xs" muted>
-          Held out: automatic hand-offs skip this account.
+          Paused in Orca: automatic hand-offs skip this account.
         </Text>
       ) : null}
       {handOff && draft ? (
@@ -748,13 +727,6 @@ function SeatCard({ seat, now, switchable, elsewhere, place }: { seat: SeatRow; 
 }
 
 // ---- settings -----------------------------------------------------------------------------
-
-function moveSeat(seatKey: string, by: -1 | 1): void {
-  void act(`move:${seatKey}`, async () => {
-    const server = read(snapshot)?.server
-    await plugin.request('rotator.moveSeat', { target: { seatKey, ...(server ? { server } : {}) }, by })
-  })
-}
 
 /** What is typed in a number or text setting and not saved yet (Enter or Save saves it). */
 const drafts = atom<Record<string, string>>({})
@@ -946,11 +918,15 @@ function SettingsView() {
 }
 
 function ServiceSection({ provider, seats, snap, now }: { provider: Provider; seats: Snapshot['seats']; snap: Snapshot; now: number }) {
+  const seatOrder = snap.order?.[provider]
+  const displaySeats = seatOrder
+    ? [...seats].sort((a, b) => seatOrder.indexOf(a.key) - seatOrder.indexOf(b.key))
+    : seats
   const on = snap.services?.[provider] !== false
   const name = PROVIDER_NAME[provider]
   // Ready means there is room to hand off to: a limited account (cooling down) and a drained one
-  // (10 % or less left in a window) are not, and are counted apart. Nor is one held out of
-  // rotation, whatever its numbers: automatic hand-offs skip it.
+  // (10 % or less left in a window) are not, and are counted apart. Nor is one paused in Orca,
+  // whatever its numbers: automatic hand-offs skip it.
   const elsewhere = seats.some((s) => s.inUse)
   const states = seats.map((s) => seatStatus(s, now, elsewhere).word)
   const limited = states.filter((w) => w === 'limited').length
@@ -960,7 +936,7 @@ function ServiceSection({ provider, seats, snap, now }: { provider: Provider; se
     `${seats.length - limited - drained - held} of ${seats.length} ready`,
     drained ? `${drained} drained` : null,
     limited ? `${limited} limited` : null,
-    held ? `${held} held out` : null
+    held ? `${held} paused in Orca` : null
   ]
     .filter(Boolean)
     .join(' · ')
@@ -974,7 +950,6 @@ function ServiceSection({ provider, seats, snap, now }: { provider: Provider; se
   // the accent so it stands out from the other services at a glance. No wash behind any service:
   // colour is kept for state, and the brand tile carries the brand.
   const focused = snap.focused === provider
-  const order = snap.order?.[provider]
   return (
     <Box border={focused ? 'accent' : true} radius="lg" padding="sm" gap="xs">
       {/* The header: the service and its own switch on one line; under it, how many accounts
@@ -1034,9 +1009,8 @@ function ServiceSection({ provider, seats, snap, now }: { provider: Provider; se
           To add another Antigravity account, save each sign-in in Orca Settings → AI Provider Accounts, then refresh.
         </Text>
       ) : null}
-      {/* Custom order: the accounts in that order, with arrows to change it; otherwise in use
-          first, then by room. Rows split by hairlines, not cards inside the block. */}
-      {seats.map((s, i, all) => (
+      {/* Account rows follow Orca's saved order. */}
+      {displaySeats.map((s) => (
         <Stack key={s.key} gap="none">
           <Separator />
           <SeatCard
@@ -1044,7 +1018,6 @@ function ServiceSection({ provider, seats, snap, now }: { provider: Provider; se
             now={now}
             switchable={focused && seats.length > 1}
             elsewhere={elsewhere}
-            {...(order && all.length > 1 ? { place: { first: i === 0, last: i === all.length - 1 } } : {})}
           />
         </Stack>
       ))}

@@ -168,39 +168,14 @@ export async function runCli(
       }
       case 'hold':
       case 'unhold': {
-        // Out of rotation, or back in it: automatic hand-offs skip a held-out account.
-        const held = cmd === 'hold'
-        if (!words[1]) throw new Error(`Usage: oah ${cmd} <account>`)
-        // An account Orca no longer lists can still be put back, by the key it is stored under
-        // (`heldOut` in config.json): otherwise it would stay in the list for good.
-        let seat: { key: string; label: string }
-        let server = ''
-        try {
-          const target = await seatTarget(1)
-          seat = target.seat
-          server = target.server
-        } catch (error) {
-          if (held) throw error
-          seat = { key: words[1], label: words[1] }
-        }
-        const res = await client.call<{ heldOut: string[] }>('hold', { target: { seatKey: seat.key, server }, held })
-        const text = held
-          ? `${seat.label}: held out. Automatic hand-offs skip it; \`oah use ${seat.label}\` still works.`
-          : `${seat.label}: back in rotation.`
-        return ok(text, { seatKey: seat.key, held, ...res })
+        throw new Error("Account pauses are managed in Orca Settings → AI Provider Accounts. OAH follows Orca's paused-account list.")
       }
       case 'order': {
-        const dir = words[1]
-        if (dir !== 'up' && dir !== 'down') throw new Error('Usage: oah order up|down <account>')
-        const { seat, server } = await seatTarget(2)
-        await client.call('moveSeat', { target: { seatKey: seat.key, server }, by: dir === 'up' ? -1 : 1 })
-        return ok(`${seat.label} moved ${dir} in custom order`, { seatKey: seat.key, direction: dir })
+        throw new Error("Account order is managed in Orca Settings → AI Provider Accounts. OAH reads Orca's order.")
       }
       case 'up':
       case 'down': {
-        const { seat, server } = await seatTarget(1)
-        await client.call('moveSeat', { target: { seatKey: seat.key, server }, by: cmd === 'up' ? -1 : 1 })
-        return ok(`${seat.label} moved ${cmd} in custom order`, { seatKey: seat.key, direction: cmd })
+        throw new Error("Account order is managed in Orca Settings → AI Provider Accounts. OAH reads Orca's order.")
       }
       case 'settings':
       case 'config': {
@@ -277,7 +252,7 @@ export async function runCli(
         const text =
           res.active.length === 0
             ? 'No active account reported.'
-            : res.active.map((a) => `${a.provider}: ${a.label} (${a.key}) [${a.circuit}]${a.heldOut ? ' held out' : ''}`).join('\n')
+            : res.active.map((a) => `${a.provider}: ${a.label} (${a.key}) [${a.circuit}]${a.heldOut ? ' paused in Orca' : ''}`).join('\n')
         return ok(text, res)
       }
       case 'pins': {

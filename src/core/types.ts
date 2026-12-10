@@ -77,8 +77,8 @@ export type Seat = {
 }
 
 /** A seat and the server it belongs to: `seatKey` and `server` always travel together in
- *  seat-scoped requests (`switchTo`, `clearCooldown`, `hold`, `moveSeat`, `forceTo`,
- *  `orderMoved`). `server` is unset on this computer. */
+ *  seat-scoped requests (`switchTo`, `clearCooldown`, `forceTo`). `server` is unset
+ *  on this computer. */
 export type SeatTarget = { seatKey: string; server?: string }
 
 export type SignalKind = 'rate_limit' | 'model_cap' | 'api_error' | 'auth'
@@ -260,7 +260,7 @@ export type WaitingEntry = {
 export type Mode = 'smart' | 'my-order'
 
 export type Config = {
-  /** `smart` (Auto): forecast and rank (smart.ts). `my-order` (Custom order): the account order,
+  /** `smart` (Auto): forecast and rank (smart.ts). `my-order` (Orca's order): the account order,
    *  with the same early leave. */
   mode: Mode
   /** A seat counts as Low when it would run out within this many minutes at its current pace.
@@ -274,10 +274,10 @@ export type Config = {
   floorFiveHour: number
   /** `move`: sessions move when idle or between turns. `limit`: only at a limit. */
   runningSessions: 'move' | 'limit'
-  /** `smart` for Auto, `drain` (the account order) for Custom order. */
+  /** `smart` for Auto, `drain` (the account order) for Orca's order. */
   strategy: 'drain' | 'smart'
   autoSwitchOnThreshold: boolean
-  /** Go back to an earlier seat in the chain once it is healthy again (Custom order). */
+  /** Go back to an earlier seat in the chain once it is healthy again (Orca's order mode). */
   switchBack: boolean
   /** Minimum time between automatic selection changes of one provider (threshold, switch-back,
    *  idle moves); hard limits ignore it. */
@@ -334,10 +334,8 @@ export type Config = {
   modelWindowPolicy: 'fallback-model' | 'rotate' | 'ignore'
   /** Per-workspace or per-terminal explicit account pins (`workspaceId|terminalId` -> `seatKey`). */
   pins: Record<string, string>
-  /** Accounts held out of rotation (`~/.orca/oah/config.json` `heldOut`), by seat key on this
-   *  computer and `<server>|<seat key>` on a paired server (selector.ts `heldOutKey`): nothing
-   *  the plugin decides ever picks one (selector.ts `heldOut`). Naming one by hand still works,
-   *  and a session that runs on one leaves it when it runs out, like any other. */
+  /** Orca-paused accounts as fully qualified seat keys, local or `<server>|<seat key>` remote.
+   *  OAH uses this same list for every automatic selection path. */
   heldOut: string[]
   quotaLinks: string[]
   /** Live quota: ask each saved account's provider for its usage directly (the `direct_quota`
@@ -372,7 +370,7 @@ export const DEFAULT_CONFIG: Config = {
   switchCooldownMinutes: 5,
   minHeadroomGap: 10,
   autoSwapIdleAfterSeconds: 900,
-  autoMessage: 'Continue.',
+  autoMessage: 'Continue where you left off. Retry with the same models you were using, including for subagents.',
   waitForReset: true,
   retryOnApiError: true,
   maxApiRetries: 6,
@@ -503,7 +501,7 @@ export type Snapshot = {
    *  the next prompt; the Claude status line marks it. `from` and `to` are seat keys; `why` is how
    *  low `from` is, in words. */
   lowOnScreen?: { terminalId: string; provider: Provider; from: string; to: string; why: string; server?: string }
-  /** Custom order: each service's accounts in that order, by seat key. */
+  /** Orca's order: each service's accounts in that order, by seat key. */
   order?: Partial<Record<Provider, string[]>>
   /** The chats in use in Orca's chat view (working, or changed within a day), newest first.
    *  Each runs its next turn on the selected account, so it needs nothing from the user. Absent

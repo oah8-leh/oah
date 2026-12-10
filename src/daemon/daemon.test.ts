@@ -236,33 +236,13 @@ test('FileStore: held-out accounts are kept by seat key, each once, and only whi
   }
 })
 
-test('held out of rotation: `hold` keeps it in config.json, the snapshot and `active` say so, and export and import carry it', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'oah-hold-'))
+test('OAH does not expose a separate hold RPC', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oah-no-hold-'))
   const daemon = new OahDaemon({ home: dir, host: fakeHost(), cli: fakeCli(), files: memoryFiles('/home/test'), background: false })
   try {
     await daemon.start()
     const client = new OahClient(dir, daemon.sockPath)
-    await client.call('snapshot', { refresh: true })
-    const heldSeats = async () => (await client.call('snapshot', {})).seats.filter((s: { heldOut?: boolean }) => s.heldOut).map((s: { key: string }) => s.key)
-    assert.deepEqual(await heldSeats(), [])
-    assert.deepEqual(await client.call('hold', { target: { seatKey: 'claude:a2' }, held: true }), { heldOut: ['claude:a2'] })
-    assert.deepEqual(await heldSeats(), ['claude:a2'])
-    assert.deepEqual(new FileStore(dir).loadConfig().heldOut, ['claude:a2'])
-    // An account that is not listed cannot be held out; any key can be put back.
-    await assert.rejects(() => client.call('hold', { target: { seatKey: 'claude:nobody' }, held: true }), /Unknown account claude:nobody/)
-    assert.deepEqual(await client.call('hold', { target: { seatKey: 'claude:nobody' }, held: false }), { heldOut: ['claude:a2'] })
-    // The account new sessions start on can be held out too, and `oah active` says so.
-    await client.call('hold', { target: { seatKey: 'claude:a1' }, held: true })
-    assert.deepEqual((await client.call('active', {})).active.map((a: { key: string; heldOut?: boolean }) => [a.key, a.heldOut]), [['claude:a1', true]])
-    await client.call('hold', { target: { seatKey: 'claude:a1' }, held: false })
-    // Export and import carry it.
-    const exported = await client.call('sync.export', {})
-    assert.deepEqual(exported.settings.heldOut, ['claude:a2'])
-    assert.deepEqual(await client.call('hold', { target: { seatKey: 'claude:a2' }, held: false }), { heldOut: [] })
-    assert.deepEqual(await heldSeats(), [])
-    await client.call('sync.import', { config: exported })
-    assert.deepEqual(new FileStore(dir).loadConfig().heldOut, ['claude:a2'])
-    assert.deepEqual(await heldSeats(), ['claude:a2'])
+    await assert.rejects(() => client.call('hold', {}), /Unknown RPC method/)
   } finally {
     await daemon.stop()
     rmSync(dir, { recursive: true, force: true })

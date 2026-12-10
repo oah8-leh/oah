@@ -14,7 +14,7 @@ type Span = string | { text: string; tone: Tone }
 function footerRows(source: string, provider: FooterProvider, now = Date.now()): Span[][] {
   let width = DEFAULT_BAR_WIDTH
   const seats = []
-  /** The accounts held out of rotation (`hold` rows), by account id. */
+  /** Accounts paused in Orca Settings (`hold` rows), by account id. */
   const held = new Set<string>()
   for (const line of source.split('\n')) {
     const [kind, service, id, label, selected, fiveHour, week, cooldown, model, modelName] = line.split('\t')
@@ -61,7 +61,7 @@ function footerRows(source: string, provider: FooterProvider, now = Date.now()):
       const time = minutes >= 60 ? `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}m` : minutes ? `${minutes}m` : `${left}s`
       row.push({ text: `  ⏸${time}`, tone: 'boldYellow' })
     }
-    if (seat.id && held.has(seat.id)) row.push({ text: '  held out', tone: 'dim' })
+    if (seat.id && held.has(seat.id)) row.push({ text: '  paused in Orca', tone: 'dim' })
     return row.filter(span => typeof span === 'string' || span.text.length > 0)
   })
 }

@@ -32,7 +32,7 @@ export const BASIC_SETTINGS: SettingSpec[] = [
     help: 'Which account a session is handed off to.',
     options: [
       { value: 'smart', label: 'Auto', help: 'Picks the account with the most room, judged by how fast each one is being used.' },
-      { value: 'my-order', label: 'Custom order', help: 'Your ranking, set with the arrows in the Accounts tab. Goes back to a higher account once it is free again.' }
+      { value: 'my-order', label: "Orca's order", help: "Uses the order in Orca's AI Provider Accounts settings as a ranking, and moves back to a higher account once it is free again." }
     ]
   },
   {
@@ -95,12 +95,12 @@ export const ADVANCED_SETTINGS: SettingSpec[] = [
     help: 'How a session in a terminal gets onto the next account. Chats are not affected: for them OAH always only selects the account, and Orca continues them.',
     options: [
       { value: 'oah', label: 'OAH', help: "OAH closes the session, resumes it on the next account and continues the interrupted work. The other running sessions stay where they are until OAH hands each one off: OAH asks Orca not to restart them." },
-      { value: 'orca', label: 'Orca (experimental)', help: "Experimental: OAH cannot see what Orca restarts, so it goes by what Orca lists. Claude and Antigravity: once nothing keeps the session where it is (unsent text, a job in its tab, the session on screen), OAH only selects the next account, and Orca restarts the running sessions on it. Orca does that unless its own setting (Settings → AI Provider Accounts → When you switch accounts while Claude is running in terminals) is Never restart; then sessions stay where they are. Orca restarts every running session of the service at once, and work a limit interrupted is not continued for you. Other services, and a hand-off you start by hand, still use OAH." }
+      { value: 'orca', label: 'Orca (experimental)', help: "Experimental: OAH cannot see what Orca restarts, so it goes by what Orca lists. Claude and Antigravity: once nothing keeps the session where it is (unsent text, a job in its tab, the session on screen), OAH only selects the next account, and Orca restarts the running sessions on it. Orca does that unless its own setting (Settings → AI Provider Accounts → When you switch accounts while Claude is running in terminals) is Never restart; then sessions stay where they are. For this OAH-initiated account change, OAH does not continue work interrupted by the limit. Orca 1.4.302+ can still switch eligible terminals at a limit and continue them itself (Codex and Antigravity from 1.4.304), regardless of this setting. Other services, and a hand-off you start by hand, still use OAH." }
     ]
   },
   { key: 'restore_unsent_text', title: 'Put unsent text back after a hand-off', kind: 'boolean', default: true, help: 'Claude: text typed and not sent goes back, unsent, into the session after a hand-off. Off, and for other services: the session waits until the text is sent or cleared. Pasted images or blocks, queued messages, and text over 4,000 characters always wait.' },
   { key: 'protect_background_jobs', title: 'Keep sessions whose tab runs a job', kind: 'boolean', default: true, help: "A hand-off closes the session's tab, and with it whatever else runs there: a dev server, a build, a watcher. On: when something you started there still runs, the session waits at a limit until you press Hand off anyway or Don't hand off (or the job ends), and early hand-offs leave it alone. Only for tabs on this computer. Off: the tab is closed as before." },
-  { key: 'auto_message', title: 'First message after a limit', kind: 'text', default: 'Continue.', help: 'Typed into a session whose work was interrupted (a limit or an API error) once it continues, and when a waiting session wakes. Empty = none after a hand-off; an API error retry then types “continue”.' },
+  { key: 'auto_message', title: 'First message after a limit', kind: 'text', default: 'Continue where you left off. Retry with the same models you were using, including for subagents.', help: 'Typed into a session whose work was interrupted (a limit or an API error) once it continues, and when a waiting session wakes. Empty = none after a hand-off; an API error retry then types “continue”.' },
   { key: 'max_api_retries', title: 'API error retries', kind: 'number', default: 6, min: 0, max: 50, unit: '', help: 'Retry a turn that failed with a passing API error (overloaded, 5xx) at most this many times in a row, with growing pauses. 0 = never retry.' },
   { key: 'model_fallback', title: 'Model fallback', kind: 'text', default: '', placeholder: 'claude=sonnet,haiku', help: "Models to switch to on the same account when a model hits its own limit, in order. Per service, separated by semicolons. The policy below sets whether this comes before or after another account." },
   {
@@ -142,6 +142,9 @@ export const ALL_SETTINGS: SettingSpec[] = [...BASIC_SETTINGS, ...ADVANCED_SETTI
 export const LEGACY_KEYS = [
   'mode',
   'strategy',
+  // Read the former OAH order once so an existing Custom-order install keeps order mode;
+  // the actual order now comes from Orca's providerAccountOrder.
+  'chain',
   'switch_early',
   'running_sessions',
   'auto_swap_idle_after_seconds',
@@ -191,7 +194,7 @@ export function settingValues(stored: Record<string, unknown>): SettingValues {
  * is absent or at its default, because Orca's `settings.get()` reads every declared setting as its
  * default until it is changed. The 0.2 settings themselves must be read by name (`storedSettings`).
  * - Auto-switch `my-order`, or an account order with the old drain or priority strategy where 0.2
- *   ran it (`ranAdvanced`) → Pick the next account: Custom order.
+ *   ran it (`ranAdvanced`) → Pick the next account: Orca's order.
  * - Switch early `at-limit`, Running sessions `limit` or `launches`, or "Switch at usage
  *   threshold" off where 0.2 ran it → When to hand off: At limit.
  * - Switch early `earlier` → Early when away, 25 minutes before.

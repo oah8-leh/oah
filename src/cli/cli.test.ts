@@ -105,10 +105,10 @@ test('oah CLI: help, version, status, --json, pause/resume, service, config', as
     assert.equal(daemonStatus.code, 0)
     assert.match(daemonStatus.stdout, /oahd .* running/)
 
-    // Custom order, clear cooldown, history, debug, rpc passthrough
-    const ordered = await runCli(['order', 'up', 'personal', '--json'], client, { autoStart: false })
-    assert.equal(ordered.code, 0)
-    assert.equal(JSON.parse(ordered.stdout).direction, 'up')
+    // Account ordering is managed in Orca Settings; legacy OAH order commands direct users there.
+    const ordered = await runCli(['order', 'up', 'personal'], client, { autoStart: false })
+    assert.ok(ordered.code !== 0)
+    assert.match(ordered.stderr, /Orca.*AI Provider Accounts/i)
 
     const cleared = await runCli(['clear', 'work', '--json'], client, { autoStart: false })
     assert.equal(cleared.code, 0)
@@ -170,45 +170,15 @@ test('oah CLI: help, version, status, --json, pause/resume, service, config', as
   }
 })
 
-test('oah hold and unhold: an account held out of rotation says so in status and comes back', async () => {
+test('legacy hold commands direct users to Orca Pause', async () => {
   const { dir, daemon, client } = setupDaemon()
   try {
     await daemon.start()
-    await runCli(['refresh'], client, { autoStart: false })
-    assert.match((await runCli(['help'], client, { autoStart: false })).stdout, /oah hold <account>\s+Hold an account out: automatic hand-offs skip it/)
-
-    const held = await runCli(['hold', 'personal'], client, { autoStart: false })
-    assert.equal(held.code, 0)
-    assert.equal(held.stdout.trim(), 'personal@example.com: held out. Automatic hand-offs skip it; `oah use personal@example.com` still works.')
-    const status = await runCli(['status'], client, { autoStart: false })
-    assert.match(status.stdout, /○ personal@example\.com  held out  /)
-    assert.match(status.stdout, /● work@example\.com  active  /)
-    const seats = JSON.parse((await runCli(['status', '--json'], client, { autoStart: false })).stdout).seats
-    assert.deepEqual(seats.map((s: { key: string; heldOut?: boolean }) => [s.key, s.heldOut === true]), [['claude:a1', false], ['claude:a2', true]])
-
-    // The account in use can be held out too: it says both.
-    const both = await runCli(['hold', 'work', '--json'], client, { autoStart: false })
-    assert.deepEqual(JSON.parse(both.stdout).heldOut, ['claude:a1', 'claude:a2'])
-    assert.match((await runCli(['status'], client, { autoStart: false })).stdout, /● work@example\.com  active, held out  /)
-    assert.match((await runCli(['active'], client, { autoStart: false })).stdout, /^claude: work@example\.com \(claude:a1\) \[closed\] held out$/m)
-
-    const back = await runCli(['unhold', 'personal'], client, { autoStart: false })
-    assert.equal(back.code, 0)
-    assert.equal(back.stdout.trim(), 'personal@example.com: back in rotation.')
-    assert.match((await runCli(['status'], client, { autoStart: false })).stdout, /○ personal@example\.com  ready  /)
-
-    // An account must be named, and be one of those listed.
-    const none = await runCli(['hold'], client, { autoStart: false })
-    assert.equal(none.code, 1)
-    assert.match(none.stderr, /Usage: oah hold <account>/)
-    assert.equal((await runCli(['hold', 'nobody'], client, { autoStart: false })).code, 1)
-
-    // An account Orca no longer lists can still be put back, by the key it is stored under:
-    // otherwise it could only be removed by editing config.json.
-    await runCli(['config', 'set', 'heldOut', '["claude:a1","claude:gone"]'], client, { autoStart: false })
-    const gone = await runCli(['unhold', 'claude:gone', '--json'], client, { autoStart: false })
-    assert.equal(gone.code, 0, gone.stderr)
-    assert.deepEqual(JSON.parse(gone.stdout).heldOut, ['claude:a1'])
+    for (const command of ['hold', 'unhold']) {
+      const result = await runCli([command, 'personal'], client, { autoStart: false })
+      assert.ok(result.code !== 0)
+      assert.match(result.stderr, /Pause.*Orca/i)
+    }
   } finally {
     await daemon.stop()
     rmSync(dir, { recursive: true, force: true })

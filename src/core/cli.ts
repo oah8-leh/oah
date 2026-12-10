@@ -355,8 +355,25 @@ export function orcaPausedSeatKeys(settings: Record<string, any> | null | undefi
   return keys
 }
 
+/** Turns Orca's saved provider order into qualified seat keys. Accounts not named by Orca's
+ *  managed-account order (including a provider's system login) remain after these in list order. */
+export function orcaSeatOrder(settings: Record<string, any> | null | undefined, accounts: Record<string, any> | null | undefined): Partial<Record<Provider, string[]>> {
+  const saved = settings?.providerAccountOrder && typeof settings.providerAccountOrder === 'object' ? settings.providerAccountOrder : {}
+  const result: Partial<Record<Provider, string[]>> = {}
+  for (const provider of ['claude', 'codex'] as const) {
+    const ids = saved[provider]
+    if (Array.isArray(ids)) result[provider] = ids.filter((id: unknown): id is string => typeof id === 'string' && !!id.trim()).map((id: string) => `${provider}:${id.trim()}`)
+  }
+  // Orca keeps Antigravity's order in its account service rather than global settings.
+  const agyRows = accounts?.antigravity?.accounts
+  if (Array.isArray(agyRows)) result.antigravity = agyRows.filter((row: any) => typeof row?.id === 'string').map((row: any) => `antigravity:${row.id}`)
+  return result
+}
+
 export function nodeCli(getPath: () => Promise<string>): Cli {
   const pausedByServer = new Map<string, string[]>()
+  const codexSharesByServer = new Map<string, boolean>()
+  const orderByServer = new Map<string, { at: number; order: Partial<Record<Provider, string[]>> }>()
   return {
     async listAccounts(server, options) {
       const cli = resolveOrcaCli(await getPath())
@@ -376,10 +393,47 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
       }
       const settings = result?.settings
       pausedByServer.set(server ?? 'local', orcaPausedSeatKeys(settings, server))
+      if (settings && typeof settings === 'object') codexSharesByServer.set(server ?? 'local', settings.codexShareHistoryAcrossAccounts !== false)
       return orcaAutoSwitchEnabled(settings)
+    },
+    async orcaAccountOrder(server) {
+      const cacheKey = server ?? 'local'
+      const cached = orderByServer.get(cacheKey)
+      if (cached && Date.now() - cached.at < 10_000) return cached.order
+      const cli = resolveOrcaCli(await getPath())
+      let result: any
+      if (server) {
+        const response = await openRuntimeClient(cli, server, 5_000).call('settings.get')
+        if (response?.ok === false) throw new Error(response.error?.message ?? 'settings.get failed')
+        result = response?.result
+      } else {
+        result = await localRuntimeRequest(cli, 'settings.get')
+      }
+      const settings = result?.settings
+      pausedByServer.set(server ?? 'local', orcaPausedSeatKeys(settings, server))
+      if (settings && typeof settings === 'object') codexSharesByServer.set(server ?? 'local', settings.codexShareHistoryAcrossAccounts !== false)
+      const accounts = await (server ? remoteListAccounts(cli, server) : localListAccounts(cli)).catch(() => undefined)
+      const order = orcaSeatOrder(settings, accounts)
+      orderByServer.set(cacheKey, { at: Date.now(), order })
+      return order
+    },
+    async orcaVersion(server) {
+      const cli = resolveOrcaCli(await getPath())
+      let result: any
+      if (server) {
+        const response = await openRuntimeClient(cli, server, 5_000).call('status.get')
+        if (response?.ok === false) throw new Error(response.error?.message ?? 'status.get failed')
+        result = response?.result
+      } else {
+        result = await localRuntimeRequest(cli, 'status.get')
+      }
+      return typeof result?.appVersion === 'string' ? result.appVersion : undefined
     },
     orcaPausedAccounts(server) {
       return pausedByServer.get(server ?? 'local') ?? []
+    },
+    orcaCodexSharesHistory(server) {
+      return codexSharesByServer.get(server ?? 'local')
     },
     async select(provider: Provider, accountId: string, server?: string, options?: { keepRunningSessions?: boolean }) {
       const cli = resolveOrcaCli(await getPath())

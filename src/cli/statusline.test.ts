@@ -9,7 +9,7 @@ const uri = 'ui://oah-statusline/footer'
 type FooterNode = string | { type: string; props?: { color?: string; weight?: string }; children: FooterNode[] }
 const content = (node: FooterNode): string => typeof node === 'string' ? node : node.children.map(content).join('')
 
-test('both terminal footers use Claude-style account rows in OAH custom order', () => {
+test("both terminal footers use Claude-style account rows in Orca's order", () => {
   const now = 1_800_000_000_000
   const seats: Snapshot['seats'] = []
   for (const provider of ['codex', 'antigravity'] as const) {
@@ -54,7 +54,7 @@ test('Codex can discover and read the footer over MCP', () => {
   assert.equal(codexReply('{"jsonrpc":"2.0","method":"notifications/initialized"}', () => ''), undefined)
 })
 
-test('both terminal footers mark an account held out of rotation, by its `hold` row', () => {
+test('both terminal footers mark an account paused in Orca, by its pause row', () => {
   const source = [
     'width\t4',
     'seat\tcodex\ta\tActive\t1\t0\t20',
@@ -67,9 +67,9 @@ test('both terminal footers mark an account held out of rotation, by its `hold` 
   const read = codexReply(request('resources/read', { uri }), () => source) as { result: { contents: { text: string }[] } }
   assert.equal(content(JSON.parse(read.result.contents[0]!.text)).replace(/ /g, ' '), [
     '▶ Active  5h ████ 100%  7d ███░  80%',
-    '· Spare   5h ████  90%  7d ████  90%  held out'
+    '· Spare   5h ████  90%  7d ████  90%  paused in Orca'
   ].join('\n'))
   assert.equal(plainText(antigravityFooter(source)), '▶ Other  5h ████ 100%  7d ████ 100%')
   // The mark is dim, as the row's other quiet parts are.
-  assert.ok(antigravityFooter(source.replace('hold\tcodex\tb', 'hold\tantigravity\tb')).includes('\x1b[2m  held out\x1b[0m'))
+  assert.ok(antigravityFooter(source.replace('hold\tcodex\tb', 'hold\tantigravity\tb')).includes('\x1b[2m  paused in Orca\x1b[0m'))
 })

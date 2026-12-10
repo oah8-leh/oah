@@ -20,7 +20,7 @@ export function span(ms: number): string {
 
 export function formatStatus(snap: Snapshot, version: string, now = Date.now()): string {
   const out: string[] = []
-  const mode = snap.mode === 'my-order' ? 'Custom order' : 'Auto'
+  const mode = snap.mode === 'my-order' ? "Orca's order" : 'Auto'
   const timing = snap.atLimitOnly ? 'At limit' : 'Early when away'
   const where = snap.server ? ` · server ${snap.server}` : ''
   const serverPaused = snap.server && snap.serverPaused ? ' (automation paused)' : ''
@@ -53,9 +53,9 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
       const usage = s.usage?.known
         ? `5h ${pct(s.usage.session)}${s.usage.session?.resetsAt ? ` (${span(s.usage.session.resetsAt - now)})` : ''} · week ${pct(s.usage.weekly)}${s.usage.weekly?.resetsAt ? ` (${span(s.usage.weekly.resetsAt - now)})` : ''}${models}`
         : 'no usage yet'
-      // Held out of rotation: said in place of "ready", and beside any other state.
-      const standing = cooling ? `limited ${span(s.cooldownUntil! - now)}` : inUse ? 'active' : s.active ? 'new sessions' : s.heldOut ? 'held out' : 'ready'
-      const state = s.heldOut && standing !== 'held out' ? `${standing}, held out` : standing
+      // Paused in Orca: said in place of "ready", and beside any other state.
+      const standing = cooling ? `limited ${span(s.cooldownUntil! - now)}` : inUse ? 'active' : s.active ? 'new sessions' : s.heldOut ? 'paused in Orca' : 'ready'
+      const state = s.heldOut && standing !== 'paused in Orca' ? `${standing}, paused in Orca` : standing
       const circuit = s.circuit && s.circuit !== 'closed' ? `  [${s.circuit.replace('_', '-')}]` : ''
       const runway = s.runwayMs !== undefined ? `  ~${span(s.runwayMs)} left` : ''
       out.push(`  ${inUse ? '●' : '○'} ${s.label}  ${state}  ${usage}${runway}${circuit}${spent}`)
@@ -141,9 +141,6 @@ export const HELP_TEXT = [
   '  oah pause | resume                  Turn automatic hand-off off or on globally',
   '  oah service <service> on|off        Turn automatic hand-off on or off for one service',
   '  oah clear <account>                 Clear an account cooldown / reset circuit breaker',
-  '  oah order up|down <account>         Move an account in the custom order',
-  '  oah hold <account>                  Hold an account out: automatic hand-offs skip it',
-  '  oah unhold <account>                Put a held-out account back in rotation',
   '  oah pin <id> <account>              Pin a workspace or terminal to one account',
   '  oah unpin <id> | oah pins           Remove or list explicit pins',
   '',

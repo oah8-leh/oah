@@ -107,7 +107,6 @@ export class OahDaemon {
   private tickTimer: ReturnType<typeof setTimeout> | null = null
   private liveWatchers: FSWatcher[] = []
   private liveDebounce: ReturnType<typeof setTimeout> | null = null
-  private listChange: Promise<unknown> = Promise.resolve()
   private stopped = false
   private sockInode: number | null = null
   private lastAccountListError: string | null = null
@@ -413,11 +412,6 @@ export class OahDaemon {
     }
   }
 
-  private inTurn<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.listChange.then(fn, fn)
-    this.listChange = run.catch(() => undefined)
-    return run
-  }
 
   private clearBridge(reason: Error): void {
     this.bridgeSocket = null
@@ -584,52 +578,12 @@ export class OahDaemon {
         }
         return this.store.settingValues()
       }
-      case 'moveSeat': {
-        const target = p.target
-        if (typeof target?.seatKey !== 'string' || (p.by !== -1 && p.by !== 1)) {
-          throw new Error('seatKey and by (-1 or 1) are required')
-        }
-        const targetServer = typeof target?.server === 'string' ? target.server : undefined
-        this.rotator.notePresence()
-        await this.inTurn(async () => {
-          const resolved = targetServer !== undefined ? (targetServer || undefined) : await this.rotator.currentServer()
-          const chain = await this.rotator.orderMoved(target, p.by)
-          if (resolved) this.store.setServerChain(resolved, chain)
-          else this.store.setSetting('chain', chain)
-          await this.rotator.refreshServices()
-        })
-        return { ok: true }
-      }
       case 'clearCooldown': {
         const target = p.target
         if (typeof target?.seatKey !== 'string') throw new Error('seatKey is required')
         this.rotator.notePresence()
         await this.rotator.clearCooldown(target)
         return { ok: true }
-      }
-      case 'hold': {
-        // Holds an account out of rotation, or puts it back (`heldOut` in config.json).
-        const target = p.target
-        if (typeof target?.seatKey !== 'string' || !target.seatKey.trim() || typeof p.held !== 'boolean') {
-          throw new Error('seatKey and held (boolean) are required')
-        }
-        const seatKey = target.seatKey.trim()
-        const targetServer = typeof target.server === 'string' ? target.server : undefined
-        const resolved = targetServer !== undefined ? (targetServer || undefined) : await this.rotator.currentServer()
-        // Only an account that is listed can be held out; any key can be put back (one that is
-        // no longer listed too).
-        if (p.held) {
-          const snap = this.rotator.snapshot()
-          const listed = (snap.server ?? undefined) === resolved ? snap.seats : (await this.rotator.accounts(false, false, false, resolved ?? '')).seats
-          if (!listed.some((s) => s.key === seatKey)) throw new Error(`Unknown account ${seatKey}`)
-        }
-        this.rotator.notePresence()
-        // The accounts shown are those of the target server, and a hold is kept for that server.
-        const heldOut = this.store.setHeldOut(this.rotator.heldOutKey({ seatKey, server: resolved }), p.held)
-        await this.rotator.refreshServices()
-        // What waits for an account may have somewhere to go now, or nowhere.
-        this.scheduleTick()
-        return { heldOut }
       }
       case 'switchTo': {
         const target = p.target

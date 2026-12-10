@@ -27,9 +27,6 @@ declare module 'orca' {
     'rotator.setServerPaused': { input: { server: string; paused: boolean }; output: { disabledServers: string[] } }
     /** Forget a seat's cooldown (e.g. after buying more usage). */
     'rotator.clearCooldown': { input: { target: SeatTarget }; output: { ok: true } }
-    /** Hold an account out of rotation (automatic hand-offs skip it; handing off to it by hand
-     *  still works), or put it back. Answers the held-out accounts, by seat key. */
-    'rotator.hold': { input: { target: SeatTarget; held: boolean }; output: { heldOut: string[] } }
     /** Turn automatic hand-off on or off for one service. */
     'rotator.setService': {
       input: { provider: string; enabled: boolean }
@@ -39,8 +36,6 @@ declare module 'orca' {
     'rotator.consoleLine': { input: { enabled?: boolean }; output: ConsoleLineState & { message?: string } }
     /** The Settings tab: read every shown setting (settings.ts), or with `key` and `value` change one first. */
     'rotator.settings': { input: { key?: string; value?: string | number | boolean }; output: SettingValues }
-    /** Custom order: move an account one place up (-1) or down (1) in its service's order. */
-    'rotator.moveSeat': { input: { target: SeatTarget; by: number }; output: { ok: true } }
     /** Re-reads which service the current terminal's agent belongs to; the panel polls this
      *  while open because switching terminal tabs raises no event. */
     'rotator.focus': { input: Record<string, never>; output: { focused?: Provider } }

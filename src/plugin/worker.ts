@@ -50,12 +50,21 @@ function setupSettingsSync(
   const initSync = async (): Promise<void> => {
     try {
       const orcaStored = { ...((await orca.settings.get()) as Record<string, unknown>) }
+      const legacyChain = await orca.settings.get('chain').catch(() => undefined)
       for (const legacyKey of LEGACY_KEYS) {
         if (orcaStored[legacyKey] !== undefined) continue
         const v = await orca.settings.get(legacyKey).catch(() => undefined)
         if (v !== undefined && v !== null) orcaStored[legacyKey] = v
       }
       if (stopped) return
+
+      if (typeof legacyChain === 'string' && legacyChain.trim() && (await orca.storage.get('legacyOrderNoticeShown').catch(() => false)) !== true) {
+        await orca.storage.set('legacyOrderNoticeShown', true as never).catch(() => undefined)
+        await orca.host.call('notifications.show', {
+          title: 'Account order now follows Orca',
+          body: "OAH now reads account order from Orca Settings → AI Provider Accounts. Its earlier custom order is ignored."
+        }).catch(() => undefined)
+      }
 
       const exported = await rpc<{ settings?: Record<string, unknown> }>('sync.export', {})
       if (stopped) return

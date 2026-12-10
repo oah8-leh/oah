@@ -1,7 +1,7 @@
 {
   "name": "orca-auto-handoff",
-  "version": "0.15.1",
-  "description": "Orca plugin with a background daemon and optional CLI for terminal hand-offs and early account switching. Requires Orca's account-switching experiment and automatic switching opt-in.",
+  "version": "0.17.0",
+  "description": "Orca plugin with quota-aware terminal hand-offs for Claude, Codex and Antigravity. Reads Orca's account order and paused accounts; handles early moves, fallback, reset waits and terminal cases Orca cannot move. Requires Orca's automatic switching opt-in.",
   "type": "module",
   "license": "MIT",
   "repository": "https://github.com/oah8-leh/oah",

@@ -5,7 +5,6 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { nodeCli } from './core/cli.ts'
 import { Rotator, type Deps, type StatusEvent } from './core/engine.ts'
 import { NOTICE_TITLE, PROVIDER_NAME } from './core/labels.ts'
-import { heldOutList } from './core/selector.ts'
 import { ALL_SETTINGS, checked, LEGACY_KEYS, settingValues, upgradedValues, wasManual, type SettingValues } from './core/settings.ts'
 import { LIVE_KEY, liveFileName } from './core/live-usage.ts'
 import { DATA_DIR, LIVE_DIR } from './core/statusline.ts'
@@ -16,8 +15,6 @@ import './protocol'
 const STATE_KEY = 'state'
 const USAGE_KEY = 'usage'
 const SAMPLES_KEY = 'usage-samples'
-/** The accounts held out of rotation (the daemon keeps them in config.json, `heldOut`). */
-const HELD_OUT_KEY = 'heldOut'
 /** The one-time pause for an older "manual" setting was done. */
 const MANUAL_KEY = 'migrated-manual'
 /** The one-time upgrade of 0.2 settings was done. */
@@ -92,8 +89,8 @@ export function configReader(
 
 /**
  * What the engine runs, from the settings (settings.ts):
- * - Pick the next account: Auto ranks by room and pace; Custom order follows the account order
- *   set with the panel's arrows and goes back to an earlier account once it is free.
+ * - Pick the next account: Auto ranks by room and pace; Orca's order follows its account ranking
+ *   and goes back to a higher-ranked account once it is free.
  * - When to hand off: Early when away leaves an account shortly before it runs out
  *   (`early_minutes` at its pace, or at 97 % of the 5-hour window and 99 % of the week when the
  *   pace is unknown), between turns, moves idle sessions and spends expiring weekly quota, once
@@ -127,8 +124,7 @@ export function configFrom(s: Record<string, unknown>): Config {
     autoMessage: str('auto_message'),
     retryOnApiError: num('max_api_retries') > 0,
     maxApiRetries: num('max_api_retries'),
-    // The account order counts only for Custom order: Auto ranks by room alone, even when an
-    // order was arranged earlier.
+    // The engine replaces this legacy OAH-only order with Orca's current saved account order.
     chain: ordered && typeof s.chain === 'string' ? s.chain : d.chain,
     modelFallback: str('model_fallback'),
     defaultCooldownMinutes: num('default_cooldown_minutes'),
@@ -312,7 +308,6 @@ export async function activateWith(
     // one: here they come from the plugin's own storage.
     config: async () => ({
       ...(await readConfig()),
-      heldOut: heldOutList(await Promise.resolve(orca.storage.get(HELD_OUT_KEY)).catch(() => null)),
       disabledServers: ((await Promise.resolve(orca.storage.get('disabledServers')).catch(() => null)) as string[] | null) ?? []
     }),
     log: (message) => orca.log(message),
@@ -539,27 +534,6 @@ export async function activateWith(
     }
     return panelSettings()
   })
-  /** The account order is one setting that is read, changed and written back: one such change
-   *  at a time, so two quick presses never start from the same list and lose one. */
-  let listChange: Promise<unknown> = Promise.resolve()
-  const inTurn = <T>(change: () => Promise<T>): Promise<T> => {
-    const run = listChange.then(change, change)
-    listChange = run.catch(() => undefined)
-    return run
-  }
-  /** Custom order: moves an account up or down in its service's order (the `chain` setting). */
-  orca.panels.handle('rotator.moveSeat', async ({ target, by }) => {
-    if (typeof target.seatKey !== 'string' || (by !== -1 && by !== 1)) throw invalid('seatKey and by (-1 or 1) are required')
-    rotator.notePresence()
-    await inTurn(async () => {
-      const chain = await rotator.orderMoved(target, by)
-      await store('chain', chain)
-      // The panel draws the order from the settings as the engine last read them: read them again
-      // before it is told, so it never shows the order as it was.
-      await rotator.refreshServices()
-    })
-    return { ok: true as const }
-  })
   // Changing it in Orca's Settings takes effect at once too.
   orca.settings.onDidChange(() => {
     if (upgradePending) void retryUpgrade()
@@ -642,17 +616,6 @@ export async function activateWith(
     rotator.notePresence()
     await rotator.clearCooldown(target)
     return { ok: true as const }
-  })
-  orca.panels.handle('rotator.hold', async ({ target, held }) => {
-    if (typeof target.seatKey !== 'string' || typeof held !== 'boolean') throw invalid('seatKey and held (boolean) are required')
-    rotator.notePresence()
-    // The accounts shown are those of the server in focus, and a hold is kept for that server.
-    const stored = rotator.heldOutKey(target)
-    const keys = heldOutList(await orca.storage.get(HELD_OUT_KEY)).filter((key) => key !== stored)
-    if (held) keys.push(stored)
-    await orca.storage.set(HELD_OUT_KEY, keys.sort() as never)
-    await rotator.refreshServices()
-    return { heldOut: keys }
   })
 
   orca.panels.handle('rotator.debug', async () => {

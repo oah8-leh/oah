@@ -524,7 +524,7 @@ if [ -r "$status" ]; then
     modelcol=
     [ -n "$hasmodel" ] && modelcol="  $(printf '%-*s' "$namew" "$col") $(bar "$m")"
     row="$mark $name  5h $(bar "$s")  7d $(bar "$w")$modelcol$cool_text"
-    case "$held" in *"|$id|"*) row="$row  @{dim}held out@{off}" ;; esac
+    case "$held" in *"|$id|"*) row="$row  @{dim}paused in Orca@{off}" ;; esac
     if [ -n "$lowhere" ] && [ "$id" = "$me" ]; then
       row="$row  @{alert}▲ low: hand off in OAH@{off}"
       lowmarked=1

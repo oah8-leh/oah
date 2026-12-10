@@ -3,8 +3,8 @@
   "id": "oah",
   "publisher": "oah8-leh",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.15.1",
-  "description": "Terminal hand-offs and early account switching for Claude, Codex and Antigravity. Orca handles confirmed chat limits first. OAH requires Orca's Switch accounts automatically setting in Settings → AI Provider Accounts.",
+  "version": "0.17.0",
+  "description": "Quota-aware terminal hand-offs for Claude, Codex and Antigravity. OAH reads Orca's account order and paused accounts, and handles early moves, fallback, reset waits and terminal cases Orca cannot move. Requires Orca's automatic account switching setting.",
   "author": {
     "name": "ngoohebi",
     "url": "https://github.com/ngoohebi"
@@ -21,7 +21,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.15.1",
+        "title": "OAH (Orca Auto Hand-off) v0.17.0",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -102,7 +102,7 @@
           "smart",
           "my-order"
         ],
-        "description": "Which account a session is handed off to. smart (Auto, default): Picks the account with the most room, judged by how fast each one is being used. my-order (Custom order): Your ranking, set with the arrows in the Accounts tab. Goes back to a higher account once it is free again."
+        "description": "Which account a session is handed off to. smart (Auto, default): Picks the account with the most room, judged by how fast each one is being used. my-order (Orca's order): Uses the account order in Orca Settings → AI Provider Accounts as a ranking and goes back to a higher account once it is free again."
       },
       {
         "key": "timing",
@@ -224,7 +224,7 @@
           "oah",
           "orca"
         ],
-        "description": "oah: OAH closes a terminal session, resumes it on the next account and continues the interrupted work; the other running sessions stay where they are. orca: for Claude and Antigravity OAH only selects the next account and Orca restarts the running sessions, unless Orca's own setting (When you switch accounts while Claude is running in terminals) is Never restart; work a limit interrupted is not continued for you. Chats are not affected."
+        "description": "oah: OAH closes this terminal session, resumes it on the next account and continues interrupted work; other running sessions stay where they are. orca: for Claude and Antigravity OAH only selects the next account and Orca restarts running sessions, unless its setting (When you switch accounts while Claude is running in terminals) is Never restart. OAH cannot continue work interrupted by this account change. Orca 1.4.302+ can still handle eligible terminal limits itself, regardless of this setting. Chats are not affected."
       },
       {
         "key": "restore_unsent_text",
@@ -244,7 +244,7 @@
         "key": "auto_message",
         "title": "Advanced: First message after a limit",
         "type": "string",
-        "default": "Continue.",
+        "default": "Continue where you left off. Retry with the same models you were using, including for subagents.",
         "description": "Typed into a session whose work was interrupted (a limit or an API error) once it continues, and when a waiting session wakes. Empty = none after a hand-off; an API error retry then types “continue”."
       },
       {
@@ -307,13 +307,6 @@
         "type": "string",
         "default": "",
         "description": "An optional first line of the Claude status line. Empty = account rows only. In the panel: under the Claude Status line switch."
-      },
-      {
-        "key": "chain",
-        "title": "Advanced: Custom order",
-        "type": "string",
-        "default": "",
-        "description": "Set with the arrows in the panel when Pick the next account is Custom order (Auto ignores it): accounts, as the panel writes them (claude:<account id>) or by email (work@example.com, claude:work@example.com), or every account of a service (claude:*), separated by commas."
       },
       {
         "key": "update_check",
