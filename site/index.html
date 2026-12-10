@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OAH (Orca Auto Hand-off) v0.17.0</title>
-<meta name="description" content="OAH adds terminal hand-offs and early account switching for Claude, Codex and Antigravity. Orca 1.4.302+ also handles eligible local terminal limits (Codex and Antigravity from 1.4.304). Requires Orca's automatic switching opt-in.">
+<meta name="description" content="OAH helps Claude, Codex and Antigravity chats and terminals keep working across account limits, with early hand-offs, fallback, and reset waiting alongside Orca's supported limit switching.">
 <meta property="og:title" content="OAH (Orca Auto Hand-off) v0.17.0">
-<meta property="og:description" content="OAH adds terminal hand-offs and early account switching for Claude, Codex and Antigravity. Orca 1.4.302+ also handles eligible local terminal limits (Codex and Antigravity from 1.4.304). Requires Orca's automatic switching opt-in.">
+<meta property="og:description" content="OAH helps Claude, Codex and Antigravity chats and terminals keep working across account limits, with early hand-offs, fallback, and reset waiting alongside Orca's supported limit switching.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://oah8-leh.github.io/oah/">
 <meta name="theme-color" content="#0f1115">
@@ -77,11 +77,13 @@ nav ul a:hover{color:var(--fg);text-decoration:none}
 .gh{display:inline-flex;align-items:center;gap:8px;background:var(--fg);color:var(--bg);padding:7px 12px;border-radius:8px;font-weight:600;font-size:.9rem;flex:none}
 .gh:hover{text-decoration:none;opacity:.9}
 @media (max-width:760px){nav ul{display:none}.iconbtn{margin-left:auto}.brand{white-space:nowrap}.brand small{display:none}}
+@media (max-width:600px){nav .brand{font-size:.82rem}nav .gh{font-size:.82rem;padding:6px 8px}}
+@media (max-width:380px){nav .wrap{gap:12px}nav .brand-full{display:none}}
 
 .hero{padding:72px 0 64px}
-.hero .wrap{display:grid;grid-template-columns:1.1fr .9fr;gap:48px;align-items:center}
+.hero .wrap{display:grid;grid-template-columns:.9fr 1.1fr;gap:42px;align-items:center}
 .hero .wrap>*{min-width:0}
-.hero h1{font-size:clamp(2.1rem,4.6vw,3.3rem);font-weight:700;letter-spacing:-.025em;margin-bottom:18px}
+.hero h1{font-size:clamp(2.1rem,4.6vw,3.3rem);font-weight:700;letter-spacing:-.025em;margin-bottom:18px;text-wrap:balance}
 .hero h1 span{color:var(--accent)}
 .badges{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 26px}
 .badge{font-size:.78rem;font-weight:500;color:var(--fg-2);background:var(--bg-2);border:1px solid var(--line);border-radius:999px;padding:3px 10px}
@@ -96,7 +98,38 @@ nav ul a:hover{color:var(--fg);text-decoration:none}
 .cmd span.c{overflow-x:auto;white-space:nowrap;min-width:0;flex:1}
 .copy{margin-left:auto;background:var(--bg-3);border:1px solid var(--line-2);color:var(--fg-2);border-radius:6px;padding:4px 9px;font:inherit;font-size:.75rem;cursor:pointer;flex:none}
 .copy:hover{color:var(--fg)}
-@media (max-width:900px){.hero .wrap{grid-template-columns:1fr}.hero{padding:48px 0 40px}}
+@media (max-width:900px){.hero .wrap{grid-template-columns:1fr;gap:34px}.hero{padding:48px 0 40px}}
+
+.handoff-visual{margin:0;min-width:0;padding:22px;background:var(--bg-2);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}
+.flow-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}
+.flow-heading strong{font-size:1rem}
+.flow-heading span{color:var(--fg-3);font-size:.78rem}
+.flow-map{display:grid;grid-template-columns:1fr;justify-items:stretch;gap:9px}
+.flow-sources,.flow-destinations{display:grid;gap:10px}
+.flow-source,.flow-destination,.flow-owner{min-width:0;border:1px solid var(--line-2);border-radius:11px;background:var(--bg);padding:12px}
+.flow-source{display:flex;align-items:center;gap:10px}
+.flow-icon{width:34px;height:34px;flex:none;display:grid;place-items:center;border-radius:9px;background:var(--accent-soft);color:var(--accent)}
+.flow-icon svg{width:19px;height:19px}
+.flow-source b,.flow-destination b,.flow-owner b{display:block;font-size:.84rem;line-height:1.3}
+.flow-source small,.flow-destination small,.flow-owner small{display:block;color:var(--fg-3);font-size:.72rem;line-height:1.4;margin-top:3px}
+.flow-arrow{color:var(--accent);font-size:1.15rem;text-align:center;line-height:1}
+.flow-center{min-width:0;display:grid;gap:9px}
+.flow-signal{padding:10px 12px;text-align:center;border:1px solid color-mix(in srgb,var(--warn) 45%,var(--line));background:color-mix(in srgb,var(--warn) 8%,var(--bg));border-radius:10px}
+.flow-signal b{display:block;font-size:.82rem}
+.flow-signal small{color:var(--fg-3);font-size:.72rem}
+.flow-owners{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.flow-owner{padding:12px;border-color:color-mix(in srgb,var(--accent) 35%,var(--line));}
+.flow-owner.oah{border-color:color-mix(in srgb,var(--ok) 38%,var(--line))}
+.flow-owner small{font-size:.68rem}
+.flow-owner .owner-name{display:flex;align-items:center;gap:6px;margin-bottom:4px}
+.owner-mark{width:7px;height:7px;border-radius:50%;background:var(--accent);flex:none}
+.flow-owner.oah .owner-mark{background:var(--ok)}
+.flow-destination{border-color:color-mix(in srgb,var(--ok) 38%,var(--line));text-align:center}
+.flow-destination .flow-icon{margin:0 auto 8px;background:color-mix(in srgb,var(--ok) 12%,var(--bg));color:var(--ok)}
+.flow-account{display:flex;align-items:center;justify-content:center;gap:5px;color:var(--fg-3);font-size:.68rem;margin-top:7px}
+.flow-account b{font-size:.68rem;color:var(--fg-2)}
+.flow-caption{margin:16px 0 0;color:var(--fg-2);font-size:.82rem;line-height:1.5}
+@media (max-width:600px){.handoff-visual{padding:16px}.flow-map{gap:7px}.flow-sources{grid-template-columns:1fr 1fr}.flow-destinations{grid-template-columns:1fr}.flow-destination{display:grid;grid-template-columns:36px 1fr;align-items:center;column-gap:10px;text-align:left}.flow-destination .flow-icon{grid-row:span 2;margin:0}.flow-account{grid-column:2;justify-content:flex-start;margin-top:4px}}
 
 .panel{background:var(--bg-2);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:16px;font-size:.84rem;max-width:420px;margin:0 auto;width:100%}
 .panel .state{color:var(--ok);font-size:.76rem;font-weight:500}
@@ -177,9 +210,9 @@ footer a{color:var(--fg-2)}
 
 <nav>
   <div class="wrap">
-    <a class="brand" href="#top">
+    <a class="brand" href="#top" aria-label="OAH (Orca Auto Hand-off)">
       <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14" fill="var(--accent)"/><path d="M9 19a7 7 0 1 1 14 0" stroke="var(--accent-fg)" stroke-width="3" fill="none" stroke-linecap="round"/><path d="M16 19l5-6" stroke="var(--accent-fg)" stroke-width="3" stroke-linecap="round"/></svg>
-      OAH (Orca Auto Hand-off) <small>v0.17.0</small>
+      <span class="brand-label">OAH<span class="brand-full"> (Orca Auto Hand-off)</span></span> <small>v0.17.0</small>
     </a>
     <ul>
       <li><a href="#how">How it works</a></li>
@@ -206,8 +239,8 @@ footer a{color:var(--fg-2)}
   <div class="wrap">
     <div>
       <div class="eyebrow">Orca Plugin · Claude, Codex, Antigravity</div>
-      <h1>Keep chats and terminals moving with <span>smarter account hand-offs.</span></h1>
-      <p class="lede"><b>OAH (Orca Auto Hand-off)</b> uses your saved Claude, Codex and Antigravity accounts to keep work moving when quota runs low. Orca handles confirmed limits for supported chats and local terminals; OAH adds early switching, terminal session hand-offs, reset waiting and fallback when Orca cannot move a session. Turn on <b>Switch accounts automatically</b> to use OAH.</p>
+      <h1>Keep <span>chats and terminals</span> moving.</h1>
+      <p class="lede"><b>OAH (Orca Auto Hand-off)</b> helps Claude, Codex and Antigravity work continue across accounts. Orca handles supported limits; OAH watches quota, switches early and takes care of the hand-off when a session needs more help.</p>
       <div class="badges">
         <span class="badge">v<b>0.17.0</b></span>
         <span class="badge"><b>Live quota</b> on by default</span>
@@ -221,44 +254,47 @@ footer a{color:var(--fg-2)}
       <div class="cmd"><span class="dollar">$</span><span class="c">orca plugin install oah8-leh/oah</span><button class="copy" data-copy="orca plugin install oah8-leh/oah">Copy</button></div>
     </div>
 
-    <div class="panel" aria-label="The quiet 4-tab OAH panel">
-      <div class="row" style="margin-bottom:6px"><strong>OAH (Orca Auto Hand-off) v0.17.0</strong><span class="toggle"></span></div>
-      <div class="row"><span class="state">Early hand-offs on</span><span style="color:var(--fg-3);font-size:.75rem">just now ↻</span></div>
-      <div class="tabs"><b>Accounts</b><span>History</span><span>Settings</span><span>Update</span></div>
-      <div class="svc">
-        <div class="svc-head"><h4>Claude · on screen</h4><small>2 of 3 ready</small></div>
-        <div class="acct">
-          <div class="row"><span style="display:inline-flex;align-items:center;gap:6px"><i class="dot ok"></i><span>you@example.com</span><span style="color:var(--ok);font-size:.74rem">· active</span></span></div>
-          <div class="bmeta"><span>5h</span><span>76% left · resets in 3h 40m</span></div>
-          <div class="bar"><i style="width:24%"></i></div>
-          <div class="bmeta"><span>Week</span><span>86% left · resets in 4d</span></div>
-          <div class="bar"><i style="width:14%"></i></div>
-          <div class="src">From Orca · just now</div>
+    <figure class="handoff-visual" aria-labelledby="flow-title" aria-describedby="flow-summary">
+      <div class="flow-heading">
+        <strong id="flow-title">One hand-off flow, for chats and terminals</strong>
+        <span>Claude · Codex · Antigravity</span>
+      </div>
+      <div class="flow-map">
+        <div class="flow-sources" aria-label="Session types">
+          <div class="flow-source">
+            <span class="flow-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-5.5A7.5 7.5 0 1 1 20 11.5Z"/><path d="M8 11h8M8 14h5"/></svg></span>
+            <span><b>Chat</b><small>Keep the conversation</small></span>
+          </div>
+          <div class="flow-source">
+            <span class="flow-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 10 3 2-3 2m6 0h4"/></svg></span>
+            <span><b>Terminal</b><small>Resume the session</small></span>
+          </div>
         </div>
-        <div class="acct">
-          <div class="row"><span style="display:inline-flex;align-items:center;gap:6px"><i class="dot ready"></i><span>work@example.com</span><span style="color:var(--ok);font-size:.74rem">· ready</span></span><span class="sbtn">Early hand off</span></div>
-          <div class="bmeta"><span>5h</span><span>92% left · resets in 4h 50m</span></div>
-          <div class="bar"><i style="width:8%"></i></div>
-          <div class="bmeta"><span>Week</span><span>64% left · resets in 3d</span></div>
-          <div class="bar"><i style="width:36%"></i></div>
-          <div class="src">Live quota · 2m ago</div>
+        <div class="flow-arrow" aria-hidden="true">↓</div>
+        <div class="flow-center">
+          <div class="flow-signal"><b>Quota getting low or used up</b><small>OAH watches usage; Orca detects supported limits</small></div>
+          <div class="flow-owners">
+            <div class="flow-owner">
+              <div class="owner-name"><i class="owner-mark" aria-hidden="true"></i><b>Orca</b></div>
+              <small>Handles supported confirmed chat and local terminal limits</small>
+            </div>
+            <div class="flow-owner oah">
+              <div class="owner-name"><i class="owner-mark" aria-hidden="true"></i><b>OAH</b></div>
+              <small>Switches early, waits for reset, and handles fallback</small>
+            </div>
+          </div>
         </div>
-        <div class="acct">
-          <div class="row"><span style="display:inline-flex;align-items:center;gap:6px"><i class="dot bad"></i><span>backup@example.com</span><span style="color:var(--danger);font-size:.74rem">· limited</span></span><span class="sbtn">End cooldown</span></div>
-          <div class="bmeta"><span>5h</span><span>0% left · resets in 1h 12m</span></div>
-          <div class="bar"><i class="d" style="width:100%"></i></div>
-          <div class="src" style="color:var(--danger)">Rate limit · ends in 1h 12m</div>
+        <div class="flow-arrow" aria-hidden="true">↓</div>
+        <div class="flow-destinations">
+          <div class="flow-destination">
+            <span class="flow-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15m-6-6 6 6-6 6"/><circle cx="5" cy="12" r="2"/></svg></span>
+            <span><b>Work continues</b><small>On a ready account</small></span>
+            <span class="flow-account"><b>Account A</b><span aria-hidden="true">→</span><b>Account B</b></span>
+          </div>
         </div>
       </div>
-      <div class="svc">
-        <div class="svc-head"><h4>Codex</h4><small>2 of 2 ready</small></div>
-        <div class="acct">
-          <div class="row"><span style="display:inline-flex;align-items:center;gap:6px"><i class="dot ok"></i><span>team@example.com</span><span style="color:var(--ok);font-size:.74rem">· active</span></span></div>
-          <div class="bmeta"><span>5h</span><span>90% left · resets in 4h 55m</span></div>
-          <div class="bar"><i style="width:10%"></i></div>
-        </div>
-      </div>
-    </div>
+      <figcaption class="flow-caption" id="flow-summary">Orca takes supported confirmed limits. OAH adds early switching and takes care of the hand-off when a session needs more help.</figcaption>
+    </figure>
   </div>
 </section>
 
