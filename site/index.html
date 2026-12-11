@@ -173,7 +173,7 @@ nav ul a:hover{color:var(--fg);text-decoration:none}
 .tbl td{color:var(--fg-2)}
 .tbl td:first-child{color:var(--fg);font-weight:500}
 .tscroll{overflow-x:auto;border-radius:var(--radius)}
-.compare-scroll{max-width:100%;overscroll-behavior-inline:contain}
+.compare-scroll{max-width:100%;overscroll-behavior-inline:contain;container-type:inline-size}
 .compare-table{min-width:760px}
 .compare-table tbody th{color:var(--fg);font-weight:500;text-align:left;vertical-align:top;padding:11px 14px;border-top:1px solid var(--line);white-space:nowrap}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
@@ -183,10 +183,16 @@ nav ul a:hover{color:var(--fg);text-decoration:none}
   .tbl tr{padding:12px 14px;border-top:1px solid var(--line)}
   .tbl tr:first-child{border-top:0}
   .tbl td{padding:0;border-top:0;margin-bottom:4px}
-  .compare-table,.compare-table tbody{display:table;width:100%}
-  .compare-table thead{display:table-header-group}
-  .compare-table tr{display:table-row;padding:0;border:0}
-  .compare-table th,.compare-table td{display:table-cell;width:auto;padding:11px 14px;margin:0;border-top:1px solid var(--line)}
+}
+.mobile-cell-label{display:none}
+@container (width < 760px){
+  .compare-table,.compare-table tbody,.compare-table tr,.compare-table th,.compare-table td{display:block;width:100%;min-width:0}
+  .compare-table{min-width:0;border:0;background:transparent;border-collapse:separate;border-spacing:0 10px;overflow:visible}
+  .compare-table thead{display:block;position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+  .compare-table tbody tr{padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg-2)}
+  .compare-table tbody th[scope="row"]{padding:0 0 8px;border:0;background:transparent;color:var(--fg);font-size:.9rem;letter-spacing:0;text-transform:none;white-space:normal}
+  .compare-table tbody td{padding:8px 0 0;margin:8px 0 0;border:0;border-top:1px solid var(--line);color:var(--fg-2);font-size:.85rem;line-height:1.45}
+  .mobile-cell-label{display:block;margin-bottom:3px;color:var(--accent);font-size:.68rem;font-weight:700;letter-spacing:.05em;text-transform:uppercase}
 }
 
 .check{list-style:none;padding:0;margin:0;display:grid;gap:10px}
@@ -346,13 +352,13 @@ footer a{color:var(--fg-2)}
         <caption class="sr-only">Capabilities provided by Orca and OAH</caption>
         <thead><tr><th scope="col">Capability</th><th scope="col">Orca</th><th scope="col">OAH</th></tr></thead>
         <tbody>
-          <tr><th scope="row">Accounts and sign-in</th><td>Owns saved accounts, credentials, pause controls and account order.</td><td>Uses Orca’s accounts and order; never handles provider credentials.</td></tr>
-          <tr><th scope="row">Confirmed usage limits</th><td>Switches eligible chats and local terminals at a limit, then continues supported sessions.</td><td>Gives Orca the first chance, records its terminal moves, and handles cases Orca cannot move.</td></tr>
-          <tr><th scope="row">Switch before a limit</th><td>Does not plan hand-offs from quota runway.</td><td>Can use live usage and burn rate to move eligible sessions early, according to your settings.</td></tr>
-          <tr><th scope="row">Terminal session hand-off</th><td>Continues sessions it can resume after its own limit switch.</td><td>Resumes terminal sessions by ID, restores supported unsent text, or creates a summarized hand-off when exact resume fails.</td></tr>
-          <tr><th scope="row">Reset and waiting</th><td>Continues eligible chats when their limits reset.</td><td>Can park terminal sessions until an account resets and resume them automatically.</td></tr>
-          <tr><th scope="row">Where it works</th><td>Local chats and eligible local terminals.</td><td>Local and paired-host terminals, including SSH cases Orca does not move.</td></tr>
-          <tr><th scope="row">Visibility and control</th><td>Account settings and limit-switch behavior.</td><td>Usage across saved accounts, runway, cooldowns, hand-off history, waiting sessions and a CLI.</td></tr>
+          <tr><th scope="row">Accounts and sign-in</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Owns saved accounts, credentials, pause controls and account order.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Uses Orca’s accounts and order; never handles provider credentials.</td></tr>
+          <tr><th scope="row">Confirmed usage limits</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Switches eligible chats and local terminals at a limit, then continues supported sessions.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Gives Orca the first chance, records its terminal moves, and handles cases Orca cannot move.</td></tr>
+          <tr><th scope="row">Switch before a limit</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Does not plan hand-offs from quota runway.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Can use live usage and burn rate to move eligible sessions early, according to your settings.</td></tr>
+          <tr><th scope="row">Terminal session hand-off</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Continues sessions it can resume after its own limit switch.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Resumes terminal sessions by ID, restores supported unsent text, or creates a summarized hand-off when exact resume fails.</td></tr>
+          <tr><th scope="row">Reset and waiting</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Continues eligible chats when their limits reset.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Can park terminal sessions until an account resets and resume them automatically.</td></tr>
+          <tr><th scope="row">Where it works</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Local chats and eligible local terminals.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Local and paired-host terminals, including SSH cases Orca does not move.</td></tr>
+          <tr><th scope="row">Visibility and control</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Account settings and limit-switch behavior.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Usage across saved accounts, runway, cooldowns, hand-off history, waiting sessions and a CLI.</td></tr>
         </tbody>
       </table>
     </div>
