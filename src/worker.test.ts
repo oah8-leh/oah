@@ -3,7 +3,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Rotator, restartNote, type ChatInfo, type Cli, type Deps } from './core/engine.ts'
 import { classify, draftOf } from './core/adapters.ts'
-import { focusedTabIn, orcaAutoSwitchEnabled, orcaPausedSeatKeys } from './core/cli.ts'
+import { focusedTabIn, movedAccountOrder, orcaAutoSwitchEnabled, orcaPausedSeatKeys } from './core/cli.ts'
 import * as fx from './fixtures'
 import { likeOrca, type SettingsFaults } from './fixtures'
 import { activateWith, configFrom, nextTickMs, ticker } from './worker'
@@ -10782,5 +10782,41 @@ test('Orca 1.4.304 with Codex history not shared across accounts: Orca cannot re
   const worker = await w.mount()
   await worker.emit('agent.status.changed', statusEvent('t1'))
   assert.equal(selects(w).length, 1)
+  await worker.deactivate()
+})
+
+test("oah order: an account moves one place in Orca's saved order, written back as the complete list Orca requires", () => {
+  // Saved order names b then a; c is saved as an account but not in the order (it follows); x is no longer saved.
+  const roster = ['a', 'b', 'c']
+  assert.deepEqual(movedAccountOrder(roster, ['x', 'b', 'a'], 'c', -1), ['b', 'c', 'a'])
+  assert.deepEqual(movedAccountOrder(roster, ['b', 'a'], 'b', 1), ['a', 'b', 'c'])
+  assert.deepEqual(movedAccountOrder(roster, undefined, 'a', 1), ['b', 'a', 'c'], 'no saved order: the list order')
+  assert.equal(movedAccountOrder(roster, ['b', 'a'], 'b', -1), null, 'already first')
+  assert.equal(movedAccountOrder(roster, ['b', 'a'], 'c', 1), null, 'already last')
+  assert.equal(movedAccountOrder(roster, ['b', 'a'], 'gone', 1), null, 'not a saved account')
+})
+
+test("Orca moved a Claude session at a limit with no known reset time (banner or reading): OAH cools the account 5 h, as long as Orca does, so it does not send a session back early", async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_LIMIT_NO_RESET },
+    // Neither the banner nor Orca's reading says when the 5-hour window resets.
+    claudeUsage: { session: 100, weekly: 40, sessionReset: 0 },
+    orcaVersion: '1.4.304',
+    orcaSwitchesChatsAtLimit: async () => true
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(w.host.callsOf('agent.resume').length, 0, 'Orca gets the first go')
+  w.advance(5_000)
+  await w.rotator.tick()
+  w.orcaSwitch('c2', 't1')
+  w.advance(5_000)
+  await w.rotator.tick()
+  assert.equal(movedByOrca(w).length, 1)
+  const health = stored(w).health['claude:c1']
+  const moved = movedByOrca(w)[0]!
+  assert.ok(health?.cooldownUntil, 'cooled')
+  assert.ok(health!.cooldownUntil! - moved.at >= 5 * 3_600_000 - 60_000, `cooled ${Math.round((health!.cooldownUntil! - moved.at) / 60_000)} min`)
   await worker.deactivate()
 })

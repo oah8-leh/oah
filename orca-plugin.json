@@ -3,8 +3,8 @@
   "id": "oah",
   "publisher": "oah8-leh",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.17.0",
-  "description": "Quota-aware terminal hand-offs for Claude, Codex and Antigravity. OAH reads Orca's account order and paused accounts, and handles early moves, fallback, reset waits and terminal cases Orca cannot move. Requires Orca's automatic account switching setting.",
+  "version": "0.18.0",
+  "description": "Quota-aware terminal hand-offs for Claude, Codex and Antigravity. OAH reads Orca's account order and paused accounts, and handles early moves, fallback, reset waits and terminal cases Orca cannot move. Its name also echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’. Requires Orca's automatic account switching setting.",
   "author": {
     "name": "ngoohebi",
     "url": "https://github.com/ngoohebi"
@@ -21,7 +21,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.17.0",
+        "title": "OAH (Orca Auto Hand-off) v0.18.0",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -278,7 +278,7 @@
         "title": "Advanced: Cooldown when a limit gives no reset time",
         "type": "number",
         "default": 60,
-        "description": "How long an account is set aside when its limit message gives no reset time. 1 to 1440 min."
+        "description": "How long an account is set aside when its limit message gives no reset time. When Orca moved the session itself, OAH uses Orca's 5 hours instead, so it does not send a session back to an account Orca still counts as spent. A reading that shows the account refilled ends it early. 1 to 1440 min."
       },
       {
         "key": "poll_interval_seconds",

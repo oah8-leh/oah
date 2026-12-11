@@ -38,6 +38,14 @@ function setupDaemon() {
     async select(provider, accountId) {
       selected.push(`${provider}:${accountId}`)
     },
+    async orcaMoveInOrder(provider, accountId, by) {
+      const order = ['a1', 'a2']
+      const at = order.indexOf(accountId)
+      if (at + by < 0 || at + by >= order.length) return null
+      ;[order[at], order[at + by]] = [order[at + by]!, order[at]!]
+      selected.push(`order ${provider} ${order.join(',')}`)
+      return order
+    },
     async closeTerminal() {},
     async sendText() {},
     async git() {
@@ -59,7 +67,7 @@ function setupDaemon() {
 }
 
 test('oah CLI: help, version, status, --json, pause/resume, service, config', async () => {
-  const { dir, daemon, client } = setupDaemon()
+  const { dir, daemon, client, selected } = setupDaemon()
   try {
     await daemon.start()
 
@@ -105,10 +113,14 @@ test('oah CLI: help, version, status, --json, pause/resume, service, config', as
     assert.equal(daemonStatus.code, 0)
     assert.match(daemonStatus.stdout, /oahd .* running/)
 
-    // Account ordering is managed in Orca Settings; legacy OAH order commands direct users there.
-    const ordered = await runCli(['order', 'up', 'personal'], client, { autoStart: false })
-    assert.ok(ordered.code !== 0)
-    assert.match(ordered.stderr, /Orca.*AI Provider Accounts/i)
+    // `oah order` writes Orca's own account order (for a host without an Orca window).
+    const ordered = await runCli(['order', 'up', 'personal', '--json'], client, { autoStart: false })
+    assert.equal(ordered.code, 0, ordered.stderr)
+    assert.deepEqual(JSON.parse(ordered.stdout).order, ['claude:a2', 'claude:a1'])
+    assert.ok(selected.includes('order claude a2,a1'))
+    const atTop = await runCli(['order', 'up', 'work'], client, { autoStart: false })
+    assert.ok(atTop.code !== 0)
+    assert.match(atTop.stderr, /already first in Orca's account order/)
 
     const cleared = await runCli(['clear', 'work', '--json'], client, { autoStart: false })
     assert.equal(cleared.code, 0)

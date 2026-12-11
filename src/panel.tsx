@@ -1137,7 +1137,14 @@ function History({ snap }: { snap: Snapshot }) {
     (h.server ?? undefined) === snap.server ? (snap.seats.find((s) => s.key === key)?.label ?? key ?? '') : (key ?? '')
   const entries = [...snap.history].reverse()
   if (entries.length === 0) {
-    return <EmptyState title="No hand-offs yet" description="Hand-offs of the last 7 days appear here." icon="activity" />
+    return (
+      <Stack gap="sm">
+        <Box maxWidth={360}>
+          <Image src="assets/brand/oah-flow.svg" alt="An account hand-off moving a session to an account with room" size="full" fit="contain" />
+        </Box>
+        <EmptyState title="No hand-offs yet" description="Hand-offs of the last 7 days appear here." icon="activity" />
+      </Stack>
+    )
   }
   const now = Date.now()
   // *Move back* goes with the newest hand-off that resumed a session on the focused server, for a
@@ -1694,16 +1701,21 @@ export default function Panel() {
             left out while every service only counts as off (`Snapshot.held`): the callout below
             says what is happening, and a green "on" beside it would say the opposite. */}
         <Stack gap="xs">
-          <Switch
-            label={PANEL_TITLE}
-            checked={!snap.paused}
-            disabled={isBusy('pause')}
-            onChange={(on: boolean) =>
-              act('pause', async () => {
-                await plugin.request('rotator.pause', { paused: !on })
-              })
-            }
-          />
+          <Row gap="sm" align="center">
+            <Box width={30} height={30} shrink={false}>
+              <Image src="assets/brand/oah-mark.svg" alt="" size="full" fit="contain" />
+            </Box>
+            <Switch
+              label={PANEL_TITLE}
+              checked={!snap.paused}
+              disabled={isBusy('pause')}
+              onChange={(on: boolean) =>
+                act('pause', async () => {
+                  await plugin.request('rotator.pause', { paused: !on })
+                })
+              }
+            />
+          </Row>
           {/* The state on the left; the age and refresh at the right edge, under it when narrow. */}
           <Row justify="end" align="center" gap="sm" wrap>
             <Box grow>

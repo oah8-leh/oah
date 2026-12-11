@@ -141,6 +141,7 @@ export const HELP_TEXT = [
   '  oah pause | resume                  Turn automatic hand-off off or on globally',
   '  oah service <service> on|off        Turn automatic hand-off on or off for one service',
   '  oah clear <account>                 Clear an account cooldown / reset circuit breaker',
+  "  oah order up|down <account>         Move an account in Orca's own account order (for hosts without an Orca window)",
   '  oah pin <id> <account>              Pin a workspace or terminal to one account',
   '  oah unpin <id> | oah pins           Remove or list explicit pins',
   '',

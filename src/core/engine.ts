@@ -93,6 +93,10 @@ export type Cli = {
   orcaSwitchesChatsAtLimit?(server?: string): Promise<boolean>
   /** Orca's saved account order for this host, as fully qualified OAH seat keys. */
   orcaAccountOrder?(server?: string): Promise<Partial<Record<Provider, string[]>>>
+  /** Moves one saved account a place up (-1) or down (1) in Orca's own account order and writes
+   *  it there (Claude and Codex: `settings.update`; Antigravity: `accounts.antigravityReorder`).
+   *  The new order, or null when the account is not saved or already at that end. */
+  orcaMoveInOrder?(provider: Provider, accountId: string, by: -1 | 1, server?: string): Promise<string[] | null>
   /** The Orca app version running on this host (`status.get` → `appVersion`), or undefined when
    *  it cannot be read. Tells whether Orca moves Claude terminals at a limit itself. */
   orcaVersion?(server?: string): Promise<string | undefined>
@@ -188,6 +192,11 @@ export const ORCA_MOVES_ALL_TERMINALS = '1.4.304'
 /** How long OAH gives Orca to move a Claude terminal at a limit before it hands it off itself.
  *  Orca acts within seconds of the turn's end; OAH looks again at each tick. */
 const ORCA_TERMINAL_GRACE_MS = 30_000
+/** How long Orca sets an account aside after a limit that names no reset time
+ *  (`DEFAULT_ACCOUNT_COOLDOWN_MS`). A move Orca made is cooled as long in OAH, so OAH does not send
+ *  a session back to an account Orca still counts as spent; a reading that shows the account
+ *  refilled still ends it early (`clearCooldownOnRefill`). */
+const ORCA_DEFAULT_COOLDOWN_MS = 5 * 3_600_000
 /** The same for a pane on an account no longer selected: Orca's mover restarts it at once, at the
  *  turn's end, or not at all (OAH cannot see Orca's cooldowns, which decide). */
 const ORCA_STALE_GRACE_MS = 15_000
@@ -2686,7 +2695,7 @@ export class Rotator {
     this.unplaced.delete(w.terminalId)
     if (from) {
       if (reason === 'model_cap') await this.markModelOut(from, w.signal, config, { server: w.server, ...(w.sessionId ? { sessionId: w.sessionId } : {}) })
-      else await this.coolDown(from, w.signal, config, reason, w.server)
+      else await this.coolDown(from, w.signal, config, reason, w.server, ORCA_DEFAULT_COOLDOWN_MS)
     }
     if (to) {
       this.state.paneSeat[w.terminalId] = to.key
@@ -2840,7 +2849,7 @@ export class Rotator {
   /** A limit banner always cools the seat: until the banner's reset time, else Orca's, else a
    *  guessed time. A banner on a seat without numbers and without a reset time (or on the seat
    *  under probation) is a strike, and each strike doubles the guess. */
-  private async coolDown(seat: Seat, signal: Signal, config: Config, reason: SwapReason, server: string | undefined): Promise<void> {
+  private async coolDown(seat: Seat, signal: Signal, config: Config, reason: SwapReason, server: string | undefined, guessMs?: number): Promise<void> {
     const now = this.deps.now()
     const stored = scopedKey(server, seat.key)
     const prev = this.state.health[stored]
@@ -2860,7 +2869,7 @@ export class Rotator {
       return
     }
     const strikes = strikesOf(prev, now) + (strike ? 1 : 0)
-    const guess = reason === 'auth' ? 12 * 3_600_000 : strike ? blindCooldownMs(config, strikes) : config.defaultCooldownMinutes * 60_000
+    const guess = guessMs ?? (reason === 'auth' ? 12 * 3_600_000 : strike ? blindCooldownMs(config, strikes) : config.defaultCooldownMinutes * 60_000)
     const next = cooled(prev, now, realReset ?? now + guess, text, reason === 'auth')
     if (strike) {
       next.strikes = strikes
@@ -6250,6 +6259,23 @@ export class Rotator {
   }
 
   /** The panel's *Clear*: `seatKey` is an account of `targetServer` (or the project in focus). */
+  /** `oah order`: moves an account a place up or down in Orca's account order, which OAH reads
+   *  (`config`). Orca's own Settings remain the place to arrange it in a window; this is for hosts
+   *  without one (a headless `orca serve`). The system login has no place in Orca's order. */
+  async moveInOrder(target: SeatTarget, by: -1 | 1): Promise<string[]> {
+    const move = this.deps.cli.orcaMoveInOrder
+    if (!move) throw new Error("This Orca cannot change its account order from OAH; arrange it in Orca Settings → AI Provider Accounts.")
+    const server = target.server !== undefined ? (target.server || undefined) : await this.currentServer()
+    const view = await this.accountsFor(server)
+    const seat = view.seats.find((s) => s.key === target.seatKey)
+    if (!seat) throw new Error(`no account ${target.seatKey}`)
+    if (seat.accountId === 'system') throw new Error(`${seat.label} is the system login, which has no place in Orca's account order`)
+    const order = await move.call(this.deps.cli, seat.provider, seat.accountId, by, server)
+    if (!order) throw new Error(`${seat.label} is already ${by < 0 ? 'first' : 'last'} in Orca's account order`)
+    this.publishNow()
+    return order.map((id) => `${seat.provider}:${id}`)
+  }
+
   async clearCooldown(target: SeatTarget): Promise<void> {
     const server = target.server !== undefined ? (target.server || undefined) : await this.currentServer()
     delete this.state.health[scopedKey(server, target.seatKey)]

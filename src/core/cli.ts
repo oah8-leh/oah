@@ -370,6 +370,32 @@ export function orcaSeatOrder(settings: Record<string, any> | null | undefined, 
   return result
 }
 
+/** Orca's saved order with one account moved a place up (`by` -1) or down (1), as the complete
+ *  list Orca requires when it is written: the saved ids first (those still saved as accounts),
+ *  then the accounts it does not name, in list order (Orca's `normalizeProviderAccountOrder`).
+ *  Null when the account is not saved or is already at that end. */
+export function movedAccountOrder(roster: readonly string[], saved: unknown, accountId: string, by: -1 | 1): string[] | null {
+  const remaining = new Set(roster)
+  const ordered: string[] = []
+  for (const id of Array.isArray(saved) ? saved : []) {
+    if (typeof id === 'string' && remaining.delete(id)) ordered.push(id)
+  }
+  ordered.push(...remaining)
+  const at = ordered.indexOf(accountId)
+  const to = at + by
+  if (at < 0 || to < 0 || to >= ordered.length) return null
+  ;[ordered[at], ordered[to]] = [ordered[to]!, ordered[at]!]
+  return ordered
+}
+
+/** One runtime call on this computer (`server` unset) or on a paired Orca server. */
+async function runtimeCall(cli: string, server: string | undefined, method: string, params?: object): Promise<any> {
+  if (!server) return localRuntimeRequest(cli, method, params)
+  const response = await openRuntimeClient(cli, server, 5_000).call(method, params)
+  if (response?.ok === false) throw new Error(response.error?.message ?? `${method} failed`)
+  return response?.result
+}
+
 export function nodeCli(getPath: () => Promise<string>): Cli {
   const pausedByServer = new Map<string, string[]>()
   const codexSharesByServer = new Map<string, boolean>()
@@ -431,6 +457,26 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
     },
     orcaPausedAccounts(server) {
       return pausedByServer.get(server ?? 'local') ?? []
+    },
+    async orcaMoveInOrder(provider, accountId, by, server) {
+      const cli = resolveOrcaCli(await getPath())
+      let order: string[] | null
+      if (provider === 'antigravity') {
+        // Orca keeps Antigravity's order with its accounts, which it lists in that order.
+        const target = { runtime: 'host' }
+        const listed = await runtimeCall(cli, server, 'accounts.antigravityList', target)
+        const ids = (Array.isArray(listed?.accounts) ? listed.accounts : []).map((a: any) => a?.id).filter((id: unknown): id is string => typeof id === 'string')
+        order = movedAccountOrder(ids, ids, accountId, by)
+        if (order) await runtimeCall(cli, server, 'accounts.antigravityReorder', { target, accountIds: order })
+      } else {
+        const listed = await runtimeCall(cli, server, 'accounts.list')
+        const ids = (Array.isArray(listed?.[provider]?.accounts) ? listed[provider].accounts : []).map((a: any) => a?.id).filter((id: unknown): id is string => typeof id === 'string')
+        const settings = (await runtimeCall(cli, server, 'settings.get'))?.settings
+        order = movedAccountOrder(ids, settings?.providerAccountOrder?.[provider], accountId, by)
+        if (order) await runtimeCall(cli, server, 'settings.update', { providerAccountOrder: { [provider]: order } })
+      }
+      orderByServer.delete(server ?? 'local')
+      return order
     },
     orcaCodexSharesHistory(server) {
       return codexSharesByServer.get(server ?? 'local')

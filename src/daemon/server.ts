@@ -578,6 +578,16 @@ export class OahDaemon {
         }
         return this.store.settingValues()
       }
+      case 'moveSeat': {
+        const target = p.target
+        if (typeof target?.seatKey !== 'string' || (p.by !== -1 && p.by !== 1)) {
+          throw new Error('seatKey and by (-1 or 1) are required')
+        }
+        this.rotator.notePresence()
+        const order = await this.rotator.moveInOrder(target, p.by)
+        this.scheduleTick()
+        return { ok: true, order }
+      }
       case 'clearCooldown': {
         const target = p.target
         if (typeof target?.seatKey !== 'string') throw new Error('seatKey is required')

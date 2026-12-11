@@ -1,8 +1,10 @@
-# OAH (Orca Auto Hand-off) v0.17.0
+# OAH (Orca Auto Hand-off) v0.18.0
 
 **Terminal hand-offs and early account switching for Orca.**
 
 OAH uses your saved **Claude, Codex and Antigravity** accounts (including custom account names and paused accounts from Orca) to hand off terminal sessions and switch accounts before quota runs out. Orca handles confirmed chat limits and can also move eligible terminal sessions when they hit a usage limit: Claude since **1.4.302**, Codex and Antigravity since **1.4.304**. OAH gives Orca the first chance on those terminal limits, then handles the hand-off itself if Orca does not move the session. OAH also handles early switching, SSH sessions, waiting for a reset, and fallback. Switching requires Orca's **Switch accounts automatically** setting on each host.
+
+The name also echoes **OA̍H**, a Taigi Pe̍h-ōe-jī word meaning “alive.”
 
 Product page: <https://oah8-leh.github.io/oah/>
 
@@ -17,7 +19,10 @@ Orca owns accounts, credentials, pauses, account order, and its native response 
 | Before a limit | No quota-runway hand-off | Can use live usage and burn rate to hand off eligible sessions early |
 | Terminal continuity | Continues sessions it can resume after its own switch | Resumes terminal sessions by ID, restores supported unsent text, or supplies a structured summary if exact resume fails |
 | Reset and waiting | Continues eligible chats when their limits reset | Can park terminal sessions until an account resets and resume them automatically |
-| Hosts and visibility | Native account settings and limit switching | Local and paired-host terminal hand-offs, usage across accounts, runway, cooldowns, history, waiting sessions, and a CLI |
+| A second limit soon after | A chat that hits a limit again on a turn Orca continued by itself is not switched again; it waits for that account's reset | Changes the selected account when it is spent, so the next turn uses one with room |
+| Back to a preferred account | Takes the next account after the current one; never returns by itself | In **Orca's order** mode, returns to a higher account once it has room again |
+| Cooldowns | Sets an account aside until the reset the limit names, or 5 hours; only that time ends it | Ends a cooldown early when a reading shows the account refilled; after Orca's own move, keeps Orca's 5 hours when no reset is known |
+| Hosts and visibility | Native account settings and limit switching | Local and paired-host terminal hand-offs, usage across accounts, runway, cooldowns, history (Orca's terminal moves included, with a notice), waiting sessions, and a CLI |
 
 OAH complements Orca by handling the work around a switch: spotting low runway, choosing a destination using Orca's order or live quota, keeping the session safe while moving it, and waiting when all accounts are spent. Orca remains the source of truth for accounts and credentials.
 
@@ -51,7 +56,7 @@ OAH complements Orca by handling the work around a switch: spotting low runway, 
 - **Who restarts terminal sessions (`terminal_handoff`):** By default OAH does, as described above, one session at a time. For account changes OAH initiates, Orca itself restarts every running Claude or Antigravity terminal session unless OAH asks it to leave them where they are (the `movesRunningSessions` option of Orca's select call). OAH uses that option for its own one-at-a-time hand-offs. When the option cannot be used (Orca's runtime client is not found and OAH falls back to `orca account select`), Orca may restart them; setting Orca to **Never restart** prevents it. Set to **Orca** (experimental: OAH cannot see what Orca restarts, so it goes by what Orca lists), OAH only selects the next account for Claude and Antigravity terminal sessions and leaves the restart to Orca, which does so unless its *When you switch accounts while Claude is running in terminals* setting (Settings → AI Provider Accounts) is **Never restart**; then sessions stay where they are. (On a headless Orca server, **Ask** also leaves them until someone answers.) Orca's own 1.4.302+ limit switch is separate from this setting: OAH lets Orca move eligible Claude sessions at a limit first, as described above. Other services, and hand-offs you start by hand, still use OAH.
 - **Terminal sessions move at a limit:** when another account has room, OAH can hand off a terminal session even if its own account resets in a few minutes or the next account has little room left. Early and idle hand-offs leave the session in place if its account resets within 5 minutes, because a hand-off re-reads the whole conversation.
 - **When every account is used up:** Sessions wait for the earliest reset and continue automatically (or stop if *When everything is used up* is set to *Stop*). If a waiting session's own account resets first, it continues right where it is.
-- **Account order and pauses:** OAH reads the order and paused accounts from Orca. Change them in **Settings → AI Provider Accounts**; the Accounts tab follows that order and marks paused accounts. OAH's **Orca's order** mode treats the list as a preference ranking and returns to a higher-ranked account when its quota is available again. Auto still ranks by live quota and runway, using Orca's order to break ties. Existing OAH-only order and hold-out values are ignored.
+- **Account order and pauses:** OAH reads the order and paused accounts from Orca. Change them in **Settings → AI Provider Accounts**; the Accounts tab follows that order and marks paused accounts. On a host without an Orca window (a headless `orca serve`), `oah order up|down <account>` moves an account in Orca's own order and writes it there, so Orca and OAH still share one list. Pauses can only be changed in Orca's Settings: Orca does not let plugins change them. OAH's **Orca's order** mode treats the list as a preference ranking and returns to a higher-ranked account when its quota is available again. Auto still ranks by live quota and runway, using Orca's order to break ties. Existing OAH-only order and hold-out values are ignored.
 
 ### Several Sessions at a Limit at Once
 - **Spread over the accounts (Auto):** sessions moved onto an account in the last minute count as sessions already there when Auto projects each account's runway, so the next session of a burst goes to the account with the most room left after them.
@@ -81,7 +86,7 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 
 ### Quiet 4-Tab Orca Panel
 - **Fits any sidebar width:** In a narrow sidebar, usage bars keep a readable track and their readings, account actions and waiting-session buttons wrap to the next line instead of squeezing, and only the tab strip scrolls sideways. In a wide sidebar, services and the main settings sit side by side in columns, and the panel stops at a readable width (960 px).
-- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.17.0`), with current state, reading age, and refresh icon directly below.
+- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.18.0`), with current state, reading age, and refresh icon directly below.
 - **Accounts:** Monochrome, hairline-divided rows follow Orca's account order and show Orca-paused accounts. Actions include **Early hand off** and **End cooldown**. **Early hand off** moves the on-screen session and keeps automatic hand-off ON. The focused service follows tab switches within ~1 second.
 - **History:** Entries grouped by day (failed hand-offs highlighted in danger tone).
 - **Settings:** 6 core settings up front, grouped **Advanced** fine-tuning below, and explicit **Save / Undo** buttons for typed values.
@@ -146,7 +151,7 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 | `max_api_retries` | `6` | `0–50` | Fibonacci-backoff retries on 5xx / overloaded errors |
 | `model_fallback` | empty | `claude=sonnet,haiku` | Models to switch to on the same account when a model hits its own limit, in order |
 | `model_window_policy` | `fallback-model` | `fallback-model`, `rotate`, `ignore` | What changes when a model's own weekly limit (Fable) runs out for a session that uses it: the model first, the account first (early too), or nothing until its limit message |
-| `default_cooldown_minutes` | `60` | `1–1440` min | Cooldown when a limit banner omits a reset time |
+| `default_cooldown_minutes` | `60` | `1–1440` min | Cooldown when a limit banner omits a reset time (after a move Orca made itself, Orca's 5 hours instead) |
 | `poll_interval_seconds` | `60` | `15–3600` s | Background Orca usage poll cadence |
 | `skip_shell_wrappers` | `true` | boolean | Start agents with `command claude` / `command codex` / … so a shell function or alias of the same name (e.g. ClaudeBar's **In use**) can't override the account Orca chose. A custom **Command** set in Orca is left alone |
 | `orca_cli_path` | empty | path | Custom `orca` CLI binary path if not auto-detected |
@@ -259,6 +264,7 @@ You never need the command line for everyday use in Orca. Under the hood, OAH ru
 | `oah handoff` / `oah next` | `[service] [--json]` | Hand off the focused workspace session, or select the next healthy account for new launches |
 | `oah pause` / `oah resume` | `[--json]` | Turn global automatic hand-off off or on (`oah service <svc> on\|off` per service) |
 | `oah clear` | `<account>` | End cooldown & reset circuit breaker |
+| `oah order` | `up\|down <account>` | Move an account in Orca's own account order (for hosts without an Orca window) |
 | `oah pin` / `oah unpin` / `oah pins` | `<id> <account>` | Pin a workspace or terminal ID to one account, remove a pin, or list pins |
 | `oah now` / `oah notnow` / `oah cancel` | `<terminalId>` | Answer a waiting on-screen hand-off |
 | `oah history` | `[--limit 50] [--json]` | Show recent hand-off history |

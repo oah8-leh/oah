@@ -170,12 +170,20 @@ export async function runCli(
       case 'unhold': {
         throw new Error("Account pauses are managed in Orca Settings → AI Provider Accounts. OAH follows Orca's paused-account list.")
       }
+      // Orca's own account order (Settings → AI Provider Accounts), written there: OAH reads it.
+      // For hosts without an Orca window (a headless `orca serve`).
       case 'order': {
-        throw new Error("Account order is managed in Orca Settings → AI Provider Accounts. OAH reads Orca's order.")
+        const dir = words[1]
+        if (dir !== 'up' && dir !== 'down') throw new Error('Usage: oah order up|down <account>')
+        const { seat, server } = await seatTarget(2)
+        const res = await client.call<{ order: string[] }>('moveSeat', { target: { seatKey: seat.key, server }, by: dir === 'up' ? -1 : 1 })
+        return ok(`${seat.label} moved ${dir} in Orca's account order`, { seatKey: seat.key, direction: dir, order: res.order })
       }
       case 'up':
       case 'down': {
-        throw new Error("Account order is managed in Orca Settings → AI Provider Accounts. OAH reads Orca's order.")
+        const { seat, server } = await seatTarget(1)
+        const res = await client.call<{ order: string[] }>('moveSeat', { target: { seatKey: seat.key, server }, by: cmd === 'up' ? -1 : 1 })
+        return ok(`${seat.label} moved ${cmd} in Orca's account order`, { seatKey: seat.key, direction: cmd, order: res.order })
       }
       case 'settings':
       case 'config': {

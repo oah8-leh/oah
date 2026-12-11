@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OAH (Orca Auto Hand-off) v0.17.0</title>
-<meta name="description" content="OAH helps Claude, Codex and Antigravity chats and terminals keep working across account limits, with early hand-offs, fallback, and reset waiting alongside Orca's supported limit switching.">
-<meta property="og:title" content="OAH (Orca Auto Hand-off) v0.17.0">
-<meta property="og:description" content="OAH helps Claude, Codex and Antigravity chats and terminals keep working across account limits, with early hand-offs, fallback, and reset waiting alongside Orca's supported limit switching.">
+<title>OAH (Orca Auto Hand-off) v0.18.0</title>
+<meta name="description" content="OAH helps Claude, Codex and Antigravity chats and terminals keep working across account limits. The name echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’.">
+<meta property="og:title" content="OAH (Orca Auto Hand-off) v0.18.0">
+<meta property="og:description" content="OAH helps Claude, Codex and Antigravity chats and terminals keep working across account limits. The name echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://oah8-leh.github.io/oah/">
 <meta name="theme-color" content="#0f1115">
@@ -219,7 +219,7 @@ footer a{color:var(--fg-2)}
   <div class="wrap">
     <a class="brand" href="#top" aria-label="OAH (Orca Auto Hand-off)">
       <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14" fill="var(--accent)"/><path d="M9 19a7 7 0 1 1 14 0" stroke="var(--accent-fg)" stroke-width="3" fill="none" stroke-linecap="round"/><path d="M16 19l5-6" stroke="var(--accent-fg)" stroke-width="3" stroke-linecap="round"/></svg>
-      <span class="brand-label">OAH<span class="brand-full"> (Orca Auto Hand-off)</span></span> <small>v0.17.0</small>
+      <span class="brand-label">OAH<span class="brand-full"> (Orca Auto Hand-off)</span></span> <small>v0.18.0</small>
     </a>
     <ul>
       <li><a href="#how">How it works</a></li>
@@ -247,9 +247,9 @@ footer a{color:var(--fg-2)}
     <div>
       <div class="eyebrow">Orca Plugin · Claude, Codex, Antigravity</div>
       <h1>Keep <span>chats and terminals</span> moving.</h1>
-      <p class="lede"><b>OAH (Orca Auto Hand-off)</b> helps Claude, Codex and Antigravity work continue across accounts. Orca handles supported limits; OAH watches quota, switches early and takes care of the hand-off when a session needs more help.</p>
+      <p class="lede"><b>OAH (Orca Auto Hand-off)</b> helps Claude, Codex and Antigravity work continue across accounts. Orca handles supported limits; OAH watches quota, switches early and takes care of the hand-off when a session needs more help. The name also echoes <b>OA̍H</b>, a Taigi Pe̍h-ōe-jī word meaning “alive.”</p>
       <div class="badges">
-        <span class="badge">v<b>0.17.0</b></span>
+        <span class="badge">v<b>0.18.0</b></span>
         <span class="badge"><b>Live quota</b> on by default</span>
         <span class="badge">Never crosses <b>services</b></span>
         <span class="badge"><b>MIT</b> license</span>
@@ -358,8 +358,11 @@ footer a{color:var(--fg-2)}
           <tr><th scope="row">Switch before a limit</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Does not plan hand-offs from quota runway.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Can use live usage and burn rate to move eligible sessions early, according to your settings.</td></tr>
           <tr><th scope="row">Terminal session hand-off</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Continues sessions it can resume after its own limit switch.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Resumes terminal sessions by ID, restores supported unsent text, or creates a summarized hand-off when exact resume fails.</td></tr>
           <tr><th scope="row">Reset and waiting</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Continues eligible chats when their limits reset.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Can park terminal sessions until an account resets and resume them automatically.</td></tr>
+          <tr><th scope="row">A second limit soon after</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>A chat that hits a limit again on a turn Orca continued by itself is not switched again; it waits for that account’s reset.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Changes the selected account when it is spent, so the next turn uses one with room.</td></tr>
+          <tr><th scope="row">Back to a preferred account</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Takes the next account after the current one and never returns by itself.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>In <b>Orca’s order</b> mode, returns to a higher account once it has room again.</td></tr>
+          <tr><th scope="row">Cooldowns</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Sets an account aside until the reset the limit names, or for 5 hours; only that time ends it.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Ends a cooldown early when a reading shows the account refilled; after Orca’s own move it keeps Orca’s 5 hours when no reset is known.</td></tr>
           <tr><th scope="row">Where it works</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Local chats and eligible local terminals.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Local and paired-host terminals, including SSH cases Orca does not move.</td></tr>
-          <tr><th scope="row">Visibility and control</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Account settings and limit-switch behavior.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Usage across saved accounts, runway, cooldowns, hand-off history, waiting sessions and a CLI.</td></tr>
+          <tr><th scope="row">Visibility and control</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Account settings and limit-switch behavior.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Usage across saved accounts, runway, cooldowns, hand-off history (Orca’s terminal moves included, with a notice), waiting sessions and a CLI.</td></tr>
         </tbody>
       </table>
     </div>
@@ -508,6 +511,7 @@ orca plugin install . --json            # install from a local checkout (approve
           <tr><td><code>oah handoff</code> / <code>next</code></td><td><code>[service] [--json]</code></td><td>Hand off focused workspace session, or pick next healthy account for new launches</td></tr>
           <tr><td><code>oah pause</code> / <code>resume</code></td><td><code>[--json]</code></td><td>Global automatic hand-off off or on (<code>oah service &lt;svc&gt; on|off</code> per service)</td></tr>
           <tr><td><code>oah clear</code></td><td><code>&lt;account&gt;</code></td><td>End cooldown &amp; reset circuit breaker</td></tr>
+          <tr><td><code>oah order</code></td><td><code>up|down &lt;account&gt;</code></td><td>Move an account in Orca's own account order, for hosts without an Orca window</td></tr>
           <tr><td>Account order &amp; pauses</td><td>Orca Settings</td><td>OAH follows Orca's account order and paused-account list</td></tr>
           <tr><td><code>oah pin</code> / <code>unpin</code> / <code>pins</code></td><td><code>&lt;id&gt; &lt;account&gt;</code></td><td>Pin a workspace or terminal out of automatic rotation</td></tr>
           <tr><td><code>oah config</code></td><td><code>[get [k]] | set &lt;k&gt; &lt;v&gt;</code></td><td>Read or update <code>~/.orca/oah/config.json</code></td></tr>
@@ -523,7 +527,7 @@ orca plugin install . --json            # install from a local checkout (approve
 
 <footer>
   <div class="wrap">
-    <span>OAH v0.17.0 · MIT license · by <a href="https://github.com/ngoohebi">ngoohebi</a></span>
+    <span>OAH v0.18.0 · MIT license · by <a href="https://github.com/ngoohebi">ngoohebi</a></span>
     <a href="https://github.com/oah8-leh/oah">Source on GitHub</a>
     <a href="https://github.com/oah8-leh/oah/issues">Issues</a>
   </div>
