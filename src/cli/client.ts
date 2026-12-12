@@ -112,6 +112,7 @@ export class OahClient {
     const logPath = logPathFor(this.home)
     rotateLogIfNeeded(logPath)
     const logFd = openSync(logPath, 'a', 0o600)
+    let spawnError: Error | null = null
     try {
       const child = spawn(process.execPath, [entry], {
         cwd: homedir(),
@@ -123,6 +124,9 @@ export class OahClient {
           ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {})
         }
       })
+      child.once('error', (err) => {
+        spawnError = err instanceof Error ? err : new Error(String(err))
+      })
       child.unref()
     } finally {
       closeSync(logFd)
@@ -130,10 +134,12 @@ export class OahClient {
 
     const deadline = Date.now() + 6000
     while (Date.now() < deadline) {
+      if (spawnError) throw new Error(`oahd failed to spawn: ${(spawnError as Error).message}`)
       await new Promise((r) => setTimeout(r, 80))
       const up = await this.ping(500)
       if (up) return up
     }
+    if (spawnError) throw new Error(`oahd failed to spawn: ${(spawnError as Error).message}`)
     throw new Error(`oahd failed to start within 6s. Check ${logPath}`)
   }
 
@@ -151,6 +157,15 @@ export class OahClient {
       } catch {
         // Already exited.
       }
+      const killDeadline = Date.now() + 2000
+      while (Date.now() < killDeadline) {
+        try {
+          process.kill(info.pid, 0)
+        } catch {
+          break
+        }
+        await new Promise((r) => setTimeout(r, 60))
+      }
       return { stopped: true, pid: info.pid }
     }
     const pidFile = pidPathFor(this.home)
@@ -159,6 +174,15 @@ export class OahClient {
       if (Number.isFinite(pid) && pid > 0) {
         try {
           process.kill(pid, 'SIGTERM')
+          const killDeadline = Date.now() + 2000
+          while (Date.now() < killDeadline) {
+            try {
+              process.kill(pid, 0)
+            } catch {
+              break
+            }
+            await new Promise((r) => setTimeout(r, 60))
+          }
           return { stopped: true, pid }
         } catch {
           // Stale PID.

@@ -51,8 +51,9 @@ export function compareVersions(a: string, b: string): number {
 export function latestTag(names: readonly string[]): string | undefined {
   let best: string | undefined
   for (const name of names) {
-    if (!/^v\d+\.\d+\.\d+$/.test(name)) continue
+    if (!name.startsWith('v')) continue
     const v = name.slice(1)
+    if (!parseVersion(v)) continue
     if (!best || compareVersions(v, best) > 0) best = v
   }
   return best
@@ -193,13 +194,13 @@ export function checkDue(store: UpdateStore, now: number, jitter = 0): boolean {
  *  since the user last showed signs of being at Orca. */
 export function autoDue(store: UpdateStore, current: string, kind: InstallKind, now: number, quiet: boolean, idleMs: number): boolean {
   const latest = store.latest
-  if (!latest || compareVersions(latest, current) <= 0) return false
+  if (!latest || !parseVersion(current) || compareVersions(latest, current) <= 0) return false
   if (!autoUpdatable(kind) || store.pending) return false
   if (store.skipped === latest || store.autoBlocked === latest) return false
   if (store.latestSeenAt !== undefined && now - store.latestSeenAt < AUTO_SOAK) return false
   if (!quiet || idleMs < AUTO_AWAY) return false
   const tries = store.attempts?.version === latest ? store.attempts : undefined
-  if (tries) {
+  if (tries && tries.count > 0) {
     if (tries.count >= AUTO_RETRY.length + 1) return false
     if (now - tries.lastAt < AUTO_RETRY[Math.min(tries.count, AUTO_RETRY.length) - 1]!) return false
   }
@@ -218,22 +219,29 @@ export function updateCommand(install: InstallInfo): string | undefined {
   return `orca plugin update ${install.pluginKey}`
 }
 
+const SAFE_PLUGIN_KEY = /^[A-Za-z0-9._-]+$/
+const SAFE_FINGERPRINT = /^[A-Za-z0-9._-]+$/
+const SAFE_APPROVE_CMD = /^orca plugin (?:update|install) [A-Za-z0-9._/@:-]+ --approve [A-Za-z0-9._-]+$/
+
 /** The approve command from `orca plugin update --json` when it needs approval, or a fallback. */
 export function approveCommandFrom(output: string, install: InstallInfo): string | undefined {
+  const safeKey = (raw: unknown): string | undefined =>
+    typeof raw === 'string' && SAFE_PLUGIN_KEY.test(raw) ? raw : install.pluginKey && SAFE_PLUGIN_KEY.test(install.pluginKey) ? install.pluginKey : undefined
   try {
     const parsed = JSON.parse(output)
     const err = parsed?.error ?? parsed
     const data = err?.data ?? {}
     const command = data.command ?? data.approveCommand ?? data.retryCommand
-    if (typeof command === 'string' && command.trim()) return command.trim()
+    if (typeof command === 'string' && SAFE_APPROVE_CMD.test(command.trim())) return command.trim()
     const fp = data.approvalFingerprint ?? data.fingerprint ?? data.consentFingerprint
-    const key = typeof data.pluginKey === 'string' ? data.pluginKey : install.pluginKey
-    if (typeof fp === 'string' && key) return `orca plugin update ${key} --approve ${fp}`
-    const match = /orca plugin \S+ [^\n`]*--approve \S+/.exec(String(err?.message ?? ''))
+    const key = safeKey(data.pluginKey)
+    if (typeof fp === 'string' && SAFE_FINGERPRINT.test(fp) && key) return `orca plugin update ${key} --approve ${fp}`
+    const match = /orca plugin (?:update|install) [A-Za-z0-9._/@:-]+ --approve [A-Za-z0-9._-]+/.exec(String(err?.message ?? ''))
     if (match) return match[0]
   } catch {
-    const match = /orca plugin \S+ [^\n`]*--approve \S+/.exec(output)
+    const match = /orca plugin (?:update|install) [A-Za-z0-9._/@:-]+ --approve [A-Za-z0-9._-]+/.exec(output)
     if (match) return match[0]
   }
-  return install.pluginKey ? `orca plugin update ${install.pluginKey}` : undefined
+  const key = safeKey(undefined)
+  return key ? `orca plugin update ${key}` : undefined
 }

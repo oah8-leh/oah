@@ -51,6 +51,10 @@ export class OrcaTransport implements HostLike {
     return this.bridge !== null
   }
 
+  canResumeById(): boolean {
+    return this.bridge !== null
+  }
+
   setBridge(caller: BridgeCaller | null): void {
     this.bridge = caller
   }
@@ -96,7 +100,7 @@ export class OrcaTransport implements HostLike {
         return { agents }
       }
       case 'workspace.list': {
-        const res = await runOrcaJson(cli, ['worktree', 'list'])
+        const res = await runOrcaJson(cli, ['worktree', 'list', ...envArgs])
         const list = Array.isArray(res?.worktrees) ? res.worktrees : Array.isArray(res) ? res : []
         return {
           workspaces: list.map((w: any) => ({
@@ -104,7 +108,8 @@ export class OrcaTransport implements HostLike {
             path: w.path ?? '',
             branch: w.branch,
             name: w.name ?? w.displayName,
-            hostId: w.hostId ?? w.executionHostId
+            hostId: w.hostId ?? w.executionHostId,
+            ...(w.projectId ? { projectId: w.projectId } : {})
           }))
         }
       }
@@ -150,7 +155,7 @@ export class OrcaTransport implements HostLike {
         }
       }
       case 'project.list': {
-        const res = await runOrcaJson(cli, ['project', 'list'])
+        const res = await runOrcaJson(cli, ['project', 'list', ...envArgs])
         return { projects: Array.isArray(res?.projects) ? res.projects : Array.isArray(res) ? res : [] }
       }
       case 'terminal.list': {

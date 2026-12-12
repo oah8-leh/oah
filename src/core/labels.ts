@@ -2,7 +2,7 @@
 // service shares one email domain the domain is dropped (`me`, `system (third)`); otherwise the
 // labels stay whole.
 import { modelName } from './models.ts'
-import { PROVIDERS, type Held, type Provider, type Seat, type Snapshot, type SwapReason, type SwapResult } from './types.ts'
+import { assertNever, PROVIDERS, type Held, type HistoryProvider, type Provider, type Seat, type Snapshot, type SwapReason, type SwapResult } from './types.ts'
 
 type SeatRow = Snapshot['seats'][number]
 
@@ -11,6 +11,11 @@ export const PROVIDER_NAME: Record<Provider, string> = {
   claude: 'Claude',
   codex: 'Codex',
   antigravity: 'Antigravity'
+}
+
+export const HISTORY_PROVIDER_NAME: Record<HistoryProvider, string> = {
+  ...PROVIDER_NAME,
+  opencode: 'OpenCode'
 }
 
 /** Why hand-offs are held, as shown in the panel's callout. */
@@ -30,7 +35,7 @@ export const HELD_WORDS: Record<Held, { title: string; body: string }> = {
 }
 
 /** Why a History entry happened, in the words the panel shows (not the stored code). */
-export const REASON_WORDS: Record<SwapReason | 'api_error', string> = {
+export const REASON_WORDS: Record<SwapReason | 'api_error' | 'opencode_recovery', string> = {
   rate_limit: 'Limit reached',
   threshold: 'Running low',
   switch_back: 'Back to preferred',
@@ -40,6 +45,7 @@ export const REASON_WORDS: Record<SwapReason | 'api_error', string> = {
   manual: 'By hand',
   reset: 'Account free again',
   api_error: 'API error',
+  opencode_recovery: 'Local recovery',
   auth: 'Sign-in needed'
 }
 
@@ -52,7 +58,8 @@ export const RESULT_WORDS: Record<SwapResult, string> = {
   failed: 'failed',
   model: 'model changed',
   retried: 'retried',
-  closed: 'closed'
+  closed: 'closed',
+  stopped: 'stopped'
 }
 
 /** The History badge of one entry. A waiting session that went on in the pane it was in, once its
@@ -179,7 +186,10 @@ export function whyMove(
   to: Named,
   options: { selectionOnly?: boolean; model?: string; now?: number } = {}
 ): string {
-  const level = (seat: Named | undefined) => (levelWords(seat, options.now) ? ` (${levelWords(seat, options.now)})` : '')
+  const level = (seat: Named | undefined) => {
+    const words = levelWords(seat, options.now)
+    return words ? ` (${words})` : ''
+  }
   const arrived = `${options.selectionOnly ? 'new sessions start on' : 'handed off to'} ${to.label}${level(to)}`
   const source = from?.label ?? 'another account'
   switch (reason) {
@@ -202,6 +212,8 @@ export function whyMove(
       return `${to.label} has weekly quota that would expire unused${level(to)}; ${options.selectionOnly ? 'new sessions start on it' : `handed off there from ${source}`}`
     case 'manual':
       return `chosen by hand; ${arrived}`
+    default:
+      return assertNever(reason)
   }
 }
 
@@ -209,11 +221,13 @@ export function whyMove(
  *  (`oah8-leh.oah: <title>`), so it does not repeat the product name. */
 export const NOTICE_TITLE = 'Notice'
 
+const NOTICE_SERVICES = new Set<string>([...Object.values(PROVIDER_NAME), 'OpenCode'])
+
 /** A notification as it is shown: a body that starts with a service (`Claude: …`) gives the
  *  service as the title and the rest as the body; any other keeps `NOTICE_TITLE`. */
 export function notice(body: string): { title: string; body: string } {
   const m = /^([A-Z][A-Za-z]+): (\S[\s\S]*)$/.exec(body)
-  if (!m || !(Object.values(PROVIDER_NAME) as string[]).includes(m[1]!)) return { title: NOTICE_TITLE, body }
+  if (!m || !NOTICE_SERVICES.has(m[1]!)) return { title: NOTICE_TITLE, body }
   // The rest often starts with an account's name, so its first letter is left as it is.
   return { title: m[1]!, body: m[2]! }
 }

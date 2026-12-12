@@ -2,13 +2,15 @@
 // Connects to `oahd` over its Unix domain socket (auto-starting `oahd` on demand), registers as
 // the live Orca host bridge (for `agent.resume`, `notifications.show`, etc.), forwards Orca events
 // to `oahd`, relays panel RPCs & commands to `oahd`, and pushes `oahd` updates to the panel.
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createConnection, type Socket } from 'node:net'
+import { dirname, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { OahClient } from '../cli/client.ts'
+import { NOTICE_TITLE } from '../core/labels.ts'
 import { skipShellWrappers } from '../core/launch-command.ts'
 import { ALL_SETTINGS, checked, LEGACY_KEYS, upgradedValues, wasManual } from '../core/settings.ts'
-import { PROVIDERS, type Snapshot } from '../core/types.ts'
+import { PROVIDERS, unrefTimer, type Snapshot } from '../core/types.ts'
 import { createLineParser, encodeMessage, type WireMessage } from '../daemon/ipc.ts'
 import { resolveOahHome, socketPathFor } from '../daemon/store.ts'
 import '../protocol.ts'
@@ -26,7 +28,7 @@ type BridgeHandle = {
 type SettingsSyncHooks = {
   onDaemonSettings(values: Record<string, unknown>): void
   onDaemonSnapshot(snap: Snapshot): void
-  onChainChanged(): void
+  resync(): void
   stop(): void
 }
 
@@ -43,8 +45,12 @@ function setupSettingsSync(
     if (stopped || value === undefined || value === null) return
     if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return
     if (lastPushed.get(key) === value) return
-    lastPushed.set(key, value)
-    await orca.settings.set(key, value).catch(() => undefined)
+    try {
+      await orca.settings.set(key, value)
+      lastPushed.set(key, value)
+    } catch {
+      // Leave lastPushed unchanged so a future retry can push this value.
+    }
   }
 
   const initSync = async (): Promise<void> => {
@@ -61,7 +67,7 @@ function setupSettingsSync(
       if (typeof legacyChain === 'string' && legacyChain.trim() && (await orca.storage.get('legacyOrderNoticeShown').catch(() => false)) !== true) {
         await orca.storage.set('legacyOrderNoticeShown', true as never).catch(() => undefined)
         await orca.host.call('notifications.show', {
-          title: 'Account order now follows Orca',
+          title: NOTICE_TITLE,
           body: "OAH now reads account order from Orca Settings → AI Provider Accounts. Its earlier custom order is ignored."
         }).catch(() => undefined)
       }
@@ -104,16 +110,6 @@ function setupSettingsSync(
         }
       }
 
-      if (raw.chain === undefined) {
-        if (typeof effective.chain === 'string' && effective.chain.trim() !== '') {
-          seed.chain = effective.chain
-          lastPushed.set('chain', effective.chain)
-        }
-      } else if (typeof raw.chain === 'string') {
-        if (orcaStored.chain !== raw.chain) await pushOne('chain', raw.chain)
-        else lastPushed.set('chain', raw.chain)
-      }
-
       if (Object.keys(seed).length > 0 && !stopped) {
         await rpc('sync.import', { config: seed })
       }
@@ -137,14 +133,19 @@ function setupSettingsSync(
     void (async () => {
       const val = await orca.settings.get(key).catch(() => undefined)
       if (stopped || val === undefined || val === null || lastPushed.get(key) === val) return
-      lastPushed.set(key, val)
-      if (key.startsWith('service_')) {
-        const provider = key.slice('service_'.length)
-        if ((PROVIDERS as readonly string[]).includes(provider) && typeof val === 'boolean') {
-          await rpc('setService', { provider, enabled: val }).catch(() => undefined)
+      try {
+        if (key.startsWith('service_')) {
+          const provider = key.slice('service_'.length)
+          if ((PROVIDERS as readonly string[]).includes(provider) && typeof val === 'boolean') {
+            await rpc('setService', { provider, enabled: val })
+            lastPushed.set(key, val)
+          }
+        } else if (ALL_SETTINGS.some((s) => s.key === key)) {
+          await rpc('settings', { key, value: val })
+          lastPushed.set(key, val)
         }
-      } else if (key === 'chain' || ALL_SETTINGS.some((s) => s.key === key)) {
-        await rpc('settings', { key, value: val }).catch(() => undefined)
+      } catch {
+        // Leave lastPushed unchanged so retries are not suppressed.
       }
     })()
   })
@@ -164,13 +165,8 @@ function setupSettingsSync(
         if (typeof snap.services[p] === 'boolean') void pushOne(`service_${p}`, snap.services[p])
       }
     },
-    onChainChanged() {
-      void rpc<{ settings?: Record<string, unknown> }>('sync.export', {})
-        .then((res) => {
-          const chain = res?.settings?.chain
-          if (typeof chain === 'string') return pushOne('chain', chain)
-        })
-        .catch(() => undefined)
+    resync() {
+      if (!stopped) void initSync()
     },
     stop() {
       stopped = true
@@ -188,14 +184,36 @@ function connectBridge(
   let stopped = false
   let sock: Socket | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let reconnectDelayMs = 1000
+  let connectedOnce = false
   let seq = 0
 
   const scheduleReconnect = () => {
     if (stopped || reconnectTimer) return
+    const wait = reconnectDelayMs
+    reconnectDelayMs = Math.min(15_000, reconnectDelayMs * 2)
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null
       void open()
-    }, 1000)
+    }, wait)
+    unrefTimer(reconnectTimer)
+  }
+
+  const readBridgeToken = (): string | undefined => {
+    try {
+      const token = readFileSync(join(dirname(sockPath), 'oahd.bridge.token'), 'utf8').trim()
+      return token || undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const postPanel = (event: 'rotator.changed' | 'rotator.settings' | 'rotator.consoleLine' | 'rotator.update', data: any) => {
+    try {
+      orca.panels.post(event, data)
+    } catch (err) {
+      orca.log(`panels.post(${event}) failed: ${String((err as Error)?.message ?? err)}`)
+    }
   }
 
   const open = async () => {
@@ -217,14 +235,14 @@ function connectBridge(
       if (msg.type === 'event') {
         if (msg.event === 'snapshot') {
           syncHooks?.onDaemonSnapshot(msg.data as Snapshot)
-          orca.panels.post('rotator.changed', msg.data as any)
+          postPanel('rotator.changed', msg.data as any)
         } else if (msg.event === 'settings') {
           syncHooks?.onDaemonSettings(msg.data as Record<string, unknown>)
-          orca.panels.post('rotator.settings', msg.data as any)
+          postPanel('rotator.settings', msg.data as any)
         } else if (msg.event === 'consoleLine') {
-          orca.panels.post('rotator.consoleLine', msg.data as any)
+          postPanel('rotator.consoleLine', msg.data as any)
         } else if (msg.event === 'update') {
-          orca.panels.post('rotator.update', msg.data as any)
+          postPanel('rotator.update', msg.data as any)
         }
         return
       }
@@ -251,8 +269,12 @@ function connectBridge(
 
     s.on('data', (chunk) => parse(chunk.toString('utf8')))
     s.on('connect', () => {
-      s.write(encodeMessage({ type: 'req', id: `w${++seq}`, method: 'bridge.register', params: {} }))
+      reconnectDelayMs = 1000
+      const token = readBridgeToken()
+      s.write(encodeMessage({ type: 'req', id: `w${++seq}`, method: 'bridge.register', params: token ? { token } : {} }))
       s.write(encodeMessage({ type: 'req', id: `w${++seq}`, method: 'subscribe', params: {} }))
+      if (connectedOnce) syncHooks?.resync()
+      connectedOnce = true
     })
     s.on('error', () => {
       // Handled by close.
@@ -365,13 +387,7 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
   orca.panels.handle('rotator.setServerPaused', (input) => rpc('setServerPaused', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.setService', (input) => rpc('setService', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.settings', (input) => rpc('settings', (input ?? {}) as Record<string, unknown>))
-  orca.panels.handle('rotator.moveSeat', async (input) => {
-    const res = await rpc<{ ok: true }>('moveSeat', (input ?? {}) as Record<string, unknown>)
-    syncHooks?.onChainChanged()
-    return res
-  })
   orca.panels.handle('rotator.clearCooldown', (input) => rpc('clearCooldown', (input ?? {}) as Record<string, unknown>))
-  orca.panels.handle('rotator.hold', (input) => rpc('hold', (input ?? {}) as Record<string, unknown>))
   orca.panels.handle('rotator.switchTo', (input) => rpc('switchTo', (input ?? {}) as Record<string, unknown>, 120_000))
   orca.panels.handle('rotator.focus', () => rpc('focus', {}))
   orca.panels.handle('rotator.cancelWaiting', (input) => rpc('cancelWaiting', (input ?? {}) as Record<string, unknown>))
@@ -388,6 +404,8 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
   orca.panels.handle('rotator.unpin', (input) => rpc('unpin', (input ?? {}) as Record<string, unknown>))
   // A check can take a while (GitHub, then Orca's plugin list).
   orca.panels.handle('rotator.update', (input) => rpc('update', (input ?? {}) as Record<string, unknown>, 60_000))
+  orca.panels.handle('rotator.opencodeCatalog', (input) => rpc('opencode.catalog', (input ?? {}) as Record<string, unknown>, 30_000))
+  orca.panels.handle('rotator.opencodeRetry', (input) => rpc('opencode.retry', (input ?? {}) as Record<string, unknown>, 30_000))
 
   return bridge
 }

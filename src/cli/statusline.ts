@@ -68,9 +68,10 @@ function footerRows(source: string, provider: FooterProvider, now = Date.now()):
 
 const ANSI: Record<Tone, string> = { dim: '2', green: '32', yellow: '33', red: '31', boldRed: '1;31', bold: '1', boldYellow: '1;33' }
 
-export function antigravityFooter(source: string): string {
-  return footerRows(source, 'antigravity').map(row => row.map(span => typeof span === 'string'
-    ? span
+export function antigravityFooter(source: string, opts?: { color?: boolean }): string {
+  const useColor = opts?.color ?? !('NO_COLOR' in process.env)
+  return footerRows(source, 'antigravity').map(row => row.map(span => typeof span === 'string' || !useColor
+    ? (typeof span === 'string' ? span : span.text)
     : `\x1b[${ANSI[span.tone]}m${span.text}\x1b[0m`).join('')).join('\n')
 }
 

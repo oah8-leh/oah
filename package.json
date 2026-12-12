@@ -1,7 +1,7 @@
 {
   "name": "orca-auto-handoff",
-  "version": "0.18.0",
-  "description": "Orca plugin with quota-aware terminal hand-offs for Claude, Codex and Antigravity. Reads Orca's account order and paused accounts; handles early moves, fallback, reset waits and terminal cases Orca cannot move. Its name also echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’. Requires Orca's automatic switching opt-in.",
+  "version": "0.19.0",
+  "description": "Orca plugin with quota-aware terminal hand-offs for Claude, Codex and Antigravity, plus resilient local-model recovery and fallback for OpenCode. Reads Orca's account order and paused accounts; handles early moves, fallback, reset waits and terminal cases Orca cannot move. Its name also echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’. Requires Orca's automatic switching opt-in.",
   "type": "module",
   "license": "MIT",
   "repository": "https://github.com/oah8-leh/oah",
@@ -12,7 +12,7 @@
   "scripts": {
     "oah": "node src/cli/main.ts",
     "oahd": "node src/daemon/main.ts",
-    "test:cli": "node --test src/core/v05.test.ts src/core/session-lookup.test.ts src/core/pane-jobs.test.ts src/core/update.test.ts src/daemon/*.test.ts src/cli/*.test.ts src/plugin/*.test.ts",
+    "test:cli": "node --test src/core/v05.test.ts src/core/launch-command.test.ts src/core/models.test.ts src/core/session-lookup.test.ts src/core/pane-jobs.test.ts src/core/update.test.ts src/core/opencode-recovery.test.ts src/core/opencode-client.test.ts src/daemon/*.test.ts src/cli/*.test.ts src/plugin/*.test.ts",
     "test:plugin": "orca plugin test . --json",
     "typecheck": "npx -p typescript tsc -p .",
     "validate": "orca plugin validate . --json"

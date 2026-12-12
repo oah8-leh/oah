@@ -1,5 +1,5 @@
 // Standalone entrypoint for `oahd` (run directly via `bin/oahd` or `oah daemon run`).
-import { appendFileSync, existsSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { OahDaemon } from './server.ts'
 import { logPathFor, pidPathFor, resolveOahHome, rotateLogIfNeeded } from './store.ts'
 
@@ -22,19 +22,28 @@ async function main(): Promise<void> {
     }
   }
 
-  const daemon = new OahDaemon({ home, log })
-  await daemon.start()
-  writeFileSync(pidPath, `${process.pid}\n`, { mode: 0o600, encoding: 'utf8' })
-
-  const shutdown = async (sig: string) => {
-    log(`received ${sig}, shutting down`)
-    await daemon.stop()
+  let shutdownPromise: Promise<void> | null = null
+  const cleanupAndExit = () => {
     try {
-      if (existsSync(pidPath)) unlinkSync(pidPath)
+      if (existsSync(pidPath) && readFileSync(pidPath, 'utf8').trim() === String(process.pid)) unlinkSync(pidPath)
     } catch {
       // Ignore.
     }
     process.exit(0)
+  }
+
+  const daemon = new OahDaemon({ home, log, onStop: cleanupAndExit })
+  await daemon.start()
+  writeFileSync(pidPath, `${process.pid}\n`, { mode: 0o600, encoding: 'utf8' })
+
+  const shutdown = (sig: string) => {
+    if (shutdownPromise) return shutdownPromise
+    shutdownPromise = (async () => {
+      log(`received ${sig}, shutting down`)
+      await daemon.stop()
+      cleanupAndExit()
+    })()
+    return shutdownPromise
   }
 
   process.on('SIGINT', () => void shutdown('SIGINT'))

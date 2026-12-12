@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OAH (Orca Auto Hand-off) v0.18.0</title>
-<meta name="description" content="OAH helps Claude, Codex and Antigravity chats and terminals keep working across account limits. The name echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’.">
-<meta property="og:title" content="OAH (Orca Auto Hand-off) v0.18.0">
-<meta property="og:description" content="OAH helps Claude, Codex and Antigravity chats and terminals keep working across account limits. The name echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’.">
+<title>OAH (Orca Auto Hand-off) v0.19.0</title>
+<meta name="description" content="OAH helps Claude, Codex and Antigravity chats and terminals keep working across account limits, and adds resilient local-model recovery for OpenCode. The name echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’.">
+<meta property="og:title" content="OAH (Orca Auto Hand-off) v0.19.0">
+<meta property="og:description" content="OAH helps Claude, Codex and Antigravity chats and terminals keep working across account limits, and adds resilient local-model recovery for OpenCode. The name echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://oah8-leh.github.io/oah/">
 <meta name="theme-color" content="#0f1115">
@@ -74,9 +74,17 @@ nav ul a{color:var(--fg-2);font-size:.92rem}
 nav ul a:hover{color:var(--fg);text-decoration:none}
 .iconbtn{background:none;border:1px solid var(--line-2);color:var(--fg-2);border-radius:8px;width:34px;height:34px;display:inline-grid;place-items:center;cursor:pointer;flex:none}
 .iconbtn:hover{color:var(--fg);border-color:var(--fg-3)}
+:is(a,button,summary):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .gh{display:inline-flex;align-items:center;gap:8px;background:var(--fg);color:var(--bg);padding:7px 12px;border-radius:8px;font-weight:600;font-size:.9rem;flex:none}
 .gh:hover{text-decoration:none;opacity:.9}
-@media (max-width:1040px){nav ul{display:none}.iconbtn{margin-left:auto}}
+.mobile-nav{display:none;position:relative;margin-left:auto}
+.mobile-nav summary{list-style:none;cursor:pointer;border:1px solid var(--line-2);color:var(--fg-2);border-radius:8px;padding:5px 10px;font-size:.84rem;font-weight:500}
+.mobile-nav summary::-webkit-details-marker{display:none}
+.mobile-nav[open] .mobile-menu{display:flex}
+.mobile-menu{display:none;position:absolute;right:0;top:calc(100% + 8px);flex-direction:column;gap:4px;min-width:170px;padding:8px;background:var(--bg-2);border:1px solid var(--line-2);border-radius:10px;box-shadow:var(--shadow);z-index:50}
+.mobile-menu a{color:var(--fg-2);padding:6px 10px;border-radius:6px;font-size:.9rem}
+.mobile-menu a:hover{background:var(--bg-3);color:var(--fg);text-decoration:none}
+@media (max-width:1040px){nav ul{display:none}.mobile-nav{display:block}}
 @media (max-width:760px){.brand{white-space:nowrap}.brand small{display:none}}
 @media (max-width:600px){nav .brand{font-size:.82rem}nav .gh{font-size:.82rem;padding:6px 8px}}
 @media (max-width:380px){nav .wrap{gap:12px}nav .brand-full{display:none}}
@@ -132,31 +140,6 @@ nav ul a:hover{color:var(--fg);text-decoration:none}
 .flow-caption{margin:16px 0 0;color:var(--fg-2);font-size:.82rem;line-height:1.5}
 @media (max-width:600px){.handoff-visual{padding:16px}.flow-map{gap:7px}.flow-sources{grid-template-columns:1fr 1fr}.flow-destinations{grid-template-columns:1fr}.flow-destination{display:grid;grid-template-columns:36px 1fr;align-items:center;column-gap:10px;text-align:left}.flow-destination .flow-icon{grid-row:span 2;margin:0}.flow-account{grid-column:2;justify-content:flex-start;margin-top:4px}.cmd{align-items:flex-start}.cmd span.c{white-space:normal;overflow-wrap:anywhere;overflow-x:visible}.copy{align-self:flex-start}}
 
-.panel{background:var(--bg-2);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:16px;font-size:.84rem;max-width:420px;margin:0 auto;width:100%}
-.panel .state{color:var(--ok);font-size:.76rem;font-weight:500}
-.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
-.toggle{width:34px;height:18px;border-radius:999px;background:var(--fg);position:relative;flex:none}
-.toggle::after{content:"";position:absolute;top:3px;right:3px;width:12px;height:12px;border-radius:50%;background:var(--bg-2)}
-.tabs{display:flex;gap:16px;border-bottom:1px solid var(--line);margin:12px 0 14px;color:var(--fg-3)}
-.tabs b{color:var(--fg);font-weight:600;border-bottom:2px solid var(--fg);padding-bottom:6px}
-.tabs span{padding-bottom:6px}
-.svc{padding:10px 0;border-top:1px solid var(--line)}
-.svc:first-of-type{border-top:0;padding-top:0}
-.svc-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
-.svc-head h4{margin:0;font-size:.88rem;font-weight:600}
-.svc-head small{color:var(--fg-3);font-size:.74rem}
-.acct{padding:8px 0;border-top:1px solid color-mix(in srgb,var(--line) 65%,transparent)}
-.acct:first-of-type{border-top:0;padding-top:0}
-.pill{font-size:.72rem;border:1px solid var(--line-2);border-radius:999px;padding:1px 8px;color:var(--fg-2);display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
-.dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none}
-.dot.ok{background:var(--ok)}.dot.ready{border:1.5px solid var(--ok)}.dot.warn{background:var(--warn)}.dot.bad{background:var(--danger)}
-.sbtn{font-size:.72rem;border:1px solid var(--line-2);border-radius:6px;padding:2px 8px;color:var(--fg-2);background:transparent;white-space:nowrap}
-.src{color:var(--fg-3);font-size:.72rem;margin-top:4px}
-.bmeta{display:flex;justify-content:space-between;color:var(--fg-3);font-size:.73rem;margin-top:5px}
-.bar{height:5px;background:var(--line);border-radius:999px;overflow:hidden;margin-top:3px}
-.bar i{display:block;height:100%;background:var(--ok);border-radius:999px}
-.bar i.w{background:var(--warn)}.bar i.d{background:var(--danger)}
-
 .grid{display:grid;gap:14px}
 .grid>*{min-width:0}
 .g3{grid-template-columns:repeat(3,1fr)}
@@ -178,13 +161,6 @@ nav ul a:hover{color:var(--fg);text-decoration:none}
 .compare-table{min-width:760px}
 .compare-table tbody th{color:var(--fg);font-weight:500;text-align:left;vertical-align:top;padding:11px 14px;border-top:1px solid var(--line);white-space:nowrap}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
-@media (max-width:640px){
-  .tbl,.tbl tbody,.tbl tr,.tbl td{display:block;width:auto}
-  .tbl thead{display:none}
-  .tbl tr{padding:12px 14px;border-top:1px solid var(--line)}
-  .tbl tr:first-child{border-top:0}
-  .tbl td{padding:0;border-top:0;margin-bottom:4px}
-}
 .mobile-cell-label{display:none}
 @container (width < 760px){
   .compare-table,.compare-table tbody,.compare-table tr,.compare-table th,.compare-table td{display:block;width:100%;min-width:0}
@@ -219,7 +195,7 @@ footer a{color:var(--fg-2)}
   <div class="wrap">
     <a class="brand" href="#top" aria-label="OAH (Orca Auto Hand-off)">
       <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="14" fill="var(--accent)"/><path d="M9 19a7 7 0 1 1 14 0" stroke="var(--accent-fg)" stroke-width="3" fill="none" stroke-linecap="round"/><path d="M16 19l5-6" stroke="var(--accent-fg)" stroke-width="3" stroke-linecap="round"/></svg>
-      <span class="brand-label">OAH<span class="brand-full"> (Orca Auto Hand-off)</span></span> <small>v0.18.0</small>
+      <span class="brand-label">OAH<span class="brand-full"> (Orca Auto Hand-off)</span></span> <small>v0.19.0</small>
     </a>
     <ul>
       <li><a href="#how">How it works</a></li>
@@ -230,7 +206,19 @@ footer a{color:var(--fg-2)}
       <li><a href="#install">Install</a></li>
       <li><a href="#cli">CLI</a></li>
     </ul>
-    <button class="iconbtn" id="theme" title="Toggle light and dark" aria-label="Toggle light and dark">
+    <details class="mobile-nav">
+      <summary aria-label="Menu">Menu</summary>
+      <div class="mobile-menu">
+        <a href="#how">How it works</a>
+        <a href="#comparison">Orca &amp; OAH</a>
+        <a href="#quota">Live quota</a>
+        <a href="#panel">Panel</a>
+        <a href="#safety">Safety</a>
+        <a href="#install">Install</a>
+        <a href="#cli">CLI</a>
+      </div>
+    </details>
+    <button type="button" class="iconbtn" id="theme" title="Toggle light and dark" aria-label="Toggle light and dark">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 9 9c0-.5 0-1-.1-1.4A7 7 0 0 1 12 3z"/></svg>
     </button>
     <a class="gh" href="https://github.com/oah8-leh/oah">
@@ -245,11 +233,11 @@ footer a{color:var(--fg-2)}
 <section class="hero">
   <div class="wrap">
     <div>
-      <div class="eyebrow">Orca Plugin · Claude, Codex, Antigravity</div>
+      <div class="eyebrow">Orca Plugin · Claude, Codex, Antigravity &amp; Local OpenCode</div>
       <h1>Keep <span>chats and terminals</span> moving.</h1>
-      <p class="lede"><b>OAH (Orca Auto Hand-off)</b> helps Claude, Codex and Antigravity work continue across accounts. Orca handles supported limits; OAH watches quota, switches early and takes care of the hand-off when a session needs more help. The name also echoes <b>OA̍H</b>, a Taigi Pe̍h-ōe-jī word meaning “alive.”</p>
+      <p class="lede"><b>OAH (Orca Auto Hand-off)</b> helps Claude, Codex and Antigravity work continue across accounts, and automatically recovers local <b>OpenCode</b> models (Ollama, LM Studio, vLLM, or custom local providers) across transient failures. Orca handles supported limits; OAH watches quota, switches early and takes care of the hand-off or local fallback when a session needs more help. The name also echoes <b>OA̍H</b>, a Taigi Pe̍h-ōe-jī word meaning “alive.”</p>
       <div class="badges">
-        <span class="badge">v<b>0.18.0</b></span>
+        <span class="badge">v<b>0.19.0</b></span>
         <span class="badge"><b>Live quota</b> on by default</span>
         <span class="badge">Never crosses <b>services</b></span>
         <span class="badge"><b>MIT</b> license</span>
@@ -258,7 +246,7 @@ footer a{color:var(--fg-2)}
         <a class="btn primary" href="#install">Install in Orca</a>
         <a class="btn" href="#how">How it works</a>
       </div>
-      <div class="cmd"><span class="dollar">$</span><span class="c">orca plugin install oah8-leh/oah</span><button class="copy" data-copy="orca plugin install oah8-leh/oah">Copy</button></div>
+      <div class="cmd"><span class="dollar">$</span><span class="c">orca plugin install oah8-leh/oah</span><button type="button" class="copy" data-copy="orca plugin install oah8-leh/oah" aria-live="polite">Copy</button></div>
     </div>
 
     <figure class="handoff-visual" aria-labelledby="flow-title" aria-describedby="flow-summary">
@@ -337,6 +325,10 @@ footer a{color:var(--fg-2)}
         <h3>Status Lines for Every Agent</h3>
         <p>One switch in Settings (on by default) shows live multi-account bars at the bottom of Claude Code across every workspace (~40 ms), in Orca terminals only (Claude started elsewhere shows just your own status line), keeping any existing status line above OAH's rows. Codex and Antigravity get the same rows, in the panel's order, via <code>oah statusline codex|antigravity</code>; <code>▶</code> marks the account in use.</p>
       </div>
+      <div class="tile">
+        <h3>OpenCode Local Recovery <span class="tag">local LLMs</span></h3>
+        <p>Recovers local-host <b>OpenCode</b> (<code>opencode</code> and <code>opencode2</code>) terminals and Orca chats on transient failures (connection, timeout, rate limit, overload, 5xx) without touching hosted models or subagents. Detects <b>Ollama</b>, <b>LM Studio</b> and <b>vLLM</b> automatically (plus custom local providers by opt-in), retries the current model once, then falls back in your chosen order within a shared 6-attempt budget and 2-minute Fibonacci/<code>Retry-After</code> cap, with workspace overrides and one-click <b>Try again</b>.</p>
+      </div>
     </div>
   </div>
 </section>
@@ -363,6 +355,7 @@ footer a{color:var(--fg-2)}
           <tr><th scope="row">Cooldowns</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Sets an account aside until the reset the limit names, or for 5 hours; only that time ends it.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Ends a cooldown early when a reading shows the account refilled; after Orca’s own move it keeps Orca’s 5 hours when no reset is known.</td></tr>
           <tr><th scope="row">Where it works</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Local chats and eligible local terminals.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Local and paired-host terminals, including SSH cases Orca does not move.</td></tr>
           <tr><th scope="row">Visibility and control</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Account settings and limit-switch behavior.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Usage across saved accounts, runway, cooldowns, hand-off history (Orca’s terminal moves included, with a notice), waiting sessions and a CLI.</td></tr>
+          <tr><th scope="row">Local OpenCode models</th><td><span class="mobile-cell-label" aria-hidden="true">Orca</span>Runs OpenCode terminals and chats.</td><td><span class="mobile-cell-label" aria-hidden="true">OAH</span>Bounded auto-continue and fallback across eligible local models (Ollama, LM Studio, vLLM, or custom local providers) on transient errors, with workspace overrides and manual <b>Try again</b>.</td></tr>
         </tbody>
       </table>
     </div>
@@ -404,11 +397,11 @@ footer a{color:var(--fg-2)}
       </div>
       <div class="tile">
         <h3>History</h3>
-        <p>Every hand-off explained in plain words, grouped under day headings, with failed hand-offs highlighted in danger tone.</p>
+        <p>Every hand-off and OpenCode local recovery explained in plain words, grouped under day headings, with failed hand-offs highlighted in danger tone.</p>
       </div>
       <div class="tile">
         <h3>Settings</h3>
-        <p>Six core choices up front (<b>Pick</b>, <b>Timing</b>, <b>When all used</b>, <b>Session on screen</b>, <b>Live quota</b>, <b>Claude status line</b>), grouped Advanced fine-tuning below (such as <b>Resume Codex and Antigravity sessions by ID</b>), and Save/Undo for typed values.</p>
+        <p>Six core choices up front (<b>Pick</b>, <b>Timing</b>, <b>When all used</b>, <b>Session on screen</b>, <b>Live quota</b>, <b>Claude status line</b>), grouped Advanced fine-tuning, a dedicated <b>OpenCode local recovery</b> section (live local model discovery, ordering, custom local providers and workspace overrides), and Save/Undo for typed values.</p>
       </div>
       <div class="tile">
         <h3>Update</h3>
@@ -433,8 +426,8 @@ footer a{color:var(--fg-2)}
           <li><b>Jobs in the tab are safe:</b> a dev server or build you started in the session's tab holds the hand-off until you press <b>Hand off anyway</b> or the job ends.</li>
           <li><b>Your call on waiting sessions:</b> <b>Keep text in History and hand off</b>, <b>Wait here for reset</b>, and <b>Move back</b> for 10 minutes after a hand-off.</li>
           <li><b>Unsent draft preservation:</b> reads the input box twice before closing; restores plain text (≤4,000 chars) unsent via bracketed paste on Claude; parks panes with queued messages or pasted images.</li>
-          <li><b>Notifications name the service:</b> each one is titled with the service it is about (<code>Claude</code>, <code>Codex</code>), after the plugin key Orca adds itself.</li>
-          <li><b>Same-service invariant:</b> Claude only hands off to Claude, Codex only to Codex.</li>
+          <li><b>Notifications name the service:</b> each one is titled with the service it is about (<code>Claude</code>, <code>Codex</code>, <code>Antigravity</code>, <code>OpenCode</code>), after the plugin key Orca adds itself.</li>
+          <li><b>Same-service invariant:</b> Claude only hands off to Claude, Codex only to Codex, and Antigravity only to Antigravity.</li>
           <li><b>Always a way back:</b> a session OAH cannot move itself is left open, and an agent it ended to read its ID is named in the notification with the command that resumes it (<code>codex resume &lt;id&gt;</code>, <code>claude --resume &lt;id&gt;</code>).</li>
         </ul>
       </div>
@@ -444,6 +437,7 @@ footer a{color:var(--fg-2)}
           <li><b>Credentials stay with Orca:</b> never writes the Keychain, never copies subscription tokens, delegates account switches to <code>orca account select</code>.</li>
           <li><b>Owner-only local storage:</b> <code>~/.orca/oah/</code> is mode <code>0700</code>, files mode <code>0600</code>.</li>
           <li><b>Session history, titles only:</b> the list of past agent sessions is read from Orca to find the ID of a Codex or Antigravity session to resume; never the conversation.</li>
+          <li><b>Metadata-only OpenCode recovery:</b> inspects only structured <code>idle</code> error outcomes, never modifies OpenCode configuration, and records only model names, attempt counts, error categories, timestamps and outcomes in 7-day history.</li>
           <li><b>No shell interpolation:</b> runs external CLIs via argument arrays only.</li>
           <li><b>Zero npm dependencies:</b> pure TypeScript running natively on Node.js.</li>
         </ul>
@@ -505,7 +499,7 @@ orca plugin install . --json            # install from a local checkout (approve
       <table class="tbl">
         <thead><tr><th>Command</th><th>Arguments</th><th>Action</th></tr></thead>
         <tbody>
-          <tr><td><code>oah status</code></td><td><code>[--json]</code></td><td>Accounts, 5h/day/week usage, runway, cooldowns, circuit state &amp; waiting sessions</td></tr>
+          <tr><td><code>oah status</code></td><td><code>[--json]</code></td><td>Accounts, 5h/day/week usage, runway, cooldowns, circuit state, waiting sessions &amp; OpenCode recoveries</td></tr>
           <tr><td><code>oah active</code></td><td><code>[service] [--json]</code></td><td>Active account(s) for scripts and external agents</td></tr>
           <tr><td><code>oah use</code></td><td><code>&lt;account&gt; [--force]</code></td><td>Select account and hand off the on-screen session</td></tr>
           <tr><td><code>oah handoff</code> / <code>next</code></td><td><code>[service] [--json]</code></td><td>Hand off focused workspace session, or pick next healthy account for new launches</td></tr>
@@ -527,7 +521,7 @@ orca plugin install . --json            # install from a local checkout (approve
 
 <footer>
   <div class="wrap">
-    <span>OAH v0.18.0 · MIT license · by <a href="https://github.com/ngoohebi">ngoohebi</a></span>
+    <span>OAH v0.19.0 · MIT license · by <a href="https://github.com/ngoohebi">ngoohebi</a></span>
     <a href="https://github.com/oah8-leh/oah">Source on GitHub</a>
     <a href="https://github.com/oah8-leh/oah/issues">Issues</a>
   </div>
@@ -538,16 +532,18 @@ orca plugin install . --json            # install from a local checkout (approve
   var root=document.documentElement,btn=document.getElementById('theme');
   try{var s=localStorage.getItem('theme');if(s==='light'||s==='dark')root.setAttribute('data-theme',s);}catch(e){}
   btn.addEventListener('click',function(){
-    var dark=root.getAttribute('data-theme')==='dark'||(!root.getAttribute('data-theme')&&window.matchMedia('(prefers-color-scheme: dark)').matches);
-    var next=dark?'light':'dark';root.setAttribute('data-theme',next);
+    var explicit=root.getAttribute('data-theme');
+    var light=explicit==='light'||(!explicit&&window.matchMedia('(prefers-color-scheme: light)').matches);
+    var next=light?'dark':'light';root.setAttribute('data-theme',next);
     try{localStorage.setItem('theme',next);}catch(e){}
   });
   document.querySelectorAll('.copy').forEach(function(b){
     b.addEventListener('click',function(){
       var t=b.getAttribute('data-copy')||'';
-      navigator.clipboard&&navigator.clipboard.writeText(t).then(function(){
+      if(!navigator.clipboard)return;
+      navigator.clipboard.writeText(t).then(function(){
         var old=b.textContent;b.textContent='Copied';setTimeout(function(){b.textContent=old;},1200);
-      });
+      }).catch(function(){});
     });
   });
 })();

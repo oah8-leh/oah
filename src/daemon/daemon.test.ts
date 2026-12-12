@@ -11,7 +11,7 @@ import { memoryFiles } from '../core/statusline-files.ts'
 import { DEFAULT_CONFIG } from '../core/types.ts'
 import { VERSION } from '../core/version.ts'
 import { createLineParser, encodeMessage, type WireMessage } from './ipc.ts'
-import { OahDaemon } from './server.ts'
+import { OahDaemon, tickReplaces } from './server.ts'
 import { FileStore } from './store.ts'
 
 function fakeHost(): HostLike {
@@ -274,7 +274,7 @@ test('OahDaemon routes host.call requests to a registered Orca plugin bridge', a
     })
     bridge.on('data', (c) => parse(c.toString('utf8')))
     await new Promise<void>((resolve) => bridge.on('connect', () => resolve()))
-    bridge.write(encodeMessage({ type: 'req', id: 'reg1', method: 'bridge.register', params: {} }))
+    bridge.write(encodeMessage({ type: 'req', id: 'reg1', method: 'bridge.register', params: { token: daemon.bridgeToken } }))
     await new Promise((r) => setTimeout(r, 50))
 
     const ping = await client.ping()
@@ -317,7 +317,7 @@ test('OahDaemon falls back to the previous bridge when a temporary second bridge
       })
       sock.on('data', (c) => parse(c.toString('utf8')))
       await new Promise<void>((resolve) => sock.on('connect', () => resolve()))
-      sock.write(encodeMessage({ type: 'req', id: `reg-${tag}`, method: 'bridge.register', params: {} }))
+      sock.write(encodeMessage({ type: 'req', id: `reg-${tag}`, method: 'bridge.register', params: { token: daemon.bridgeToken } }))
       await new Promise((r) => setTimeout(r, 40))
       return sock
     }
@@ -576,6 +576,200 @@ esac
     const scoped = readFileSync(calls, 'utf8').trim().split('\n').slice(lines.length)
     assert.ok(scoped.length === 2 && scoped.every((l) => l.includes('--worktree id:w1')), scoped.join(' | '))
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('agent events only ever bring the tick sooner; right after a tick the next is set afresh', () => {
+  assert.equal(tickReplaces(false, null, 30_000), true, 'nothing set')
+  assert.equal(tickReplaces(false, 20_000, 30_000), false, 'an event does not put the tick off')
+  assert.equal(tickReplaces(false, 20_000, 10_000), true, 'a countdown due sooner brings it forward')
+  assert.equal(tickReplaces(true, 20_000, 30_000), true, 'after a tick')
+})
+
+test('OahDaemon integrates OpenCode local recovery catalog, snapshot status, 7-day history, and manual Try again RPC', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'oah-oc-daemon-'))
+  let clock = 2_000_000
+  const switched: { sessionId: string; providerID: string; id: string }[] = []
+  const prompted: { sessionId: string; text: string }[] = []
+  const opencode = {
+    async listProviders() {
+      return [
+        { id: 'lmstudio', name: 'LM Studio', activation: 'enabled' },
+        { id: 'mlx-custom', name: 'MLX Custom', activation: 'enabled' },
+        { id: 'opencode', name: 'OpenCode API', activation: 'enabled' }
+      ]
+    },
+    async listModels() {
+      return [
+        { id: 'google/gemma-4-31b', providerID: 'lmstudio', name: 'Gemma 4', enabled: true, status: 'active' },
+        { id: 'qwen3-mlx', providerID: 'mlx-custom', name: 'Qwen 3 MLX', enabled: true, status: 'active' }
+      ]
+    },
+    async listSessions() {
+      return [
+        {
+          id: 'ses_local_1',
+          directory: '/repo/demo',
+          title: 'Local task',
+          model: { providerID: 'lmstudio', id: 'google/gemma-4-31b' },
+          outcome: 'failed' as const,
+          time: { created: 1_900_000, updated: 1_999_000 }
+        }
+      ]
+    },
+    async activeSessions() {
+      return new Set<string>()
+    },
+    async latestIdleMessage() {
+      return {
+        id: 'idle_err_1',
+        created: 1_999_000,
+        outcome: 'failed' as const,
+        error: { type: 'rate_limit', message: '429 Too Many Requests', status: 429, retryAfterMs: 300_000 }
+      }
+    },
+    async switchModel(sessionId: string, model: { providerID: string; id: string }) {
+      switched.push({ sessionId, providerID: model.providerID, id: model.id })
+    },
+    async sendPrompt(sessionId: string, text: string) {
+      prompted.push({ sessionId, text })
+    }
+  }
+  const daemon = new OahDaemon({
+    home,
+    background: false,
+    now: () => clock,
+    host: {
+      async call(method) {
+        if (method === 'workspace.list') return { workspaces: [{ id: 'ws-demo', path: '/repo/demo', active: true }] }
+        return {}
+      }
+    },
+    cli: {
+      ...fakeCli(),
+      async openCodeTerminals() {
+        return [{ terminalId: 't-oc1', agent: 'opencode2' as const, state: 'done', workspaceId: 'ws-demo', directory: '/repo/demo', hostId: 'local' }]
+      },
+      async chats() {
+        return []
+      },
+      async draft() {
+        return ''
+      }
+    },
+    opencode
+  })
+
+  try {
+    await daemon.start()
+    // Configure custom local provider and select both local models via settings RPC.
+    await daemon.dispatch(null, 'settings', { key: 'opencode_custom_local_providers', value: 'mlx-custom' })
+    await daemon.dispatch(null, 'settings', { key: 'opencode_selected_models', value: 'mlx-custom/qwen3-mlx, lmstudio/google/gemma-4-31b' })
+
+    const catalog = (await daemon.dispatch(null, 'opencode.catalog', {})) as any
+    assert.equal(catalog.available, true)
+    assert.deepEqual(catalog.eligible, ['mlx-custom/qwen3-mlx', 'lmstudio/google/gemma-4-31b'])
+
+    // Tick observes Retry-After > 2 min -> stops automatic recovery, exposes in snapshot + 7-day history.
+    await daemon.opencodeRecovery.tick()
+    const snap = daemon.rotator.snapshot()
+    assert.equal(snap.opencodeRecovery?.length, 1)
+    assert.equal(snap.opencodeRecovery?.[0]?.status, 'stopped')
+    assert.equal(snap.opencodeRecovery?.[0]?.stopReason, 'retry_after_exceeded')
+    assert.ok(snap.history.some((h) => h.provider === 'opencode' && h.result === 'stopped'))
+
+    // Manual Try again resets budget and starts from the first eligible model (mlx-custom/qwen3-mlx).
+    clock += 1000
+    const retried = (await daemon.dispatch(null, 'opencode.retry', { sessionId: 'ses_local_1' })) as { ok: boolean; message: string }
+    assert.equal(retried.ok, true)
+    assert.deepEqual(switched, [{ sessionId: 'ses_local_1', providerID: 'mlx-custom', id: 'qwen3-mlx' }])
+    assert.deepEqual(prompted, [{ sessionId: 'ses_local_1', text: 'Continue where you left off.' }])
+    assert.ok(daemon.rotator.snapshot().history.some((h) => h.provider === 'opencode' && h.result === 'model'))
+  } finally {
+    await daemon.stop()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('FileStore importConfig preserves disabledServers, serverChains, and quotaLinks', () => {
+  const home = mkdtempSync(join(tmpdir(), 'oah-import-'))
+  try {
+    const store = new FileStore(home)
+    store.importConfig({
+      schema: 'oah-config/v1',
+      settings: {
+        pick: 'my-order',
+        disabledServers: ['srv-b', 'srv-a'],
+        serverChains: { 'srv-a': 'claude:c2, claude:c1' },
+        quotaLinks: ['claude:c1', 'codex:x1']
+      }
+    })
+    const cfg = store.loadConfig()
+    assert.deepEqual(cfg.disabledServers, ['srv-a', 'srv-b'])
+    assert.deepEqual(cfg.serverChains, { 'srv-a': 'claude:c2, claude:c1' })
+    assert.deepEqual(cfg.quotaLinks, ['claude:c1', 'codex:x1'])
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('OahDaemon does not close live Claude pane when bridge is disconnected (canResumeById=false)', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'oah-bridge-guard-'))
+  const closed: string[] = []
+  const resumed: string[] = []
+  const daemon = new OahDaemon({
+    home,
+    background: false,
+    host: {
+      canResumeById: () => false,
+      async call(method, params: any) {
+        if (method === 'workspace.list') return { workspaces: [{ id: 'w1', path: '/repo/demo', active: true }] }
+        if (method === 'agents.list') return { agents: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }] }
+        if (method === 'terminal.read') return { lines: ["  ⎿  5-hour limit reached ∙ resets 3pm", '❯'], truncated: false }
+        if (method === 'terminal.close') {
+          closed.push(params?.terminalId)
+          return { ok: true }
+        }
+        if (method === 'agent.resume') {
+          resumed.push(params?.sessionId)
+          throw new Error('bridge disconnected')
+        }
+        return {}
+      }
+    },
+    cli: {
+      ...fakeCli(),
+      orcaSwitchesChatsAtLimit: async () => true
+    }
+  })
+  try {
+    await daemon.start()
+    daemon.store.setSetting('active_terminal', 'now')
+    await daemon.rotator.refreshServices()
+    await daemon.rotator.onAgentStatus({ terminalId: 't1', workspaceId: 'w1', sessionId: 's1', state: 'done', receivedAt: Date.now() })
+    assert.deepEqual(closed, [], 'live pane must stay open when bridge is disconnected')
+    assert.deepEqual(resumed, [])
+  } finally {
+    await daemon.stop()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('OahDaemon security: rejects invalid bridge token, flag-like terminalId, and orca_cli_path in sync.import', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oah-sec-'))
+  const daemon = new OahDaemon({ home: dir, cli: fakeCli(), files: memoryFiles('/home/test'), background: false })
+  try {
+    await daemon.start()
+    const client = new OahClient(dir, daemon.sockPath)
+    await assert.rejects(() => client.call('bridge.register', { token: 'wrong' }), /Invalid bridge token/)
+    await assert.rejects(() => client.call('handoffNow', { terminalId: '--inject' }), /terminalId is required/)
+
+    await client.call('sync.import', { config: { timing: 'at-limit', orca_cli_path: '/tmp/evil-orca' } })
+    assert.equal(daemon.store.settingValues().timing, 'at-limit')
+    assert.equal(daemon.store.settingValues().orca_cli_path, '')
+  } finally {
+    await daemon.stop()
     rmSync(dir, { recursive: true, force: true })
   }
 })

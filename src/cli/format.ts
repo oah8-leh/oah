@@ -1,16 +1,18 @@
 // Human-readable output formatters and account resolution for the `oah` CLI.
-import { accountGroups, HELD_WORDS, PROVIDER_NAME } from '../core/labels.ts'
+import { accountGroups, HELD_WORDS, HISTORY_PROVIDER_NAME, minLeft, PROVIDER_NAME } from '../core/labels.ts'
+import { OPENCODE_STOP_WORDS } from '../core/opencode-recovery.ts'
 import { modelBuckets } from '../core/models.ts'
 import type { HistoryEntry, Snapshot } from '../core/types.ts'
 import type { DaemonPing } from './client.ts'
 
 function pct(w?: { usedPercent: number }): string {
-  if (!w || typeof w.usedPercent !== 'number') return '-'
+  if (!w || typeof w.usedPercent !== 'number' || !Number.isFinite(w.usedPercent)) return '-'
   return `${Math.max(0, Math.min(100, Math.floor(100 - w.usedPercent)))}% left`
 }
 
 export function span(ms: number): string {
-  if (!(ms > 0)) return 'now'
+  if (!(ms > 0) || !Number.isFinite(ms)) return 'now'
+  if (ms < 30_000) return '<1m'
   const m = Math.round(ms / 60_000)
   if (m < 60) return `${m}m`
   const h = Math.floor(m / 60)
@@ -53,8 +55,23 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
       const usage = s.usage?.known
         ? `5h ${pct(s.usage.session)}${s.usage.session?.resetsAt ? ` (${span(s.usage.session.resetsAt - now)})` : ''} · week ${pct(s.usage.weekly)}${s.usage.weekly?.resetsAt ? ` (${span(s.usage.weekly.resetsAt - now)})` : ''}${models}`
         : 'no usage yet'
+      // As the panel: a window with 10 % or less left is "drained", 20 % or less "low", ahead of
+      // in use; an account used up by its reading alone is not on cooldown, and is not "ready".
       // Paused in Orca: said in place of "ready", and beside any other state.
-      const standing = cooling ? `limited ${span(s.cooldownUntil! - now)}` : inUse ? 'active' : s.active ? 'new sessions' : s.heldOut ? 'paused in Orca' : 'ready'
+      const left = minLeft(s)
+      const standing = cooling
+        ? `limited ${span(s.cooldownUntil! - now)}`
+        : left !== undefined && left <= 10
+          ? 'drained'
+          : left !== undefined && left <= 20
+            ? 'low'
+            : inUse
+              ? 'active'
+              : s.active
+                ? 'new sessions'
+                : s.heldOut
+                  ? 'paused in Orca'
+                  : 'ready'
       const state = s.heldOut && standing !== 'paused in Orca' ? `${standing}, paused in Orca` : standing
       const circuit = s.circuit && s.circuit !== 'closed' ? `  [${s.circuit.replace('_', '-')}]` : ''
       const runway = s.runwayMs !== undefined ? `  ~${span(s.runwayMs)} left` : ''
@@ -71,6 +88,14 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
     }
   }
 
+  if (snap.opencodeRecovery?.length) {
+    out.push('', 'OpenCode local recovery:')
+    for (const r of snap.opencodeRecovery) {
+      const stop = r.stopReason ? ` · ${OPENCODE_STOP_WORDS[r.stopReason] ?? r.stopReason}` : ''
+      out.push(`  [${r.status}] ${r.currentModel} (${r.attempt}/${r.maxAttempts})${stop}`)
+    }
+  }
+
   if (snap.error) out.push('', `Cannot read accounts: ${snap.error}`)
   return out.join('\n')
 }
@@ -79,8 +104,8 @@ export function formatHistory(entries: HistoryEntry[]): string {
   if (!entries.length) return 'No hand-off history yet.'
   return entries
     .map((e) => {
-      const ts = new Date(e.at).toISOString().replace('T', ' ').slice(0, 19)
-      const prov = PROVIDER_NAME[e.provider] ?? e.provider
+      const ts = Number.isFinite(e.at) ? new Date(e.at).toISOString().replace('T', ' ').slice(0, 19) : 'unknown-time'
+      const prov = HISTORY_PROVIDER_NAME[e.provider] ?? e.provider
       const route = e.from || e.to ? ` ${e.from ?? '?'} -> ${e.to ?? '?'}` : ''
       const note = e.why || e.detail ? ` — ${e.why ?? e.detail}` : ''
       return `${ts}  ${prov}  [${e.result}]${route} (${e.reason})${note}`
@@ -127,10 +152,10 @@ export const HELP_TEXT = [
   'Usage: oah <command> [options]',
   '',
   'Status & inspection:',
-  '  oah [status] [--json]               Accounts, usage, cooldowns, circuit state and waiting sessions',
+  '  oah [status] [--json]               Accounts, usage, cooldowns, circuit state, waiting sessions and OpenCode recoveries',
   '  oah active [service] [--json]       Active account(s) for scripts and external agents',
   '  oah refresh [--json]                Ask Orca to refresh usage, then show status',
-  '  oah history [--limit N] [--json]    Recent hand-off history',
+  '  oah history [--limit N] [--json]    Recent hand-off and OpenCode local recovery history',
   '  oah debug [--json]                  Daemon health and recent status events',
   '  oah version [--json]                CLI and daemon version',
   '',
@@ -145,11 +170,11 @@ export const HELP_TEXT = [
   '  oah pin <id> <account>              Pin a workspace or terminal to one account',
   '  oah unpin <id> | oah pins           Remove or list explicit pins',
   '',
-  '',
   'Hooks, sync & sessions:',
   '  oah event stop-failure              Instant Claude StopFailure hook trigger',
   '  oah sync export | import <file>     Export or import portable config JSON',
   '  oah session                         Persistent NDJSON stdio session attached to oahd',
+  '  oah rpc <method> [json]             Call a raw daemon RPC method',
   '',
   'Waiting session responses:',
   '  oah now <terminalId>                Hand off a waiting on-screen session now',
@@ -167,7 +192,9 @@ export const HELP_TEXT = [
   '  oah daemon start|stop|restart|status|logs',
   '',
   'Flags:',
-  '  --json       Print machine-readable JSON output',
-  '  --force      Proceed over unsent text that cannot go along (`oah use`)',
-  '  -h, --help   Show this help'
+  '  --json           Print machine-readable JSON output',
+  '  --force          Proceed over unsent text that cannot go along (`oah use`)',
+  '  --server <id>    Target a paired Orca server (or `local`)',
+  '  --limit <N>      Maximum history or log lines to print',
+  '  -h, --help       Show this help'
 ].join('\n')

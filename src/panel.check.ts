@@ -3,7 +3,7 @@
 import { defineCheck } from 'orca/testing'
 
 const hour = 3_600_000
-const at = 1_794_960_000_000
+const at = Date.now()
 
 export default defineCheck({
   fresh: {},
@@ -11,7 +11,9 @@ export default defineCheck({
     storage: {
       state: {
         paused: false,
-        health: {},
+        health: {
+          'claude:system': { cooldownUntil: at + hour, strikes: 1, lastReason: 'rate_limit', lastErrorAt: at }
+        },
         paneSeat: {},
         seen: {},
         apiRetries: {},

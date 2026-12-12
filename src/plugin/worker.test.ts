@@ -126,7 +126,7 @@ test('thin Orca plugin worker bridges host calls, relays panel RPCs, and receive
     assert.equal((await mock.request('rotator.update', { action: 'skip' })).skipped, '9.9.9')
 
     // Pause is owned by Orca Settings; the thin worker no longer registers an OAH hold RPC.
-    await assert.rejects(() => mock.request('rotator.hold', {}), /Unknown RPC method/)
+    await assert.rejects(async () => mock.request('rotator.hold', {}), /No handler for rotator\.hold/)
 
     // oahd can invoke Orca host methods (like agent.resume) through the thin bridge
     const resumed = await daemon.transport.call('agent.resume', { sessionId: 's1' })

@@ -1,15 +1,10 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 import type { SettingValues } from './core/settings.ts'
-import type { Provider, Snapshot, SeatTarget } from './core/types.ts'
+import type { OpenCodeCatalog, OpenCodeRecoveryItem } from './core/opencode-recovery.ts'
+import type { ConsoleLineState, Provider, Snapshot, SeatTarget } from './core/types.ts'
 import type { UpdateState } from './core/update.ts'
 
-export type { UpdateState }
-
-/** What the panel's console status line switch shows: the focused workspace and whether the
- *  line is installed there (or why it cannot be). */
-export type ConsoleLineState = { installed: boolean; workspace?: string; reason?: string }
-
-export type { Snapshot }
+export type { ConsoleLineState, OpenCodeCatalog, OpenCodeRecoveryItem, Snapshot, UpdateState }
 
 export type { SettingValues } from './core/settings.ts'
 
@@ -29,7 +24,7 @@ declare module 'orca' {
     'rotator.clearCooldown': { input: { target: SeatTarget }; output: { ok: true } }
     /** Turn automatic hand-off on or off for one service. */
     'rotator.setService': {
-      input: { provider: string; enabled: boolean }
+      input: { provider: Provider; enabled: boolean }
       output: { services: Snapshot['services'] }
     }
     /** The Claude console status line in the focused workspace: read it, or with `enabled` install or remove it. */
@@ -77,6 +72,10 @@ declare module 'orca' {
     /** The Update tab: read the update state, or act first (check now, update now, remind me
      *  later, skip this version, don't skip, dismiss the last outcome). */
     'rotator.update': { input: { action?: 'check' | 'install' | 'later' | 'skip' | 'unskip' | 'dismiss' }; output: UpdateState }
+    /** OpenCode local-model discovery catalog for OAH Settings (providers, local models, active override). */
+    'rotator.opencodeCatalog': { input: { workspaceId?: string; directory?: string }; output: OpenCodeCatalog }
+    /** Manual "Try again" for a stopped OpenCode local-model recovery session (fresh retry budget from first eligible model). */
+    'rotator.opencodeRetry': { input: { sessionId: string }; output: { ok: boolean; message: string } }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel when anything the panel shows changes. */

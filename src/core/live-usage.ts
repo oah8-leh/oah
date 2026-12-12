@@ -56,8 +56,9 @@ export function parseLive(text: string | null | undefined, now: number): LiveRea
   if (asOf > now + MAX_FUTURE_MS) return null
   const window = (used: number | null | undefined, reset: number | null | undefined): UsageWindow | undefined | null => {
     if (typeof used !== 'number') return undefined
-    if (used < 0 || used > 100) return null
-    const resetsAt = typeof reset === 'number' && reset > 0 ? Math.round(reset * 1000) : null
+    if (!Number.isFinite(used) || used < 0 || used > 100) return null
+    const resetsAt = typeof reset === 'number' && Number.isFinite(reset) && reset > 0 ? Math.round(reset * 1000) : null
+    if (resetsAt !== null && !Number.isFinite(resetsAt)) return null
     if (resetsAt !== null && resetsAt <= now) return { usedPercent: 0, resetsAt: null, reset: true }
     return { usedPercent: used, resetsAt }
   }

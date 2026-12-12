@@ -50,6 +50,70 @@ test('periodic Claude detection requires a live footer and ignores earlier warni
   ], NOW)?.kind, 'rate_limit')
 })
 
+test('periodic Claude detection catches live compaction limits above the prompt and ignores stale ones', () => {
+  const signal = classifyClaudeScreenLimit(fx.CLAUDE_COMPACTION_SESSION_LIMIT, NOW)
+  assert.equal(signal?.kind, 'rate_limit')
+  assert.equal(new Date(signal!.resetsAt!).getHours(), 19)
+
+  // Wrapped continuation line before the prompt box.
+  const wrapped = classifyClaudeScreenLimit([
+    '❯ /compact',
+    "  ⎿  Error during compaction: You've hit your 5-hour limit",
+    '     · resets 7pm (Asia/Taipei)',
+    '───────────────────────────────────────────────',
+    '❯',
+    '───────────────────────────────────────────────',
+    '  ▶ work      5h ████████ 100%  7d ████████ 100%',
+    '  ⏵⏵ bypass permissions on (shift+tab to cycle)'
+  ], NOW)
+  assert.equal(wrapped?.kind, 'rate_limit')
+  assert.equal(new Date(wrapped!.resetsAt!).getHours(), 19)
+
+  // Curly apostrophe, bare/weekly limits, model cap, and transient layout without a bottom prompt.
+  for (const [line, expected] of [
+    ["  ⎿  Error during compaction: You’ve hit your limit · resets 7pm (Asia/Taipei)", 'rate_limit'],
+    ["  ⎿  Error during compaction: You've hit your weekly limit · resets Mon 9am", 'rate_limit'],
+    ["  ⎿  Error during compaction: You've hit your Opus limit · resets Mon 9am", 'model_cap']
+  ] as const) {
+    assert.equal(classifyClaudeScreenLimit(['❯ /compact', line, '────────────────────────', '❯'], NOW)?.kind, expected)
+  }
+  assert.equal(classifyClaudeScreenLimit([
+    '❯',
+    "  ⎿ Error during compaction: You've hit your 5-hour limit · resets 7pm (Asia/Taipei)",
+    '───────────────────────────────────────────────',
+    '  ⏵⏵ bypass permissions on (shift+tab to cycle)'
+  ], NOW)?.kind, 'rate_limit')
+
+  // Stale compaction error after the user continued, submitted a prompt, or another result ran.
+  assert.equal(classifyClaudeScreenLimit([
+    ...fx.CLAUDE_COMPACTION_SESSION_LIMIT.slice(0, 2),
+    '❯ Keep going',
+    '⏺ Done.',
+    '───────────────────────────────────────────────',
+    '❯'
+  ], NOW), null)
+  assert.equal(classifyClaudeScreenLimit([
+    ...fx.CLAUDE_COMPACTION_SESSION_LIMIT.slice(0, 2),
+    '❯ Keep going',
+    '───────────────────────────────────────────────',
+    '❯'
+  ], NOW), null)
+  assert.equal(classifyClaudeScreenLimit([
+    ...fx.CLAUDE_COMPACTION_SESSION_LIMIT.slice(0, 2),
+    '  ⎿  Compacted',
+    '───────────────────────────────────────────────',
+    '❯'
+  ], NOW), null)
+
+  // Non-limit compaction error (API error) does not trigger the periodic limit sweep.
+  assert.equal(classifyClaudeScreenLimit([
+    '❯ /compact',
+    '  ⎿  Error during compaction: API Error: 529 overloaded_error',
+    '───────────────────────────────────────────────',
+    '❯'
+  ], NOW), null)
+})
+
 test('Claude legacy epoch banner', () => {
   const s = classify('claude', fx.CLAUDE_LEGACY_EPOCH, NOW)
   assert.equal(s?.kind, 'rate_limit')
@@ -219,4 +283,29 @@ test('the session id an agent prints when it ends: Codex, Antigravity, Claude', 
   assert.equal(exitedSessionId('codex', [`claude --resume ${id}`]), undefined)
   assert.equal(exitedSessionId('claude', [`codex resume ${id}`]), undefined)
   assert.equal(exitedSessionId('codex', ['codex resume $(rm -rf ~)']), undefined)
+})
+
+test('wrapped multi-clause error banners still classify as rate_limit and parseReset guards past epochs and weekday at', () => {
+  // Wrapped Codex out-of-credits banner must not be misclassified as api_error.
+  const wrappedCodex = classify('codex', [
+    '■ stream disconnected before completion:',
+    '  Add usage credits or subscribe and save up to 66%: https://ollama.com/plans',
+    '› Ask Codex to do anything'
+  ], NOW)
+  assert.equal(wrappedCodex?.kind, 'rate_limit')
+
+  // Past legacy epoch banner returns undefined instead of a past timestamp.
+  assert.equal(parseReset('Claude AI usage limit reached|1700000000', NOW), undefined)
+  // Weekday with "at" parses cleanly.
+  const monAt = parseReset('resets Monday at 9am', NOW)
+  assert.ok(monAt && monAt > NOW)
+  assert.equal(new Date(monAt!).getDay(), 1)
+  assert.equal(new Date(monAt!).getHours(), 9)
+  // Leap-year Feb 29 read in December of the prior year stays Feb 29 (not Mar 1).
+  const dec2027 = new Date(2027, 11, 10, 12, 0, 0).getTime()
+  const feb29 = parseReset('resets Feb 29 at 9am', dec2027)
+  assert.ok(feb29)
+  assert.equal(new Date(feb29!).getFullYear(), 2028)
+  assert.equal(new Date(feb29!).getMonth(), 1)
+  assert.equal(new Date(feb29!).getDate(), 29)
 })

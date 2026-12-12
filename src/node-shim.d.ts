@@ -1,6 +1,7 @@
 // Minimal Node API declarations so `tsc` passes without @types/node (zero npm dependencies).
 declare module 'node:crypto' {
   export function createHash(algorithm: string): { update(value: string): { digest(encoding: 'hex'): string } }
+  export function randomBytes(size: number): { toString(encoding: 'hex'): string }
 }
 declare module 'node:sqlite' {
   export class DatabaseSync {
@@ -25,7 +26,8 @@ declare module 'node:child_process' {
   export type ChildProcess = {
     pid?: number
     unref(): void
-    on(event: string, cb: (...args: any[]) => void): ChildProcess
+    on(event: string, cb: (...args: unknown[]) => void): ChildProcess
+    once(event: string, cb: (...args: unknown[]) => void): ChildProcess
   }
   export function spawn(
     file: string,
@@ -43,10 +45,11 @@ declare module 'node:fs' {
   export function realpathSync(path: string): string
   export function mkdirSync(path: string, options?: { recursive?: boolean; mode?: number }): unknown
   export function readFileSync(path: string, encoding: 'utf8'): string
-  export function writeFileSync(path: string, data: string, options?: { mode?: number; encoding?: 'utf8' }): void
+  export function writeFileSync(path: string, data: string, options?: { mode?: number; encoding?: 'utf8'; flag?: string }): void
   export function appendFileSync(path: string, data: string, options?: { mode?: number; encoding?: 'utf8' }): void
   export function openSync(path: string, flags: string, mode?: number): number
   export function closeSync(fd: number): void
+  export function writeSync(fd: number, data: string): number
   export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null): number
   export function renameSync(from: string, to: string): void
   export function unlinkSync(path: string): void
@@ -58,6 +61,7 @@ declare module 'node:fs' {
   export function copyFileSync(from: string, to: string, mode?: number): void
   export function symlinkSync(target: string, path: string): void
   export function statSync(path: string): { mode: number; size: number; ino: number; mtimeMs: number }
+  export function lstatSync(path: string): { isSymbolicLink(): boolean; mode: number; size: number; ino: number; mtimeMs: number }
   export function utimesSync(path: string, atime: number | Date, mtime: number | Date): void
   export type FSWatcher = { close(): void; on(event: string, cb: () => void): unknown }
   export function watch(path: string, listener: () => void): FSWatcher
@@ -89,6 +93,7 @@ declare module 'node:http' {
 }
 declare module 'node:net' {
   export type Socket = {
+    destroyed?: boolean
     write(data: string): boolean
     end(): void
     destroy(): void
@@ -157,14 +162,13 @@ declare const process: {
   stderr: { write(data: string): boolean; isTTY?: boolean }
   exit(code?: number): never
   kill(pid: number, signal?: number | string): boolean
-  on(event: string, cb: (...args: any[]) => void): unknown
+  on(event: string, cb: (...args: unknown[]) => void): unknown
 }
 declare const Buffer: {
   from(data: string, encoding?: 'utf8' | 'base64' | 'base64url'): { toString(encoding?: 'utf8' | 'base64' | 'base64url'): string; length: number }
 }
-declare function require(id: string): any
 
 declare module 'node:module' {
   /** A CommonJS `require` for an ES module, resolving from `path` (usually `import.meta.url`). */
-  export function createRequire(path: string): (id: string) => any
+  export function createRequire(path: string): (id: string) => unknown
 }

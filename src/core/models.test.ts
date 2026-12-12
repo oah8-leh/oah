@@ -11,6 +11,9 @@ test('a model: a family as a banner or a bucket names it, or a full model id', (
   assert.equal(sameModel('claude-fable-5-2[1m]', 'Fable'), true)
   assert.equal(sameModel('fable', 'fable'), true)
   assert.equal(sameModel('opus', 'claude-fable-5-2'), false)
+  // Token boundaries prevent substring false positives (e.g. o3 vs gpt-4o3).
+  assert.equal(sameModel('o3', 'gpt-4o3'), false)
+  assert.equal(sameModel('o3', 'openai/o3-mini'), true)
   // Antigravity's shared pool is no model a session is known to run.
   assert.equal(sameModel('Claude and GPT weekly', 'claude-fable-5-2'), false)
   assert.equal(sameModel(undefined, 'fable'), false)

@@ -140,7 +140,7 @@ test('worker pushes keep the panel current; waiting sessions are called out', as
   await view.press({ text: 'Cancel' })
   assert.deepEqual(cancelled, ['t1'])
   await view.post('rotator.changed', snapshot({ paused: true }))
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.18.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.19.0' }), false)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -288,7 +288,7 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   const state = () => view.find({ text: /^(Early hand-offs on|Early once you step away|At limit only|Paused)$/ })
   assert.equal(state()?.text, 'Early hand-offs on')
   assert.equal(state()?.props.tone, 'success')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.18.0' }), true)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.19.0' }), true)
   await view.post('rotator.changed', snapshot({ mode: 'smart', userHere: true }))
   assert.equal(state()?.text, 'Early once you step away')
   assert.equal(state()?.props.tone, 'success')
@@ -298,9 +298,9 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   await view.post('rotator.changed', snapshot({ mode: 'smart', paused: true }))
   assert.equal(state()?.text, 'Paused')
   assert.equal(state()?.props.tone, 'warning')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.18.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.19.0' }), false)
   // The first line is named as the panel is in Orca's sidebar; refresh beside the state.
-  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.18.0' }))
+  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.19.0' }))
   assert.ok(view.find({ label: 'Refresh usage' }))
   await view.unmount()
 })
@@ -602,7 +602,7 @@ test('a first read that fails is not an unhandled error: the worker\u2019s next 
     }
   })
   const view = await mount(panel, { host })
-  assert.deepEqual(view.summary(), ['Skeleton "Loading accounts"'])
+  assert.ok(view.find({ text: /Couldn't load accounts/ }))
   await view.post('rotator.changed', snapshot())
   assert.ok(view.find({ text: 'one@example.test' }))
   await view.select({ role: 'tablist' }, 'settings')
@@ -675,17 +675,17 @@ test('the focus poll asks every second, and again only after its answer; it foll
     assert.equal(held.length, 0)
     answer('claude')
     await settle()
-    // Same tab as before: still every second.
+    // Same tab as before: backs off up to 10 s.
     const waits: number[] = []
     for (let i = 0; i < 4; i++) {
       waits.push(await fire())
       answer('claude')
       await settle()
     }
-    assert.deepEqual(waits, [1_000, 1_000, 1_000, 1_000])
+    assert.deepEqual(waits, [2_000, 4_000, 8_000, 10_000])
     assert.equal(asked, 5)
     // The user switched to a Codex tab: the panel follows, and asks quickly again.
-    assert.equal(await fire(), 1_000)
+    assert.equal(await fire(), 10_000)
     answer('codex')
     await settle()
     await view.settled()
@@ -1492,5 +1492,115 @@ test('each model\'s own weekly window has its bar; a model used up on an account
   assert.equal(view.find({ text: 'Opus' }), null)
   assert.equal(view.find({ text: /is used up here/ }), null)
   assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('OpenCode local recovery: shows live retry status, stopped Try again action, history, and Settings discovery controls', async () => {
+  const retriedSessions: string[] = []
+  let stored: Record<string, string | number | boolean> = {
+    opencode_all_detected: false,
+    opencode_selected_models: 'lmstudio/google/gemma-4-31b',
+    opencode_excluded_models: '',
+    opencode_custom_local_providers: '',
+    opencode_workspace_overrides: '',
+    opencode_max_retries: 6,
+    opencode_continue_prompt: 'Continue where you left off.'
+  }
+  const snap = snapshot({
+    opencodeRecovery: [
+      {
+        sessionId: 'ses_active',
+        surface: 'terminal',
+        title: 'Local build',
+        status: 'retrying',
+        currentModel: 'ollama/qwen3:32b',
+        initialModel: 'lmstudio/google/gemma-4-31b',
+        attempt: 2,
+        maxAttempts: 6,
+        errorCategory: 'overload',
+        canRetry: false,
+        updatedAt: NOW
+      },
+      {
+        sessionId: 'ses_stopped',
+        surface: 'chat',
+        title: 'Local chat',
+        status: 'stopped',
+        currentModel: 'lmstudio/google/gemma-4-31b',
+        initialModel: 'lmstudio/google/gemma-4-31b',
+        attempt: 6,
+        maxAttempts: 6,
+        errorCategory: 'timeout',
+        stopReason: 'retry_limit',
+        canRetry: true,
+        updatedAt: NOW - 1000
+      }
+    ],
+    history: [
+      {
+        at: NOW - 5_000,
+        provider: 'opencode',
+        reason: 'opencode_recovery',
+        result: 'model',
+        from: 'lmstudio/google/gemma-4-31b',
+        to: 'ollama/qwen3:32b',
+        why: 'attempt 2/6: switched lmstudio/google/gemma-4-31b → ollama/qwen3:32b (server overloaded)'
+      }
+    ]
+  })
+  const host = mockHost({
+    requests: {
+      'rotator.snapshot': () => snap,
+      'rotator.settings': ({ key, value }: { key?: string; value?: string | number | boolean }) => {
+        if (key !== undefined && value !== undefined) stored = { ...stored, [key]: value }
+        return stored
+      },
+      'rotator.opencodeRetry': ({ sessionId }: { sessionId: string }) => {
+        retriedSessions.push(sessionId)
+        return { ok: true, message: 'OpenCode: retrying on lmstudio/google/gemma-4-31b (1/6).' }
+      },
+      'rotator.opencodeCatalog': () => ({
+        available: true,
+        workspaceKey: 'ws-local',
+        usingWorkspaceOverride: false,
+        providers: [
+          { id: 'lmstudio', name: 'LM Studio', knownLocal: true, customLocal: false, local: true },
+          { id: 'mlx-custom', name: 'MLX Custom', knownLocal: false, customLocal: String(stored.opencode_custom_local_providers).includes('mlx-custom'), local: String(stored.opencode_custom_local_providers).includes('mlx-custom') }
+        ],
+        localModels: [
+          { key: 'lmstudio/google/gemma-4-31b', providerID: 'lmstudio', id: 'google/gemma-4-31b', name: 'Gemma 4', available: true, eligible: true, excluded: false },
+          { key: 'ollama/qwen3:32b', providerID: 'ollama', id: 'qwen3:32b', name: 'Qwen 3', available: true, eligible: String(stored.opencode_selected_models).includes('ollama/qwen3:32b'), excluded: false }
+        ],
+        eligible: String(stored.opencode_selected_models).split(',').map((s) => s.trim()).filter(Boolean)
+      })
+    }
+  })
+
+  const view = await mount(panel, { host })
+  // Live status callout shows active model & retry count, plus stopped item with Try again button.
+  assert.ok(view.find({ text: /OpenCode local recovery/ }))
+  assert.ok(view.find({ text: /ollama\/qwen3:32b/ }))
+  assert.ok(view.find({ text: 'retry 2/6' }))
+  assert.ok(view.find({ text: /reached retry limit/ }))
+  await view.press({ text: 'Try again' })
+  assert.deepEqual(retriedSessions, ['ses_stopped'])
+
+  // History shows OpenCode local recovery entries.
+  await view.select({ role: 'tablist' }, 'history')
+  assert.ok(view.find({ text: /OpenCode · Local recovery/ }))
+  assert.ok(view.find({ text: /lmstudio\/google\/gemma-4-31b → ollama\/qwen3:32b/ }))
+
+  // Settings tab shows OpenCode local recovery discovery, custom provider toggle, model include, and workspace override.
+  await view.select({ role: 'tablist' }, 'settings')
+  assert.ok(view.find({ text: 'OpenCode local recovery' }))
+  assert.ok(view.find({ text: 'Detected local models (1 eligible)' }))
+  await view.press({ text: 'Include' })
+  assert.ok(String(stored.opencode_selected_models).includes('ollama/qwen3:32b'))
+  await view.press({ text: 'Mark local' })
+  assert.equal(stored.opencode_custom_local_providers, 'mlx-custom')
+  await view.press({ text: 'Override for this workspace' })
+  assert.ok(String(stored.opencode_workspace_overrides).includes('ws-local'))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
   await view.unmount()
 })

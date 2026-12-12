@@ -202,7 +202,9 @@ export function pickNext(
   const tiers = new Map<Seat, Tier>()
   const smart = config.strategy === 'smart' ? (options.smart ?? NO_CONTEXT) : null
   const candidates = new Map<Seat, ReturnType<typeof candidateOf>>()
-  for (const s of chain) {
+  const currentAt = smart ? chain.findIndex((x) => x.key === currentKey) : -1
+  for (let index = 0; index < chain.length; index++) {
+    const s = chain[index]!
     if (s.key === currentKey) continue
     // Held out of rotation: never picked, whoever asks (the next-account command too).
     if (heldOut(s, config) && s.key !== options.own) continue
@@ -211,11 +213,9 @@ export function pickNext(
     const t = tier(s, health[s.key], now, config)
     if (!t) continue
     if (smart) {
-      const at = chain.findIndex((x) => x.key === currentKey)
-      const index = chain.indexOf(s)
       const c = candidateOf(s, t, strikesOf(health[s.key], now), health[s.key], smart, config, now, {
         chainIndex: config.chain.trim() ? index : 0,
-        turn: (index - at - 1 + 2 * chain.length) % chain.length
+        turn: (index - currentAt - 1 + 2 * chain.length) % chain.length
       })
       // A move that is only advice never goes to an account that is itself about to run out, or
       // that was left for that reason a moment ago.
@@ -303,6 +303,7 @@ export function earliestReset(
   let best: number | null = null
   for (const s of chain) {
     if (heldOut(s, config) && s.key !== own) continue
+    if (s.usage.reason === 'sign-in' && s.key !== own) continue
     const times = [
       health[s.key]?.cooldownUntil,
       s.usage.session && s.usage.session.usedPercent >= 100 ? s.usage.session.resetsAt : null,

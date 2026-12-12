@@ -69,11 +69,25 @@ export class Updater {
   private checking: Promise<void> | undefined
   private lastForced = 0
   private readonly jitter = Math.floor(Math.random() * CHECK_JITTER)
+  private starting = false
+  private stopped = false
+  private restartTimer: ReturnType<typeof setTimeout> | null = null
+  private cancelRestart: (() => void) | null = null
 
   private readonly deps: UpdaterDeps
 
   constructor(deps: UpdaterDeps) {
     this.deps = deps
+  }
+
+  stop(): void {
+    this.stopped = true
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
+    this.cancelRestart?.()
+    this.cancelRestart = null
   }
 
   /** What the Update tab shows. */
@@ -176,16 +190,18 @@ export class Updater {
       else error = `Could not check for updates: ${String((err as Error)?.message ?? err)}`
     }
 
-    const next: UpdateStore = { ...s, checkedAt: now }
+    // Reload store before saving so concurrent later/skip/unskip/dismiss edits are preserved.
+    const latestStore = this.deps.load()
+    const next: UpdateStore = { ...latestStore, checkedAt: now }
     if (etag) next.etag = etag
     if (error) {
       next.error = error
-      next.failures = (s.failures ?? 0) + 1
+      next.failures = (latestStore.failures ?? 0) + 1
     } else {
       delete next.error
       delete next.failures
     }
-    if (latest && latest !== s.latest) {
+    if (latest && latest !== latestStore.latest) {
       next.latest = latest
       next.latestSeenAt = now
       delete next.notes
@@ -226,25 +242,50 @@ export class Updater {
 
   /** "Update now", or the automatic update. Returns at once; the update runs on. */
   async start(by: 'user' | 'auto'): Promise<UpdateState> {
-    const s = this.deps.load()
-    if (s.pending) return this.state()
-    const install = this.install ?? (await this.refreshInstall())
-    if (!updatable(install.kind) || !install.pluginKey) {
-      this.change({ ...s, run: { phase: 'failed', from: this.deps.version, at: this.deps.now(), message: 'This copy of OAH cannot be updated from the panel.' } })
+    if (this.starting || this.deps.load().pending) return this.state()
+    this.starting = true
+    try {
+      const install = this.install ?? (await this.refreshInstall())
+      const s = this.deps.load()
+      if (s.pending) return this.state()
+      if (!updatable(install.kind) || !install.pluginKey) {
+        this.change({ ...s, run: { phase: 'failed', from: this.deps.version, at: this.deps.now(), message: 'This copy of OAH cannot be updated from the panel.' } })
+        return this.state()
+      }
+      const to = install.kind === 'folder' && install.reference ? this.deps.folderVersion(install.reference) ?? s.latest : s.latest
+      const pending = { from: this.deps.version, ...(to ? { to } : {}), startedAt: this.deps.now(), by }
+      this.change({ ...s, pending, run: { phase: 'running', from: this.deps.version, ...(to ? { to } : {}), at: this.deps.now() } })
+      void this.runUpdate(install, by).catch((err) => this.deps.log(`update failed: ${String((err as Error)?.message ?? err)}`))
       return this.state()
+    } finally {
+      this.starting = false
     }
-    const to = install.kind === 'folder' && install.reference ? this.deps.folderVersion(install.reference) ?? s.latest : s.latest
-    const pending = { from: this.deps.version, ...(to ? { to } : {}), startedAt: this.deps.now(), by }
-    this.change({ ...s, pending, run: { phase: 'running', from: this.deps.version, ...(to ? { to } : {}), at: this.deps.now() } })
-    void this.runUpdate(install, by).catch((err) => this.deps.log(`update failed: ${String((err as Error)?.message ?? err)}`))
-    return this.state()
   }
 
   private async runUpdate(install: InstallInfo, by: 'user' | 'auto'): Promise<void> {
     const cli = this.deps.orcaCli()
     const key = install.pluginKey!
     this.deps.log(`update: orca plugin update ${key} (${by})`)
-    const res = await this.deps.exec(cli, ['plugin', 'update', key, '--json'], 300_000)
+    let res: { code: number; stdout: string; stderr: string }
+    try {
+      res = await this.deps.exec(cli, ['plugin', 'update', key, '--json'], 300_000)
+    } catch (err) {
+      const s = this.deps.load()
+      const from = this.deps.version
+      const to = s.pending?.to
+      const at = this.deps.now()
+      const detail = String((err as Error)?.message ?? err)
+      const attempts = by === 'auto' && s.latest ? { version: s.latest, count: (s.attempts?.version === s.latest ? s.attempts.count : 0) + 1, lastAt: at } : s.attempts
+      const next: UpdateStore = {
+        ...s,
+        ...(attempts ? { attempts } : {}),
+        run: { phase: 'failed', from, ...(to ? { to } : {}), at, message: detail },
+        log: withLog(s.log, { at, from, by, result: 'failed', ...(to ? { to } : {}), detail })
+      }
+      delete next.pending
+      this.change(next)
+      throw err
+    }
     const output = `${res.stdout}\n${res.stderr}`
     const s = this.deps.load()
     const from = this.deps.version
@@ -285,7 +326,20 @@ export class Updater {
     // Installed. Orca normally starts the new worker, which replaces this daemon; if it has not
     // after a while, ask it to.
     this.deps.log(`update: installed ${installed ?? to ?? '?'}; waiting for the plugin to restart`)
-    await (this.deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))))(15_000)
+    if (this.deps.sleep) {
+      await this.deps.sleep(15_000)
+    } else {
+      await new Promise<void>((resolve) => {
+        if (this.stopped) return resolve()
+        this.cancelRestart = resolve
+        this.restartTimer = setTimeout(() => {
+          this.restartTimer = null
+          this.cancelRestart = null
+          resolve()
+        }, 15_000)
+      })
+    }
+    if (this.stopped) return
     await this.deps.exec(cli, ['plugin', 'restart', key, '--json'], 30_000).catch(() => undefined)
   }
 

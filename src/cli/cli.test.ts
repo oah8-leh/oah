@@ -10,10 +10,12 @@ import { VERSION } from '../core/version.ts'
 import { OahDaemon } from '../daemon/server.ts'
 import { OahClient } from './client.ts'
 import { runCli } from './commands.ts'
+import { formatStatus } from './format.ts'
 
 function setupDaemon() {
   const dir = mkdtempSync(join(tmpdir(), 'oah-cli-'))
   const selected: string[] = []
+  let orcaOrder = ['a1', 'a2']
   const host: HostLike = {
     async call(method: string) {
       if (method === 'agents.list') return { agents: [] }
@@ -38,12 +40,17 @@ function setupDaemon() {
     async select(provider, accountId) {
       selected.push(`${provider}:${accountId}`)
     },
+    // Orca's own order, which `oah order` writes and OAH reads.
+    async orcaAccountOrder() {
+      return { claude: orcaOrder.map((id) => `claude:${id}`) }
+    },
     async orcaMoveInOrder(provider, accountId, by) {
-      const order = ['a1', 'a2']
+      const order = [...orcaOrder]
       const at = order.indexOf(accountId)
       if (at + by < 0 || at + by >= order.length) return null
       ;[order[at], order[at + by]] = [order[at + by]!, order[at]!]
       selected.push(`order ${provider} ${order.join(',')}`)
+      orcaOrder = order
       return order
     },
     async closeTerminal() {},
@@ -118,7 +125,10 @@ test('oah CLI: help, version, status, --json, pause/resume, service, config', as
     assert.equal(ordered.code, 0, ordered.stderr)
     assert.deepEqual(JSON.parse(ordered.stdout).order, ['claude:a2', 'claude:a1'])
     assert.ok(selected.includes('order claude a2,a1'))
-    const atTop = await runCli(['order', 'up', 'work'], client, { autoStart: false })
+    // Shown at once, not at the next tick.
+    const reordered = await runCli(['status', '--json'], client, { autoStart: false })
+    assert.deepEqual(JSON.parse(reordered.stdout).order?.claude, ['claude:a2', 'claude:a1'])
+    const atTop = await runCli(['order', 'up', 'personal'], client, { autoStart: false })
     assert.ok(atTop.code !== 0)
     assert.match(atTop.stderr, /already first in Orca's account order/)
 
@@ -191,6 +201,50 @@ test('legacy hold commands direct users to Orca Pause', async () => {
       assert.ok(result.code !== 0)
       assert.match(result.stderr, /Pause.*Orca/i)
     }
+  } finally {
+    await daemon.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('status: an account used up by its reading alone reads "drained", not "ready"', () => {
+  const seat = (id: string, session: number, weekly: number) => ({
+    key: `claude:${id}`,
+    provider: 'claude',
+    accountId: id,
+    label: id,
+    active: false,
+    usage: { known: true, session: { usedPercent: session }, weekly: { usedPercent: weekly } }
+  })
+  const snap = { seats: [seat('full', 10, 100), seat('nearly', 85, 20), seat('roomy', 10, 20)], waiting: [] } as unknown as Parameters<typeof formatStatus>[0]
+  const out = formatStatus(snap, '0.0.0', 0)
+  assert.match(out, /full {2}drained/)
+  assert.match(out, /nearly {2}low/)
+  assert.match(out, /roomy {2}ready/)
+})
+
+test('CLI flag validation: rejects unknown flags, missing values, invalid --limit, and missing import files', async () => {
+  const { dir, daemon, client } = setupDaemon()
+  try {
+    await daemon.start()
+    const unknown = await runCli(['status', '--bogus'], client, { autoStart: false })
+    assert.equal(unknown.code, 1)
+    assert.match(unknown.stderr, /Unknown flag/)
+
+    const missingVal = await runCli(['history', '--limit', '--json'], client, { autoStart: false })
+    assert.equal(missingVal.code, 1)
+    assert.equal(JSON.parse(missingVal.stdout).ok, false)
+
+    const badLimit = await runCli(['history', '--limit=abc'], client, { autoStart: false })
+    assert.equal(badLimit.code, 1)
+    assert.match(badLimit.stderr, /Invalid --limit/)
+
+    const inlineLimit = await runCli(['history', '--limit=5', '--json'], client, { autoStart: false })
+    assert.equal(inlineLimit.code, 0)
+
+    const missingFile = await runCli(['sync', 'import', '/nonexistent/oah-config.json'], client, { autoStart: false })
+    assert.equal(missingFile.code, 1)
+    assert.match(missingFile.stderr, /File not found/)
   } finally {
     await daemon.stop()
     rmSync(dir, { recursive: true, force: true })

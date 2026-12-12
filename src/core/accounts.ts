@@ -77,7 +77,7 @@ const lower = (s: unknown) => (typeof s === 'string' ? s.toLowerCase() : undefin
 /** A name to show, when it is one: text, not empty. */
 const name = (s: unknown) => (typeof s === 'string' && s.trim() ? s : undefined)
 /** A block of the answer, when it is one (`{}` otherwise, which lists no accounts). */
-const block_ = (v: unknown): Json => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : {})
+const asRecord = (v: unknown): Json => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : {})
 /** The accounts of a block that can be named and selected: rows with an id. Anything else (a
  *  broken row) is left out rather than become an account nobody can switch to. */
 const rows = (v: unknown): Json[] => (Array.isArray(v) ? v.filter((a) => a && typeof a === 'object' && typeof a.id === 'string' && a.id !== '') : [])
@@ -97,11 +97,11 @@ export function parseAccounts(result: Json): AccountView {
   if (!answered) throw new Error('the answer lists no service')
   const seats: Seat[] = []
   const active: Partial<Record<Provider, string>> = {}
-  const rl: Json = block_(result.rateLimits)
+  const rl: Json = asRecord(result.rateLimits)
 
   // Claude and Codex: managed accounts plus the provider's own (system) login.
   for (const provider of ['claude', 'codex'] as const) {
-    const block: Json = block_(result[provider])
+    const block: Json = asRecord(result[provider])
     const accounts: Json[] = rows(block.accounts)
     const activeId: string | null = idOf(block.activeAccountId)
     const inactive = provider === 'claude' ? rl.inactiveClaudeAccounts : rl.inactiveCodexAccounts
@@ -166,7 +166,7 @@ export function parseAccounts(result: Json): AccountView {
   // Antigravity: managed accounts, plus the host's own login when no managed account is selected.
   // Orca reports that login as `currentAccount` (often without an email) and polls its usage.
   {
-    const block: Json = block_(result.antigravity)
+    const block: Json = asRecord(result.antigravity)
     const accounts: Json[] = rows(block.accounts)
     const activeId: string | null = idOf(block.selectedAccountId) ?? idOf(block.activeAccountId)
     for (const a of accounts) {
@@ -202,6 +202,14 @@ export function parseAccounts(result: Json): AccountView {
         usage: usageFrom(rl.antigravity)
       })
       active.antigravity = 'antigravity:system'
+    } else if (activeId === null && hostLogin && duplicate && currentEmail) {
+      const idx = accounts.findIndex((a) => lower(a.email) === currentEmail)
+      const match = idx >= 0 ? seats.find((s) => s.key === `antigravity:${accounts[idx]!.id}`) : undefined
+      if (match) {
+        match.active = true
+        if (match.usage.reason !== 'sign-in') match.usage = usageFrom(rl.antigravity)
+        active.antigravity = match.key
+      }
     }
   }
 

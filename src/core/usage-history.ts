@@ -165,8 +165,13 @@ export function addSample(history: UsageSamples, seat: Pick<Seat, 'key' | 'usage
   const changed = !prev || WINDOWS.some((win) => valueOf(prev, win) !== valueOf(sample, win))
   if (prev && !changed && sample.t - prev.t < SAMPLE_EVERY_MS) return last !== prev
   const beforePrev = entry.recent[entry.recent.length - 2]
-  if (prev && beforePrev && sample.t - beforePrev.t < MIN_SPACING_MS) entry.recent[entry.recent.length - 1] = sample
-  else entry.recent.push(sample)
+  if (prev && beforePrev && sample.t - beforePrev.t < MIN_SPACING_MS) {
+    const mergedSample: Sample = {
+      ...sample,
+      ...(sample.m === null && prev.m !== null ? { m: prev.m, mReset: prev.mReset, ...(prev.mName ? { mName: prev.mName } : {}) } : {})
+    }
+    entry.recent[entry.recent.length - 1] = mergedSample
+  } else entry.recent.push(sample)
   if (entry.recent.length > RECENT_CAP) entry.recent = entry.recent.slice(-RECENT_CAP)
   if (sample.w !== null) {
     const daily: DailySample = { day: Math.floor(sample.t / 86_400_000), t: sample.t, w: sample.w, wReset: sample.wReset }
@@ -241,13 +246,14 @@ export function sampledModel(samples: readonly Sample[]): string | undefined {
  */
 export function runwayOf(samples: readonly Sample[], now: number, scale = 1, windows: readonly WindowName[] = WINDOWS): { ms: number; win: WindowName } | null {
   const latest = samples[samples.length - 1]
-  if (!latest || now - latest.t > RUNWAY_MAX_AGE_MS) return null
+  if (!latest || latest.t > now || now - latest.t > RUNWAY_MAX_AGE_MS) return null
+  const safeScale = Number.isFinite(scale) ? Math.max(1, scale) : 1
   let best: { ms: number; win: WindowName } | null = null
   for (const win of windows) {
     const used = valueOf(latest, win)
     const rate = rateOf(samples, win, now)
     if (used === null || rate === null) continue
-    const emptyAt = latest.t + (Math.max(0, 100 - used) / (rate * Math.max(1, scale))) * MIN
+    const emptyAt = latest.t + (Math.max(0, 100 - used) / (rate * safeScale)) * MIN
     const reset = resetOf(latest, win)
     // A reset that has passed since the reading started a new window: the old pace is not its pace.
     if (reset !== null && (reset <= emptyAt || reset <= now)) continue
@@ -268,6 +274,7 @@ export function runwayMs(samples: readonly Sample[], now: number): number | null
  * levels of the current week. `null` without two of them at least 12 hours apart.
  */
 export function weeklyPace(daily: readonly DailySample[], weeklyReset: number | null): number | null {
+  if (weeklyReset === null) return null
   const week = daily.filter((d) => sameReset(d.wReset, weeklyReset))
   const first = week[0]
   const last = week[week.length - 1]

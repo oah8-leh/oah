@@ -5,6 +5,12 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { heldOutList } from '../core/selector.ts'
 import { ALL_SETTINGS, checked, settingValues, type SettingValues } from '../core/settings.ts'
+import {
+  DEFAULT_OPENCODE_CONTINUE_PROMPT,
+  parseListSetting,
+  parseWorkspaceOverrides,
+  type OpenCodeRecoveryState
+} from '../core/opencode-recovery.ts'
 import { DATA_DIR, LIVE_DIR } from '../core/statusline.ts'
 import { DEFAULT_CONFIG, PROVIDERS, type Config, type RotatorState } from '../core/types.ts'
 import type { UsageCache } from '../core/usage-cache.ts'
@@ -109,7 +115,16 @@ export function configFromStored(s: Record<string, unknown>): Config {
     quotaLinks: Array.isArray(s.quotaLinks) ? s.quotaLinks.filter((key): key is string => typeof key === 'string') : [],
     services: Object.fromEntries(
       PROVIDERS.map((p) => [p, typeof s[`service_${p}`] === 'boolean' ? s[`service_${p}`] : d.services[p]])
-    ) as Config['services']
+    ) as Config['services'],
+    opencodeRecovery: {
+      allDetected: v.opencode_all_detected === true,
+      selectedModels: parseListSetting(str('opencode_selected_models')),
+      excludedModels: parseListSetting(str('opencode_excluded_models')),
+      customLocalProviders: parseListSetting(str('opencode_custom_local_providers')),
+      workspaceOverrides: parseWorkspaceOverrides(str('opencode_workspace_overrides')),
+      maxRetries: num('opencode_max_retries'),
+      continuePrompt: str('opencode_continue_prompt').trim() || DEFAULT_OPENCODE_CONTINUE_PROMPT
+    }
   }
 }
 
@@ -120,6 +135,7 @@ export class FileStore {
   readonly usagePath: string
   readonly samplesPath: string
   readonly updatePath: string
+  readonly opencodeStatePath: string
   readonly liveDir: string
   /** Legacy/shared statusline live directory (`~/.orca/account-rotator/live`) written by `claude-statusline.sh`. */
   readonly fallbackLiveDir: string | null
@@ -132,6 +148,7 @@ export class FileStore {
     this.usagePath = join(home, 'usage.json')
     this.samplesPath = join(home, 'samples.json')
     this.updatePath = join(home, 'update.json')
+    this.opencodeStatePath = join(home, 'opencode-recovery.json')
     this.liveDir = join(home, 'live')
     const defaultHome = join(homedir(), '.orca', 'oah')
     this.fallbackLiveDir = fallbackLiveDir !== undefined ? fallbackLiveDir : home === defaultHome ? join(homedir(), DATA_DIR, LIVE_DIR) : null
@@ -151,6 +168,11 @@ export class FileStore {
       if (!existsSync(filePath)) return null
       return JSON.parse(readFileSync(filePath, 'utf8')) as T
     } catch {
+      try {
+        if (existsSync(filePath)) renameSync(filePath, `${filePath}.corrupt.${Date.now()}`)
+      } catch {
+        // Best-effort preservation of corrupt JSON.
+      }
       return null
     }
   }
@@ -159,13 +181,22 @@ export class FileStore {
     this.ensureDir()
     mkdirSync(dirname(filePath), { recursive: true, mode: DIR_MODE })
     const tmp = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`
-    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: FILE_MODE, encoding: 'utf8' })
     try {
-      chmodSync(tmp, FILE_MODE)
-    } catch {
-      // Best-effort permission lock.
+      writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: FILE_MODE, encoding: 'utf8' })
+      try {
+        chmodSync(tmp, FILE_MODE)
+      } catch {
+        // Best-effort permission lock.
+      }
+      renameSync(tmp, filePath)
+    } catch (err) {
+      try {
+        if (existsSync(tmp)) unlinkSync(tmp)
+      } catch {
+        // Ignore cleanup failure.
+      }
+      throw err
     }
-    renameSync(tmp, filePath)
   }
 
   loadRawConfig(): Record<string, unknown> {
@@ -204,8 +235,8 @@ export class FileStore {
       }
       raw[key] = normalized
     }
-    this.rawConfig = raw
     this.writeJson(this.configPath, raw)
+    this.rawConfig = raw
     return settingValues(raw)
   }
 
@@ -218,8 +249,8 @@ export class FileStore {
         : {}
     existing[server] = chain
     raw.serverChains = existing
-    this.rawConfig = raw
     this.writeJson(this.configPath, raw)
+    this.rawConfig = raw
   }
 
   /** Enables or pauses automatic hand-offs for a specific paired remote server. */
@@ -232,8 +263,8 @@ export class FileStore {
     if (disabled) next.push(server)
     next.sort()
     raw.disabledServers = next
-    this.rawConfig = raw
     this.writeJson(this.configPath, raw)
+    this.rawConfig = raw
     return next
   }
 
@@ -253,6 +284,14 @@ export class FileStore {
 
   saveState(state: RotatorState): void {
     this.writeJson(this.statePath, state)
+  }
+
+  loadOpenCodeState(): OpenCodeRecoveryState | null {
+    return this.readJson<OpenCodeRecoveryState>(this.opencodeStatePath)
+  }
+
+  saveOpenCodeState(state: OpenCodeRecoveryState): void {
+    this.writeJson(this.opencodeStatePath, state)
   }
 
   loadUsage(): unknown {
@@ -303,8 +342,8 @@ export class FileStore {
     const pins = this.getPins()
     pins[target] = seatKey
     raw.pins = pins
-    this.rawConfig = raw
     this.writeJson(this.configPath, raw)
+    this.rawConfig = raw
     return pins
   }
 
@@ -313,8 +352,8 @@ export class FileStore {
     const pins = this.getPins()
     delete pins[target]
     raw.pins = pins
-    this.rawConfig = raw
     this.writeJson(this.configPath, raw)
+    this.rawConfig = raw
     return pins
   }
 
@@ -330,8 +369,8 @@ export class FileStore {
     const keys = this.getHeldOut().filter((key) => key !== seatKey)
     if (held) keys.push(seatKey)
     raw.heldOut = keys.sort()
-    this.rawConfig = raw
     this.writeJson(this.configPath, raw)
+    this.rawConfig = raw
     return [...keys]
   }
 
@@ -344,28 +383,67 @@ export class FileStore {
 
   importConfig(payload: Record<string, unknown>): Record<string, unknown> {
     const incoming = (payload.settings && typeof payload.settings === 'object' ? payload.settings : payload) as Record<string, unknown>
+    const raw = this.loadRawConfig()
+    let changed = false
     for (const [k, v] of Object.entries(incoming)) {
+      if (k === 'orca_cli_path') continue
       if (k === 'pins' && v && typeof v === 'object' && !Array.isArray(v)) {
-        const raw = this.loadRawConfig()
         raw.pins = { ...(v as Record<string, string>) }
-        this.rawConfig = raw
-        this.writeJson(this.configPath, raw)
+        changed = true
         continue
       }
       if (k === 'heldOut' && Array.isArray(v)) {
-        const raw = this.loadRawConfig()
         raw.heldOut = heldOutList(v).sort()
-        this.rawConfig = raw
-        this.writeJson(this.configPath, raw)
+        changed = true
         continue
       }
-      try {
-        this.setSetting(k, v)
-      } catch {
-        // Ignore unknown/deprecated keys on import.
+      if (k === 'disabledServers' && Array.isArray(v)) {
+        raw.disabledServers = [...new Set(v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim()))].sort()
+        changed = true
+        continue
+      }
+      if (k === 'serverChains' && v && typeof v === 'object' && !Array.isArray(v)) {
+        const clean: Record<string, string> = {}
+        for (const [srv, chain] of Object.entries(v as Record<string, unknown>)) {
+          if (typeof chain === 'string') clean[srv] = chain
+        }
+        raw.serverChains = clean
+        changed = true
+        continue
+      }
+      if (k === 'quotaLinks' && Array.isArray(v)) {
+        raw.quotaLinks = [...new Set(v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0))]
+        changed = true
+        continue
+      }
+      if (k.startsWith('service_')) {
+        const provider = k.slice('service_'.length)
+        if ((PROVIDERS as readonly string[]).includes(provider) && typeof v === 'boolean') {
+          raw[k] = v
+          changed = true
+        }
+        continue
+      }
+      if (k === 'chain') {
+        if (typeof v === 'string') {
+          raw[k] = v
+          changed = true
+        }
+        continue
+      }
+      const spec = ALL_SETTINGS.find((s) => s.key === k)
+      if (!spec) continue
+      const normalized = checked(spec, v)
+      if (normalized !== undefined) {
+        raw[k] = normalized
+        changed = true
       }
     }
-    return this.settingValues()
+    if (changed) {
+      this.writeJson(this.configPath, raw)
+      this.rawConfig = raw
+    }
+    return settingValues(raw)
   }
 
   readLive(fileName: string): string | null {

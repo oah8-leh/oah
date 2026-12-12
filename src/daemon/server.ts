@@ -1,6 +1,7 @@
 // `oahd` daemon server: owns the `Rotator` engine, file store, periodic ticks, live-usage watcher,
 // and Unix domain socket JSON-RPC server serving `oah` CLI and the thin Orca plugin.
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, watch, writeFileSync, type FSWatcher } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, watch, writeFileSync, writeSync, type FSWatcher } from 'node:fs'
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -8,7 +9,17 @@ import { nodeCli, resolveOrcaCli, runRaw } from '../core/cli.ts'
 import { Updater, type ExecLike, type FetchLike } from './updater.ts'
 import { directQuotaUnavailable, managedProfileQuota } from './probes.ts'
 import { Rotator, type Cli, type Deps, type HostLike, type StatusEvent } from '../core/engine.ts'
-import { PROVIDER_NAME } from '../core/labels.ts'
+import { clockWords, PROVIDER_NAME } from '../core/labels.ts'
+import { directoryFromWorktreeId, nodeOpenCodeClient } from '../core/opencode-client.ts'
+import {
+  DEFAULT_OPENCODE_RECOVERY_CONFIG,
+  isOpenCodeAgent,
+  OPENCODE_ERROR_WORDS,
+  OPENCODE_STOP_WORDS,
+  OpenCodeRecoveryManager,
+  type OpenCodeClientLike,
+  type OpenCodeHistoryEvent
+} from '../core/opencode-recovery.ts'
 import { liveFileName } from '../core/live-usage.ts'
 import { findClaudeSession, parseSessionFile, readClaudeLogin, resumeCommand, sessionFileName, shareTranscript, TERMINAL_HANDLE, within } from '../core/session-lookup.ts'
 import { nodePaneJobs } from '../core/pane-jobs.ts'
@@ -26,6 +37,14 @@ function tickMs(pollIntervalSeconds: number): number {
 }
 function nextTickMs(period: number, due: number | undefined): number {
   return due === undefined ? period : Math.min(period, Math.max(1000, due + 250))
+}
+/** Whether a tick wanted at `at` replaces the one set for `setFor`. Right after a tick (`after`)
+ *  the next one is set afresh. Otherwise (an agent event, a setting) the tick only ever comes
+ *  sooner: an event that set it a full period off each time would hold it off for as long as
+ *  events came more often than that, and busy sessions do (live: ticks 46 min apart while
+ *  sessions ran, each taken for the computer having slept). */
+export function tickReplaces(after: boolean, setFor: number | null, at: number): boolean {
+  return after || setFor === null || at < setFor
 }
 
 const DAEMON_ENTRY = fileURLToPath(new URL('./main.ts', import.meta.url))
@@ -71,6 +90,10 @@ export type DaemonOptions = {
   exec?: ExecLike
   version?: string
   entryPath?: string
+  /** OpenCode v2 API client (tests inject a stub). */
+  opencode?: OpenCodeClientLike
+  /** Invoked after `stop()` completes (used by `main.ts` to remove PID file and exit). */
+  onStop?: () => void
 }
 
 /** The version in a folder install's folder, from its orca-plugin.json. */
@@ -91,6 +114,7 @@ export class OahDaemon {
   readonly sockPath: string
   readonly transport: OrcaTransport
   readonly rotator: Rotator
+  readonly opencodeRecovery: OpenCodeRecoveryManager
   readonly consoleLine: ConsoleStatusLine
   readonly updater: Updater
   private updating: Promise<void> | undefined
@@ -105,16 +129,27 @@ export class OahDaemon {
   private bridgePending = new Map<string, { socket: Socket; resolve: (v: unknown) => void; reject: (e: Error) => void }>()
   private bridgeSeq = 0
   private tickTimer: ReturnType<typeof setTimeout> | null = null
+  /** When the timer set is due to run the tick (`scheduleTick`). */
+  private tickAt: number | null = null
+  private tickInFlight = false
+  private tickAgain = false
   private liveWatchers: FSWatcher[] = []
   private liveDebounce: ReturnType<typeof setTimeout> | null = null
   private stopped = false
+  private stopPromise: Promise<void> | null = null
   private sockInode: number | null = null
   private lastAccountListError: string | null = null
   private readonly background: boolean
+  private readonly onStop?: () => void
+  readonly bridgeToken: string
+  private readonly bridgeTokenPath: string
 
   constructor(opts: DaemonOptions = {}) {
     this.store = new FileStore(opts.home)
     this.sockPath = opts.sockPath ?? socketPathFor(this.store.home)
+    this.bridgeToken = randomBytes(24).toString('hex')
+    this.bridgeTokenPath = join(this.store.home, 'oahd.bridge.token')
+    this.onStop = opts.onStop
     const rawLog = opts.log ?? (() => undefined)
     this.log = (msg: string) => {
       if (msg.startsWith('orca account list failed:')) {
@@ -197,10 +232,102 @@ export class OahDaemon {
           : block && block.activeAccountId === null ? (typeof block.systemDefaultHome === 'string' ? block.systemDefaultHome : join(homedir(), '.claude'))
           : undefined
         return { ...found, ready: shareTranscript(found, target), command: resumeCommand(found, target) }
-      }
+      },
+      opencodeRecoveryItems: () => this.opencodeRecovery?.items() ?? []
     }
 
     this.rotator = new Rotator(deps)
+
+    const formatOpenCodeWhy = (ev: OpenCodeHistoryEvent): string => {
+      const err = ev.errorCategory ? ` (${OPENCODE_ERROR_WORDS[ev.errorCategory]})` : ''
+      const surface = ev.surface === 'chat' ? 'chat' : 'terminal'
+      if (ev.outcome === 'succeeded') {
+        return `OpenCode ${surface} recovered on ${ev.toModel} after ${ev.attempt} ${ev.attempt === 1 ? 'attempt' : 'attempts'}${err}`
+      }
+      if (ev.outcome === 'model_switched') {
+        return `attempt ${ev.attempt}/${ev.maxAttempts}: switched ${ev.fromModel} → ${ev.toModel}${err}`
+      }
+      if (ev.outcome === 'retried') {
+        return `attempt ${ev.attempt}/${ev.maxAttempts}: retried ${ev.toModel}${err}`
+      }
+      const stop = ev.stopReason ? OPENCODE_STOP_WORDS[ev.stopReason] : 'stopped'
+      const retryAt = ev.retryAfterAt ? ` (retry after ${clockWords(ev.retryAfterAt, ev.at)})` : ''
+      return `OpenCode ${surface} ${stop}${err}${retryAt}`
+    }
+
+    this.opencodeRecovery = new OpenCodeRecoveryManager({
+      opencode: opts.opencode ?? nodeOpenCodeClient(),
+      orca: {
+        listTerminals: async () => (await cli.openCodeTerminals?.()) ?? [],
+        listChats: async () => {
+          const chats = (await cli.chats?.()) ?? []
+          return chats
+            .filter((c) => isOpenCodeAgent(c.agent))
+            .map((c) => ({
+              orcaSessionId: c.sessionId,
+              agent: c.agent as 'opencode' | 'opencode2',
+              state: c.state,
+              ...(c.workspaceId ? { workspaceId: c.workspaceId } : {}),
+              ...(directoryFromWorktreeId(c.workspaceId) ? { directory: directoryFromWorktreeId(c.workspaceId) } : {}),
+              ...(c.title ? { title: c.title } : {}),
+              ...(c.updatedAt !== undefined ? { updatedAt: c.updatedAt } : {}),
+              ...(c.hostId ? { hostId: c.hostId } : {})
+            }))
+        },
+        readTerminalDraft: (terminalId) => cli.draft(terminalId),
+        sendChat: cli.sendChat ? (orcaSessionId, text) => cli.sendChat!(orcaSessionId, text) : undefined,
+        focusedWorkspace: async () => {
+          const list = await host.call('workspace.list').catch(() => null)
+          const rows: any[] = Array.isArray(list?.workspaces) ? list.workspaces : Array.isArray(list) ? list : []
+          const focused = rows.find((w) => w?.active || w?.focused) ?? rows[0]
+          if (!focused) return null
+          const workspaceId = typeof focused.id === 'string' ? focused.id : typeof focused.workspaceId === 'string' ? focused.workspaceId : undefined
+          const directory =
+            typeof focused.path === 'string'
+              ? focused.path
+              : typeof focused.directory === 'string'
+                ? focused.directory
+                : directoryFromWorktreeId(workspaceId)
+          const hostId = typeof focused.hostId === 'string' ? focused.hostId : undefined
+          return { ...(workspaceId ? { workspaceId } : {}), ...(directory ? { directory } : {}), ...(hostId ? { hostId } : {}) }
+        }
+      },
+      config: () => this.store.loadConfig().opencodeRecovery ?? DEFAULT_OPENCODE_RECOVERY_CONFIG,
+      isPaused: () => this.rotator.isPaused,
+      loadState: () => this.store.loadOpenCodeState(),
+      saveState: (s) => this.store.saveOpenCodeState(s),
+      recordHistory: (ev) => {
+        const result =
+          ev.outcome === 'model_switched'
+            ? 'model'
+            : ev.outcome === 'retried'
+              ? 'retried'
+              : ev.outcome === 'succeeded'
+                ? 'resumed'
+                : 'stopped'
+        this.rotator.recordExternalHistory({
+          at: ev.at,
+          provider: 'opencode',
+          ...(ev.terminalId ? { terminalId: ev.terminalId } : {}),
+          from: ev.fromModel,
+          to: ev.toModel,
+          reason: 'opencode_recovery',
+          result,
+          why: formatOpenCodeWhy(ev)
+        })
+      },
+      notify: async (title, body) => {
+        await host.call('notifications.show', { title, body }).catch((err: Error) => {
+          this.log(`notify failed: ${err.message}`)
+        })
+      },
+      log: this.log,
+      now: this.now,
+      onChange: () => {
+        this.rotator.publishNow()
+        this.scheduleTick()
+      }
+    })
 
     const fetchImpl: FetchLike =
       opts.fetch ?? ((url, init) => (globalThis as any).fetch(url, { ...init, signal: (AbortSignal as any).timeout?.(15_000) }))
@@ -256,35 +383,117 @@ export class OahDaemon {
     }
   }
 
+  private acquireStartLock(): () => void {
+    const lockPath = join(this.store.home, 'oahd.start.lock')
+    const pidAlive = (pid: number): boolean => {
+      if (!Number.isInteger(pid) || pid <= 0) return false
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+    const tryOpen = (): number | null => {
+      try {
+        const fd = openSync(lockPath, 'wx', 0o600)
+        try {
+          writeSync(fd, `${process.pid}\n`)
+        } catch {
+          // Best-effort PID recording.
+        }
+        return fd
+      } catch (err: any) {
+        if (err?.code !== 'EEXIST') throw err
+        return null
+      }
+    }
+    let fd = tryOpen()
+    if (fd === null) {
+      try {
+        const st = statSync(lockPath)
+        const holderPid = Number.parseInt(readFileSync(lockPath, 'utf8').trim(), 10)
+        const holderDead = Number.isInteger(holderPid) && holderPid > 0 && !pidAlive(holderPid)
+        if (holderDead || Date.now() - st.mtimeMs > 15_000) {
+          unlinkSync(lockPath)
+          fd = tryOpen()
+        }
+      } catch {
+        fd = tryOpen()
+      }
+    }
+    if (fd === null) {
+      throw Object.assign(new Error(`listen EADDRINUSE: another oahd is starting for ${this.sockPath}`), { code: 'EADDRINUSE' })
+    }
+    let lockIno: number | null = null
+    try {
+      lockIno = statSync(lockPath).ino
+    } catch {
+      lockIno = null
+    }
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      try {
+        closeSync(fd!)
+      } catch {
+        // Ignore.
+      }
+      try {
+        if (lockIno === null || statSync(lockPath).ino === lockIno) unlinkSync(lockPath)
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+
   async start(): Promise<void> {
     this.store.ensureDir()
-    if (await probeLiveSocket(this.sockPath)) {
-      throw Object.assign(new Error(`listen EADDRINUSE: address already in use ${this.sockPath}`), { code: 'EADDRINUSE' })
-    }
-    this.store.removeStaleSocket(this.sockPath)
-    await this.rotator.init()
-    // An update that restarted this daemon is done (or, much later, has failed).
+    const releaseLock = this.acquireStartLock()
     try {
-      this.updater.resumeAfterRestart()
-    } catch (err) {
-      this.log(`update resume failed: ${String((err as Error)?.message ?? err)}`)
-    }
-    // On: workspaces added while the daemon was down get the status line too.
-    if (this.store.settingValues().console_statusline === true) void this.applyStatusLine(true)
+      if (await probeLiveSocket(this.sockPath)) {
+        throw Object.assign(new Error(`listen EADDRINUSE: address already in use ${this.sockPath}`), { code: 'EADDRINUSE' })
+      }
+      this.store.removeStaleSocket(this.sockPath)
+      await this.rotator.init()
+      this.opencodeRecovery.init()
+      // An update that restarted this daemon is done (or, much later, has failed).
+      try {
+        this.updater.resumeAfterRestart()
+      } catch (err) {
+        this.log(`update resume failed: ${String((err as Error)?.message ?? err)}`)
+      }
+      // On: workspaces added while the daemon was down get the status line too.
+      if (this.store.settingValues().console_statusline === true) void this.applyStatusLine(true)
 
-    await new Promise<void>((resolve, reject) => {
-      const srv = createServer((socket) => this.onConnection(socket))
-      srv.on('error', reject)
-      srv.listen(this.sockPath, () => {
-        this.server = srv
-        try {
-          this.sockInode = statSync(this.sockPath).ino
-        } catch {
-          this.sockInode = null
-        }
-        resolve()
+      await new Promise<void>((resolve, reject) => {
+        const srv = createServer((socket) => this.onConnection(socket))
+        srv.on('error', reject)
+        srv.listen(this.sockPath, () => {
+          this.server = srv
+          try {
+            chmodSync(this.sockPath, 0o600)
+          } catch {
+            // Best-effort socket permission hardening.
+          }
+          try {
+            writeFileSync(this.bridgeTokenPath, `${this.bridgeToken}\n`, { mode: 0o600, encoding: 'utf8' })
+            chmodSync(this.bridgeTokenPath, 0o600)
+          } catch {
+            // Best-effort bridge token file.
+          }
+          try {
+            this.sockInode = statSync(this.sockPath).ino
+          } catch {
+            this.sockInode = null
+          }
+          resolve()
+        })
       })
-    })
+    } finally {
+      releaseLock()
+    }
 
     if (this.background) {
       this.ensureCliShim()
@@ -323,60 +532,114 @@ export class OahDaemon {
   }
 
   async stop(): Promise<void> {
-    if (this.stopped) return
+    if (this.stopPromise) return this.stopPromise
     this.stopped = true
-    if (this.tickTimer) {
-      clearTimeout(this.tickTimer)
-      this.tickTimer = null
-    }
-    if (this.liveDebounce) {
-      clearTimeout(this.liveDebounce)
-      this.liveDebounce = null
-    }
-    for (const w of this.liveWatchers) {
-      try {
-        w.close()
-      } catch {
-        // Ignore watcher close errors.
+    this.stopPromise = (async () => {
+      this.updater.stop()
+      if (this.tickTimer) {
+        clearTimeout(this.tickTimer)
+        this.tickTimer = null
       }
-    }
-    this.liveWatchers = []
-    this.clearBridge(new Error('oahd shutting down'))
-    for (const sock of this.clients) sock.destroy()
-    this.clients.clear()
-    this.subscribers.clear()
-    this.rotator.dispose()
-    const removeSocket = this.ownsSocketFile()
-    if (this.server) {
-      await new Promise<void>((resolve) => this.server!.close(() => resolve()))
-      this.server = null
-    }
-    if (removeSocket) this.store.removeStaleSocket(this.sockPath)
+      if (this.liveDebounce) {
+        clearTimeout(this.liveDebounce)
+        this.liveDebounce = null
+      }
+      for (const w of this.liveWatchers) {
+        try {
+          w.close()
+        } catch {
+          // Ignore watcher close errors.
+        }
+      }
+      this.liveWatchers = []
+      this.clearBridge(new Error('oahd shutting down'))
+      for (const sock of this.clients) sock.destroy()
+      this.clients.clear()
+      this.subscribers.clear()
+      this.rotator.dispose()
+      const removeSocket = this.ownsSocketFile()
+      if (this.server) {
+        await new Promise<void>((resolve) => this.server!.close(() => resolve()))
+        this.server = null
+      }
+      if (removeSocket) {
+        this.store.removeStaleSocket(this.sockPath)
+        try {
+          if (existsSync(this.bridgeTokenPath) && readFileSync(this.bridgeTokenPath, 'utf8').trim() === this.bridgeToken) {
+            unlinkSync(this.bridgeTokenPath)
+          }
+        } catch {
+          // Ignore.
+        }
+      }
+    })()
+    return this.stopPromise
   }
 
-  private scheduleTick(): void {
+  private scheduleTick(after = false): void {
     if (this.stopped || !this.background) return
-    if (this.tickTimer) clearTimeout(this.tickTimer)
+    if (this.tickInFlight && !after) {
+      this.tickAgain = true
+      return
+    }
     const period = tickMs(this.store.loadConfig().pollIntervalSeconds)
-    const delay = nextTickMs(period, this.rotator.countdownDueIn())
-    this.tickTimer = setTimeout(() => void this.runTick(), delay)
+    const rotatorDue = this.rotator.countdownDueIn()
+    const opencodeDue = this.opencodeRecovery.nextDueIn(this.now())
+    const due =
+      rotatorDue === undefined
+        ? opencodeDue
+        : opencodeDue === undefined
+          ? rotatorDue
+          : Math.min(rotatorDue, opencodeDue)
+    const delay = nextTickMs(period, due)
+    const now = this.now()
+    // (A timer that fired is a tick running: it sets the next one when it ends.)
+    if (!tickReplaces(after, this.tickTimer ? this.tickAt : null, now + delay)) return
+    if (this.tickTimer) clearTimeout(this.tickTimer)
+    this.tickAt = now + delay
+    this.tickTimer = setTimeout(() => {
+      this.tickTimer = null
+      this.tickAt = null
+      void this.runTick()
+    }, delay)
   }
 
   private async runTick(): Promise<void> {
     if (this.stopped) return
+    if (this.tickInFlight) {
+      this.tickAgain = true
+      return
+    }
+    this.tickInFlight = true
+    this.tickAgain = false
     if (this.server && !this.ownsSocketFile()) {
+      this.tickInFlight = false
       this.log('socket replaced on disk; shutting down orphaned oahd')
       await this.stop()
       return
     }
     try {
       await this.rotator.tick()
+      await this.opencodeRecovery.tick().catch((err) => this.log(`opencode recovery tick failed: ${String((err as Error)?.message ?? err)}`))
       if (!this.rotator.snapshot().error) this.lastAccountListError = null
       this.tickUpdater()
     } catch (err) {
       this.log(`tick failed: ${String((err as Error)?.message ?? err)}`)
     } finally {
-      this.scheduleTick()
+      const again = this.tickAgain
+      this.tickInFlight = false
+      this.tickAgain = false
+      if (again && !this.stopped && this.background) {
+        if (this.tickTimer) clearTimeout(this.tickTimer)
+        this.tickAt = this.now()
+        this.tickTimer = setTimeout(() => {
+          this.tickTimer = null
+          this.tickAt = null
+          void this.runTick()
+        }, 0)
+      } else {
+        this.scheduleTick(true)
+      }
     }
   }
 
@@ -448,7 +711,13 @@ export class OahDaemon {
           reject(e)
         }
       })
-      sock.write(encodeMessage({ type: 'req', id, method: 'host.call', params: { method, params } }))
+      try {
+        sock.write(encodeMessage({ type: 'req', id, method: 'host.call', params: { method, params } }))
+      } catch (err) {
+        this.bridgePending.delete(id)
+        clearTimeout(timer)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
     })
   }
 
@@ -456,25 +725,33 @@ export class OahDaemon {
     this.clients.add(socket)
     socket.setEncoding('utf8')
 
-    const parse = createLineParser((msg: WireMessage) => {
-      if (msg.type === 'res') {
-        const pending = this.bridgePending.get(msg.id)
-        if (!pending) return
-        this.bridgePending.delete(msg.id)
-        if (msg.ok) pending.resolve(msg.result)
-        else pending.reject(new Error(msg.error.message))
-        return
+    const parse = createLineParser(
+      (msg: WireMessage) => {
+        if (msg.type === 'res') {
+          const pending = this.bridgePending.get(msg.id)
+          if (!pending || pending.socket !== socket) return
+          this.bridgePending.delete(msg.id)
+          if (msg.ok) pending.resolve(msg.result)
+          else pending.reject(new Error(msg.error?.message || 'Bridge call failed'))
+          return
+        }
+        if (msg.type === 'req') {
+          void this.handleRequest(socket, msg)
+        }
+      },
+      {
+        onOverflow: () => {
+          this.log('IPC client exceeded buffer limit; closing socket')
+          socket.destroy()
+        }
       }
-      if (msg.type === 'req') {
-        void this.handleRequest(socket, msg)
-      }
-    })
+    )
 
     socket.on('data', (chunk) => parse(chunk.toString('utf8')))
     socket.on('close', () => {
       this.clients.delete(socket)
       this.subscribers.delete(socket)
-      this.bridgeSockets = this.bridgeSockets.filter((s) => s !== socket && !(s as any).destroyed)
+      this.bridgeSockets = this.bridgeSockets.filter((s) => s !== socket && !s.destroyed)
       this.rejectBridgeCalls(socket, new Error('Orca plugin bridge disconnected'))
       if (this.bridgeSocket === socket) {
         const fallback = this.bridgeSockets.at(-1) ?? null
@@ -521,11 +798,22 @@ export class OahDaemon {
           entryPath: DAEMON_ENTRY
         }
       case 'subscribe':
-        if (socket) this.subscribers.add(socket)
+        if (socket) {
+          this.subscribers.add(socket)
+          try {
+            socket.write(encodeMessage({ type: 'event', event: 'snapshot', data: this.rotator.snapshot() }))
+            socket.write(encodeMessage({ type: 'event', event: 'settings', data: this.store.settingValues() }))
+          } catch {
+            this.subscribers.delete(socket)
+          }
+        }
         return { ok: true, version: VERSION }
       case 'bridge.register':
         if (socket) {
-          this.bridgeSockets = [...this.bridgeSockets.filter((s) => s !== socket && !(s as any).destroyed), socket]
+          if (typeof p.token !== 'string' || p.token !== this.bridgeToken) {
+            throw new Error('Invalid bridge token')
+          }
+          this.bridgeSockets = [...this.bridgeSockets.filter((s) => s !== socket && !s.destroyed), socket]
           this.bridgeSocket = socket
           this.transport.setBridge((m, params) => this.callBridge(m, params))
           this.log('Orca plugin bridge connected')
@@ -542,6 +830,7 @@ export class OahDaemon {
         if (typeof p.paused !== 'boolean') throw new Error('paused (boolean) is required')
         this.rotator.notePresence()
         await this.rotator.setPaused(p.paused)
+        if (!p.paused) this.scheduleTick()
         return { paused: p.paused }
       }
       case 'setServerPaused': {
@@ -561,6 +850,7 @@ export class OahDaemon {
         this.rotator.notePresence()
         this.store.setSetting(`service_${provider}`, p.enabled)
         await this.rotator.refreshServices()
+        if (p.enabled) this.scheduleTick()
         return { services: this.rotator.services }
       }
       case 'settings': {
@@ -622,43 +912,43 @@ export class OahDaemon {
         return { message }
       }
       case 'handoffNow': {
-        if (typeof p.terminalId !== 'string') throw new Error('terminalId is required')
+        if (typeof p.terminalId !== 'string' || !p.terminalId || p.terminalId.startsWith('-')) throw new Error('terminalId is required')
         this.rotator.notePresence()
         const message = await this.rotator.handoffNow(p.terminalId)
         return message ? { ok: true, message } : { ok: true }
       }
       case 'keepTextHandoff': {
-        if (typeof p.terminalId !== 'string' || typeof p.acceptDraft !== 'string') throw new Error('terminalId and acceptDraft are required')
+        if (typeof p.terminalId !== 'string' || !p.terminalId || p.terminalId.startsWith('-') || typeof p.acceptDraft !== 'string') throw new Error('terminalId and acceptDraft are required')
         this.rotator.notePresence()
         const message = await this.rotator.handoffNow(p.terminalId, p.acceptDraft)
         return message ? { ok: true, message } : { ok: true }
       }
       case 'dismissLow': {
-        if (typeof p.terminalId !== 'string') throw new Error('terminalId is required')
+        if (typeof p.terminalId !== 'string' || !p.terminalId || p.terminalId.startsWith('-')) throw new Error('terminalId is required')
         this.rotator.notePresence()
         this.rotator.dismissLow(p.terminalId)
         return { ok: true }
       }
       case 'waitHere': {
-        if (typeof p.terminalId !== 'string') throw new Error('terminalId is required')
+        if (typeof p.terminalId !== 'string' || !p.terminalId || p.terminalId.startsWith('-')) throw new Error('terminalId is required')
         this.rotator.notePresence()
         return { ok: true, message: await this.rotator.waitHere(p.terminalId) }
       }
       case 'moveBack': {
-        if (typeof p.terminalId !== 'string') throw new Error('terminalId is required')
+        if (typeof p.terminalId !== 'string' || !p.terminalId || p.terminalId.startsWith('-')) throw new Error('terminalId is required')
         this.rotator.notePresence()
         const res = await this.rotator.moveBack(p.terminalId)
         if (res.moved) this.rotator.publishNow()
         return res
       }
       case 'declineHandoff': {
-        if (typeof p.terminalId !== 'string') throw new Error('terminalId is required')
+        if (typeof p.terminalId !== 'string' || !p.terminalId || p.terminalId.startsWith('-')) throw new Error('terminalId is required')
         this.rotator.notePresence()
         await this.rotator.declineHandoff(p.terminalId)
         return { ok: true }
       }
       case 'cancelWaiting': {
-        if (typeof p.terminalId !== 'string') throw new Error('terminalId is required')
+        if (typeof p.terminalId !== 'string' || !p.terminalId || p.terminalId.startsWith('-')) throw new Error('terminalId is required')
         this.rotator.notePresence()
         await this.rotator.cancelWaiting(p.terminalId)
         return { ok: true }
@@ -684,6 +974,9 @@ export class OahDaemon {
       }
       case 'event.status': {
         await this.rotator.onAgentStatus(p as StatusEvent)
+        if ((p as StatusEvent)?.state !== 'working') {
+          await this.opencodeRecovery.tick().catch((err) => this.log(`opencode recovery status tick failed: ${String((err as Error)?.message ?? err)}`))
+        }
         this.scheduleTick()
         return { ok: true }
       }
@@ -711,13 +1004,15 @@ export class OahDaemon {
         return { ok: true }
       }
       case 'event.stopFailure': {
-        return this.rotator.onStopFailure({
+        const result = await this.rotator.onStopFailure({
           sessionId: typeof p.sessionId === 'string' ? p.sessionId : undefined,
           terminalId: typeof p.terminalId === 'string' ? p.terminalId : undefined,
           workspaceId: typeof p.workspaceId === 'string' ? p.workspaceId : undefined,
           cwd: typeof p.cwd === 'string' ? p.cwd : undefined,
           error: typeof p.error === 'string' ? p.error : undefined
         })
+        this.scheduleTick()
+        return result
       }
       case 'active': {
         const targetServer = typeof p.server === 'string' ? p.server : undefined
@@ -767,6 +1062,7 @@ export class OahDaemon {
         await this.rotator.refreshServices()
         this.rotator.publishNow()
         this.broadcast('settings', values)
+        this.scheduleTick()
         return { ok: true, settings: values }
       }
       case 'update': {
@@ -788,6 +1084,24 @@ export class OahDaemon {
             return this.updater.state()
         }
       }
+      case 'opencode.catalog': {
+        const workspace =
+          typeof p.workspaceId === 'string' || typeof p.directory === 'string'
+            ? {
+                ...(typeof p.workspaceId === 'string' ? { workspaceId: p.workspaceId } : {}),
+                ...(typeof p.directory === 'string' ? { directory: p.directory } : {})
+              }
+            : undefined
+        return this.opencodeRecovery.discoverCatalog(workspace)
+      }
+      case 'opencode.retry': {
+        if (typeof p.sessionId !== 'string' || !p.sessionId.trim()) throw new Error('sessionId is required')
+        this.rotator.notePresence()
+        const res = await this.opencodeRecovery.retryNow(p.sessionId.trim())
+        this.rotator.publishNow()
+        this.scheduleTick()
+        return res
+      }
       case 'debug': {
         return {
           version: VERSION,
@@ -799,7 +1113,9 @@ export class OahDaemon {
         }
       }
       case 'shutdown': {
-        setTimeout(() => void this.stop(), 10)
+        setTimeout(() => {
+          void this.stop().then(() => this.onStop?.())
+        }, 10)
         return { ok: true }
       }
       default:

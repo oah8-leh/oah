@@ -37,6 +37,16 @@ export const CLAUDE_AUTO_CONTINUE_LIMIT = [
   '  ⏵⏵ bypass permissions on (shift+tab to cycle)'
 ]
 
+/** Claude's compaction failure when the five-hour window is exhausted. */
+export const CLAUDE_COMPACTION_SESSION_LIMIT = [
+  '❯ /compact',
+  "  ⎿  Error during compaction: You've hit your 5-hour limit · resets 7pm (Asia/Taipei)",
+  '───────────────────────────────────────────────',
+  '❯',
+  '───────────────────────────────────────────────',
+  '  ⏵⏵ bypass permissions on (shift+tab to cycle)'
+]
+
 export const CLAUDE_SESSION_LIMIT = [
   '⏺ I updated the parser and the tests pass.',
   '',

@@ -1,10 +1,20 @@
 // Shared domain types. Plain JSON so everything here can live in orca.storage.
+import {
+  DEFAULT_OPENCODE_RECOVERY_CONFIG,
+  type OpenCodeRecoveryConfig,
+  type OpenCodeRecoveryItem
+} from './opencode-recovery.ts'
 
 export const PROVIDERS = ['claude', 'codex', 'antigravity'] as const
 export type Provider = (typeof PROVIDERS)[number]
+export type HistoryProvider = Provider | 'opencode'
 
 export function isProvider(value: unknown): value is Provider {
   return typeof value === 'string' && (PROVIDERS as readonly string[]).includes(value)
+}
+
+export function isHistoryProvider(value: unknown): value is HistoryProvider {
+  return isProvider(value) || value === 'opencode'
 }
 
 /** One usage window as Orca reports it (`rateLimits.<provider>.session|weekly`). */
@@ -160,6 +170,8 @@ export type SwapResult =
   | 'selected'
   /** A waiting session whose pane the user closed: dropped, not resumed. */
   | 'closed'
+  /** Automatic recovery stopped (e.g. retry limit, Retry-After > 2 min, or safety guard). */
+  | 'stopped'
 
 /** A chat as the panel shows it (`Snapshot.chats`). */
 export type ChatRow = { sessionId: string; provider: Provider; state: string; title?: string; updatedAt?: number }
@@ -167,10 +179,10 @@ export type ChatRow = { sessionId: string; provider: Provider; state: string; ti
 export type HistoryEntry = {
   at: number
   terminalId?: string
-  provider: Provider
+  provider: HistoryProvider
   from?: string
   to?: string
-  reason: SwapReason | 'api_error'
+  reason: SwapReason | 'api_error' | 'opencode_recovery'
   result: SwapResult
   detail?: string
   /** Why it happened, in one line a person can read ("work is over its usage threshold (used
@@ -345,6 +357,8 @@ export type Config = {
    *  (worker.ts `configReader`): `settings` = Orca could not be asked for them yet, `upgrade` = the
    *  settings of an older version are not carried over yet. The panel says so. */
   held?: Held
+  /** Resilient local-model auto-continue / model-fallback config for OpenCode sessions. */
+  opencodeRecovery?: OpenCodeRecoveryConfig
 }
 
 /** Why every service counts as off although none was turned off (`Config.held`). */
@@ -394,7 +408,8 @@ export const DEFAULT_CONFIG: Config = {
   pins: {},
   heldOut: [],
   quotaLinks: [],
-  directQuota: true
+  directQuota: true,
+  opencodeRecovery: DEFAULT_OPENCODE_RECOVERY_CONFIG
 }
 
 /** Auto (`pick: smart`) with the thresholds of Early when away, for tests. */
@@ -517,5 +532,21 @@ export type Snapshot = {
   /** SSH target when the focused project runs on a direct SSH host. Orca manages no accounts
    *  there, so the seats shown do not apply to it and its panes are never switched. */
   sshHost?: string
+  /** Active or recently stopped OpenCode local-model recoveries on this host. */
+  opencodeRecovery?: OpenCodeRecoveryItem[]
   error?: string
+}
+
+/** What the panel's console status line switch shows: the focused workspace and whether the
+ *  line is installed there (or why it cannot be). */
+export type ConsoleLineState = { installed: boolean; workspace?: string; reason?: string }
+
+/** Exhaustiveness helper for discriminated-union `switch` statements. */
+export function assertNever(x: never): never {
+  throw new Error(`Unexpected value: ${String(x)}`)
+}
+
+/** Calls `.unref()` on a Node timer handle when available (no-op in browser/DOM types). */
+export function unrefTimer(timer: unknown): void {
+  ;(timer as { unref?: () => void } | null | undefined)?.unref?.()
 }

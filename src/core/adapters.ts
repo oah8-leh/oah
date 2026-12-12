@@ -28,6 +28,8 @@ export type Adapter = {
  *  Antigravity `⚠`, …). Agent prose that merely mentions a limit has none of them. */
 const ERROR_MARK = /^\s*(?:│\s*)?(■|⚠|✗|✘|×|❌|⎿|\[?error\]?\b|error:)/i
 export const CLAUDE_LIMIT_WARNING = /^\s*⚠\s+Usage limit reached\b/i
+// Claude can fail while compacting without drawing the usual usage-limit footer warning.
+export const CLAUDE_COMPACTION_ERROR = /^\s*(?:⎿\s*)?Error during compaction:/i
 const CLAUDE_LIMIT_RESET = /^\s*⏺\s+Usage limit reset\s*·\s*Continuing automatically\s*$/i
 
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
@@ -109,7 +111,7 @@ const STATUS_ROW = '[▶·]\\s.*\\s5h\\s+[█░·]{2,}'
 const INPUT_LINE = /^\s*(?:│\s*)?(?:›|❯|>)(?:\s|$)/
 
 /** Lines that are the agent's input box or footer, never a status message. */
-export const CHROME = new RegExp(`^\\s*(›|❯|>|✻|⏵|◐|←|\\? for shortcuts|─{6,}|╭|╰|│\\s*>|${STATUS_ROW})`)
+export const CHROME = new RegExp(`^\\s*(›|❯|>|✻|⏵|⏸|◐|←|\\? for shortcuts|─{6,}|╭|╰|│\\s*>|${STATUS_ROW})`)
 
 /** How many non-empty lines from the bottom count as "the latest output". */
 export const TAIL_WINDOW = 14
@@ -129,8 +131,21 @@ export function classify(provider: Provider, lines: readonly string[], now: numb
     const line = tail[i]!
     if (provider === 'claude' && CLAUDE_LIMIT_RESET.test(line)) break
     if (adapter.prose?.test(line) || !adapter.banner.test(line)) continue
+    // Join immediate continuation lines (wrapped narrow-pane output) for explicit CLI error/result
+    // markers (`■`, `⚠`, `⎿`, etc.) so multi-clause banners like Codex's out-of-credits notice
+    // match the right rule even when wrapped across lines.
+    let matchText = line
+    if (ERROR_MARK.test(line)) {
+      const parts = [line]
+      for (let j = i + 1; j < tail.length && parts.length < 3; j++) {
+        const next = tail[j]!
+        if (adapter.prose?.test(next) || ERROR_MARK.test(next) || CLAUDE_LIMIT_RESET.test(next)) break
+        parts.push(next.trim())
+      }
+      matchText = parts.join(' ')
+    }
     for (const rule of adapter.rules) {
-      const m = line.match(rule.re)
+      const m = matchText.match(rule.re)
       if (!m) continue
       const context = tail.slice(i, i + 3).join(' ')
       const signal: Signal = {
@@ -161,19 +176,50 @@ export function classify(provider: Provider, lines: readonly string[], now: numb
   return claudeWarning ?? null
 }
 
-/** A periodic check requires the live warning below Claude's prompt. A transcript can keep
- *  showing a previous limit after the session has resumed. */
+/** True when the matched compaction error is still the latest transcript output on screen, with
+ *  at most its wrapped continuation lines and the single live bottom prompt/footer below it. */
+function isLiveClaudeCompaction(lines: readonly string[], signalLine: string): boolean {
+  const want = normalise(signalLine)
+  const at = lines.map((line) => normalise(line) === want).lastIndexOf(true)
+  if (at < 0) return false
+  let sawInput = false
+  let sawFrame = false
+  for (const raw of lines.slice(at + 1)) {
+    const line = raw.replace(/\s+$/, '')
+    if (line.trim() === '') continue
+    if (INPUT_LINE.test(line)) {
+      if (sawInput) return false
+      sawInput = true
+      sawFrame = true
+      continue
+    }
+    if (CLAUDE.prose?.test(line) || /^\s*⎿/.test(line)) return false
+    if (CHROME.test(line) || FOOTER.test(line)) {
+      if (/^\s*(?:─{3,}|╭|╰)/.test(line)) sawFrame = true
+      continue
+    }
+    if (!sawFrame && /^\s+/.test(line)) continue
+    return false
+  }
+  return true
+}
+
+/** A periodic check requires either the live warning below Claude's prompt or a compaction limit
+ *  error as the latest output before the prompt. A transcript can keep showing a previous limit
+ *  after the session has resumed or continued. */
 export function classifyClaudeScreenLimit(lines: readonly string[], now: number): Signal | null {
-  const input = lines.map((line) => INPUT_LINE.test(line)).lastIndexOf(true)
-  if (!lines.slice(input + 1).some((line) => CLAUDE_LIMIT_WARNING.test(line))) return null
   const signal = classify('claude', lines, now)
-  return signal?.kind === 'rate_limit' || signal?.kind === 'model_cap' ? signal : null
+  if (signal?.kind !== 'rate_limit' && signal?.kind !== 'model_cap') return null
+  const input = lines.map((line) => INPUT_LINE.test(line)).lastIndexOf(true)
+  if (lines.slice(input + 1).some((line) => CLAUDE_LIMIT_WARNING.test(line))) return signal
+  if (CLAUDE_COMPACTION_ERROR.test(signal.line) && isLiveClaudeCompaction(lines, signal.line)) return signal
+  return null
 }
 
 /** Input-box placeholders the CLIs show when nothing is typed. */
 const PLACEHOLDER = /^(ask (codex|claude|antigravity) (to do )?anything|try ["“]|type (a|your) (message|prompt)|what (can|should) i|send a message)/i
 /** What may follow the input box: its frame and the CLI footer, never a reply. */
-const FOOTER = new RegExp(`^\\s*(╰|─{3,}|│\\s*$|←|⏵|\\? for shortcuts|\\S[^\\n]*·|${STATUS_ROW})`)
+const FOOTER = new RegExp(`^\\s*(╰|─{3,}|│\\s*$|←|⏵|⏸|\\? for shortcuts|\\S[^\\n]*·|${STATUS_ROW})`)
 
 /**
  * Unsent text in the agent's input box (Orca issue #41488: an automatic restart threw away a
@@ -221,6 +267,16 @@ export function countCopies(lines: readonly string[], line: string): number {
 
 const UNIT_MS: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 }
 
+function parseClock(rawHour: string, rawMinute: string | undefined, rawAmpm: string | undefined): { hour: number; minute: number } | undefined {
+  let hour = Number(rawHour)
+  const minute = rawMinute ? Number(rawMinute) : 0
+  const ampm = rawAmpm?.toLowerCase()
+  if (ampm === 'pm' && hour < 12) hour += 12
+  if (ampm === 'am' && hour === 12) hour = 0
+  if (hour > 23 || minute > 59) return undefined
+  return { hour, minute }
+}
+
 /**
  * Reads when a limit lifts from a banner. Handles:
  * - durations: "Resets in 135h42m31s", "try again in 2 days 3 hours", "resets in 45 min"
@@ -230,7 +286,10 @@ const UNIT_MS: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000
  */
 export function parseReset(text: string, now: number): number | undefined {
   const epoch = text.match(/\|(\d{10})(\d{3})?\b/)
-  if (epoch) return Number(epoch[1]) * 1000
+  if (epoch) {
+    const parsed = epoch[2] ? Number(`${epoch[1]}${epoch[2]}`) : Number(epoch[1]) * 1000
+    if (Number.isFinite(parsed) && parsed > now) return parsed
+  }
 
   const iso = text.match(/(?:resets?(?:\s+at)?|try again at|available again at|limit will reset at)\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))/i)
   if (iso) {
@@ -255,39 +314,32 @@ export function parseReset(text: string, now: number): number | undefined {
   if (monthDay) {
     const monthIdx = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(monthDay[1]!.toLowerCase())
     const dayNum = Number(monthDay[2])
-    let hour = Number(monthDay[3])
-    const minute = monthDay[4] ? Number(monthDay[4]) : 0
-    const ampm = monthDay[5]?.toLowerCase()
-    if (ampm === 'pm' && hour < 12) hour += 12
-    if (ampm === 'am' && hour === 12) hour = 0
-    if (monthIdx >= 0 && dayNum >= 1 && dayNum <= 31 && hour <= 23 && minute <= 59) {
+    const hm = parseClock(monthDay[3]!, monthDay[4], monthDay[5])
+    if (hm && monthIdx >= 0 && dayNum >= 1 && dayNum <= 31) {
       const at = new Date(now)
-      at.setHours(hour, minute, 0, 0)
-      at.setMonth(monthIdx, dayNum)
+      at.setHours(hm.hour, hm.minute, 0, 0)
+      const year = at.getFullYear()
+      at.setFullYear(year, monthIdx, dayNum)
       if (at.getTime() <= now) {
         // A date already past is a banner read after its reset (a stale screen): it says nothing
         // about the future. Only one far behind is next year's ("resets Jan 2" read in December).
         if (now - at.getTime() < 180 * 24 * 3_600_000) return undefined
-        at.setFullYear(at.getFullYear() + 1)
+        at.setFullYear(year + 1, monthIdx, dayNum)
       }
       return at.getTime()
     }
   }
 
-  // "resets Mon 9am" (weekly and model caps): the next such weekday.
+  // "resets Mon 9am" / "resets Monday at 9am" (weekly and model caps): the next such weekday.
   const day = text.match(
-    /(?:resets?(?:\s+on)?|try again on|available again on)\s+(sun|mon|tue|wed|thu|fri|sat)[a-z]*\.?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i
+    /(?:resets?(?:\s+on)?|try again on|available again on)\s+(sun|mon|tue|wed|thu|fri|sat)[a-z]*\.?(?:\s*,|\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i
   )
   if (day) {
     const want = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'].indexOf(day[1]!.toLowerCase())
-    let hour = Number(day[2])
-    const minute = day[3] ? Number(day[3]) : 0
-    const ampm = day[4]?.toLowerCase()
-    if (ampm === 'pm' && hour < 12) hour += 12
-    if (ampm === 'am' && hour === 12) hour = 0
-    if (hour > 23 || minute > 59) return undefined
+    const hm = parseClock(day[2]!, day[3], day[4])
+    if (!hm) return undefined
     const at = new Date(now)
-    at.setHours(hour, minute, 0, 0)
+    at.setHours(hm.hour, hm.minute, 0, 0)
     let add = (want - at.getDay() + 7) % 7
     if (add === 0 && at.getTime() <= now) add = 7
     at.setDate(at.getDate() + add)
@@ -298,14 +350,10 @@ export function parseReset(text: string, now: number): number | undefined {
     /(?:resets?(?:\s+at)?|try again at|available again at|limit will reset at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i
   )
   if (clock) {
-    let hour = Number(clock[1])
-    const minute = clock[2] ? Number(clock[2]) : 0
-    const ampm = clock[3]?.toLowerCase()
-    if (ampm === 'pm' && hour < 12) hour += 12
-    if (ampm === 'am' && hour === 12) hour = 0
-    if (hour > 23 || minute > 59) return undefined
+    const hm = parseClock(clock[1]!, clock[2], clock[3])
+    if (!hm) return undefined
     const at = new Date(now)
-    at.setHours(hour, minute, 0, 0)
+    at.setHours(hm.hour, hm.minute, 0, 0)
     if (at.getTime() <= now) at.setDate(at.getDate() + 1)
     return at.getTime()
   }

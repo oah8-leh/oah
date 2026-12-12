@@ -50,7 +50,7 @@ const PREVIOUS_KEY = 'accountRotatorPreviousStatusLine'
  *  no other control character (the script prints names to the terminal as they are, so an escape
  *  sequence in an account's name would be run by it). */
 const clean = (s: unknown) => String(s ?? '').replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim()
-const pct = (n: number | undefined) => (typeof n === 'number' ? String(Math.round(n)) : '-')
+const pct = (n: number | undefined) => (typeof n === 'number' && Number.isFinite(n) ? String(Math.round(n)) : '-')
 
 export const DEFAULT_BAR_WIDTH = 8
 
@@ -289,11 +289,11 @@ else
 fi
 # Only plain numbers go on. These values are used in shell arithmetic below, and arithmetic would
 # run a command hidden in any other text (an array subscript is expanded): the rest is unknown.
-case "$ctx" in ''|.*|*[!0-9.]*|*.*.*) ctx=- ;; esac
-case "$five" in ''|.*|*[!0-9.]*|*.*.*) five=- ;; esac
-case "$seven" in ''|.*|*[!0-9.]*|*.*.*) seven=- ;; esac
-case "$reset" in ''|.*|*[!0-9.]*|*.*.*) reset=- ;; esac
-case "$wreset" in ''|.*|*[!0-9.]*|*.*.*) wreset=- ;; esac
+case "$ctx" in ''|.*|*.|*[!0-9.]*|*.*.*) ctx=- ;; *) ctx=$(printf '%s' "$ctx" | sed 's/^0*\([0-9]\)/\1/') ;; esac
+case "$five" in ''|.*|*.|*[!0-9.]*|*.*.*) five=- ;; *) five=$(printf '%s' "$five" | sed 's/^0*\([0-9]\)/\1/') ;; esac
+case "$seven" in ''|.*|*.|*[!0-9.]*|*.*.*) seven=- ;; *) seven=$(printf '%s' "$seven" | sed 's/^0*\([0-9]\)/\1/') ;; esac
+case "$reset" in ''|.*|*.|*[!0-9.]*|*.*.*) reset=- ;; *) reset=$(printf '%s' "$reset" | sed 's/^0*\([0-9]\)/\1/') ;; esac
+case "$wreset" in ''|.*|*.|*[!0-9.]*|*.*.*) wreset=- ;; *) wreset=$(printf '%s' "$wreset" | sed 's/^0*\([0-9]\)/\1/') ;; esac
 
 now=$(date +%s 2>/dev/null || printf '%s' 0)
 

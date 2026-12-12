@@ -403,6 +403,7 @@ export function managedProfileQuota(now: () => number, persisted: {
   // Claude Code's own `/usage` for an account whose saved sign-in expired: at most once per
   // check interval per account, since it starts Claude Code.
   const renewedAt = new Map<string, number>()
+  const inFlight = new Map<string, Promise<void>>()
   const renewClaude = (home: string) => async (): Promise<SeatUsage> => {
     if (now() - (renewedAt.get(home) ?? 0) < CLAUDE_QUOTA_INTERVAL) return { known: false, reason: 'stale-token' }
     renewedAt.set(home, now())
@@ -445,31 +446,52 @@ export function managedProfileQuota(now: () => number, persisted: {
       const forced = force && !claude
       if (!force && recentDirect && !canRetrySignIn) continue
       if (prev && attemptedAt < prev.retryAt && !canRetrySignIn && !forced) continue
+      const existing = inFlight.get(key)
+      if (existing) {
+        pending.push(async () => {
+          await existing
+          const updated = readings.get(key)
+          if (updated?.issue) seat.directQuotaIssue = updated.issue
+          else if (updated?.usage) {
+            delete seat.directQuotaIssue
+            seat.usage = updated.usage
+          }
+        })
+        continue
+      }
       pending.push(async () => {
-        const result = claude
-          ? { accountId: expectedId, usage: await probeClaudeProfile(home, profile.email, expectedId, now, renewClaude(home)) }
-          : await probeCodexProfile(home, now)
-        // What went wrong, if anything, decided first: a sign-in for another account is a sign-in
-        // problem (it does not go away in a minute), whatever the numbers said.
-        const mismatch = result.accountId !== undefined && result.accountId !== expectedId
-        const reason = mismatch ? (result.usage.known ? 'sign-in' : (result.usage.reason ?? 'sign-in')) : result.usage.known ? undefined : (result.usage.reason ?? 'not-reported')
-        const delay = claude || reason === 'rate-limited' || reason === 'sign-in' || reason === 'stale-token'
-          ? interval
-          : PROFILE_QUOTA_RETRY
-        const checkedAt = now()
-        const retryAt = Math.max(checkedAt + delay, result.usage.retryAt ?? 0)
-        if (reason === 'rate-limited') backoff.record(seat.key, retryAt)
-        if (reason) {
-          const issue = { reason, retryAt }
-          readings.set(key, { retryAt, checkedAt, usage, issue })
-          seat.directQuotaIssue = issue
-          return
+        const run = (async () => {
+          const result = claude
+            ? { accountId: expectedId, usage: await probeClaudeProfile(home, profile.email, expectedId, now, renewClaude(home)) }
+            : await probeCodexProfile(home, now)
+          // What went wrong, if anything, decided first: a sign-in for another account is a sign-in
+          // problem (it does not go away in a minute), whatever the numbers said.
+          const mismatch = result.accountId !== undefined && result.accountId !== expectedId
+          const reason = mismatch ? (result.usage.known ? 'sign-in' : (result.usage.reason ?? 'sign-in')) : result.usage.known ? undefined : (result.usage.reason ?? 'not-reported')
+          const delay = claude || reason === 'rate-limited' || reason === 'sign-in' || reason === 'stale-token'
+            ? interval
+            : PROFILE_QUOTA_RETRY
+          const checkedAt = now()
+          const retryAt = Math.max(checkedAt + delay, result.usage.retryAt ?? 0)
+          if (reason === 'rate-limited') backoff.record(seat.key, retryAt)
+          if (reason) {
+            const issue = { reason, retryAt }
+            readings.set(key, { retryAt, checkedAt, usage, issue })
+            seat.directQuotaIssue = issue
+            return
+          }
+          const origin = claude ? 'claude-profile' : 'codex-profile'
+          const verified: SeatUsage = { ...result.usage, source: 'live', origin }
+          readings.set(key, { retryAt, checkedAt, usage: verified })
+          delete seat.directQuotaIssue
+          seat.usage = verified
+        })()
+        inFlight.set(key, run)
+        try {
+          await run
+        } finally {
+          if (inFlight.get(key) === run) inFlight.delete(key)
         }
-        const origin = claude ? 'claude-profile' : 'codex-profile'
-        const verified: SeatUsage = { ...result.usage, source: 'live', origin }
-        readings.set(key, { retryAt, checkedAt, usage: verified })
-        delete seat.directQuotaIssue
-        seat.usage = verified
       })
     }
     for (const [key, reading] of readings) {

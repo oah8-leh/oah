@@ -33,11 +33,19 @@ export async function runSession(client: OahClient): Promise<void> {
   })
   process.stdin.on('data', (chunk) => fromClient(chunk))
 
-  await new Promise<void>((resolve) => {
-    sock.on('close', () => resolve())
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    const finish = (err?: Error) => {
+      if (settled) return
+      settled = true
+      if (err) reject(err)
+      else resolve()
+    }
+    sock.on('error', (err) => finish(err))
+    sock.on('close', () => finish())
     process.stdin.on('end', () => {
       sock.end()
-      resolve()
+      finish()
     })
   })
 }

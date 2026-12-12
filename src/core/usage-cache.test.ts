@@ -298,3 +298,12 @@ test('every model bucket is remembered and reset by its own time; an entry from 
   assert.deepEqual(read.models, [{ name: 'fable', usedPercent: 70, resetsAt: T0 + 24 * HOUR }])
   assert.equal(read.model?.name, 'fable')
 })
+
+test('observe never lets an older timestamped Orca reading overwrite a newer Orca reading', () => {
+  const cache = emptyUsageCache()
+  assert.equal(observe(cache, [live(100, 50, T0 + HOUR)], T0 + HOUR, {}), true)
+  // A lagging inactive reading with an older updatedAt must be ignored.
+  assert.equal(observe(cache, [live(10, 20, T0)], T0 + HOUR + 5_000, {}), false)
+  assert.equal(cache.seats['claude:c2']?.session?.usedPercent, 100)
+  assert.equal(cache.seats['claude:c2']?.asOf, T0 + HOUR)
+})

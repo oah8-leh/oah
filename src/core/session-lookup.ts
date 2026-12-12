@@ -12,8 +12,9 @@
 //    working folder names the transcript folder (`<config dir>/projects/<folder with every other
 //    character than a letter or digit as ->`), and the newest interactive transcript written
 //    since the process started is the session.
+import { randomBytes } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -81,9 +82,10 @@ const lastPart = (path: string) => path.split('/').pop() ?? ''
  *  versioned binary), or Node or Bun running the npm package's `claude` / `cli.js`. Not Claude
  *  Desktop, ClaudeBar or a helper. */
 export function isClaudeCommand(line: string): boolean {
-  const [program = '', script = ''] = line.trimStart().split(' ')
+  const [program = '', ...rest] = line.trimStart().split(/\s+/)
   if (lastPart(program) === 'claude' || /\/claude\/versions\/[^/ ]+$/.test(program)) return true
   if (!['node', 'bun'].includes(lastPart(program))) return false
+  const script = rest.find((a) => !a.startsWith('-')) ?? ''
   return lastPart(script) === 'claude' || /\/@anthropic-ai\/claude-code\/cli\.m?js$/.test(script)
 }
 
@@ -147,8 +149,12 @@ export async function readClaudeLogin(
   const pane = paneProcess(claudeProcesses(all, sys.home), terminalId)
   if (!pane) return undefined
   const path = pane.configDir === join(sys.home, '.claude') ? join(sys.home, '.claude.json') : join(pane.configDir, '.claude.json')
-  const email = JSON.parse(read(path) ?? 'null')?.oauthAccount?.emailAddress
-  return typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : undefined
+  try {
+    const email = JSON.parse(read(path) ?? 'null')?.oauthAccount?.emailAddress
+    return typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** The session of the pane's `claude` process: the newest transcript in its folder written since
@@ -166,7 +172,7 @@ export async function sessionOfProcess(me: ClaudeProcess, all: readonly ClaudePr
   for (const t of recent) {
     if (sys.entrypoint(join(dir, t.name)) === 'sdk-cli') continue
     const sessionId = t.name.slice(0, -'.jsonl'.length)
-    return SESSION_ID.test(sessionId) ? { sessionId, cwd, configDir: me.configDir, source: 'process' } : null
+    if (SESSION_ID.test(sessionId)) return { sessionId, cwd, configDir: me.configDir, source: 'process' }
   }
   return null
 }
@@ -270,17 +276,27 @@ export function shareTranscript(found: FoundSession, targetDir: string | undefin
   const toDir = join(target, 'projects', folder)
   const to = join(toDir, name)
   try {
-    if (!existsSync(from)) return existsSync(to)
+    if (!existsSync(from) || lstatSync(from).isSymbolicLink()) return existsSync(to)
     const original = readFileSync(from, 'utf8')
     if (existsSync(to)) {
+      if (lstatSync(to).isSymbolicLink()) return false
       const copy = readFileSync(to, 'utf8')
       if (copy === original) return true
       if (!original.startsWith(copy)) return false
     }
     mkdirSync(toDir, { recursive: true, mode: 0o700 })
-    const tmp = `${to}.oah-${Date.now().toString(36)}`
-    writeFileSync(tmp, original, { mode: 0o600 })
-    renameSync(tmp, to)
+    const tmp = `${to}.oah-${process.pid}-${randomBytes(6).toString('hex')}`
+    try {
+      writeFileSync(tmp, original, { mode: 0o600, flag: 'wx' })
+      renameSync(tmp, to)
+    } catch (err) {
+      try {
+        if (existsSync(tmp)) unlinkSync(tmp)
+      } catch {
+        // Ignore cleanup failure.
+      }
+      throw err
+    }
     return true
   } catch {
     return false

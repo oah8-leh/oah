@@ -2,6 +2,8 @@
 // it and reads them through `settingValues`, the panel draws its Basic and Advanced sections from
 // it, and a test keeps orca-plugin.json's settings in step with it.
 
+import { assertNever } from './types.ts'
+
 export type Choice = { value: string; label: string; help: string }
 /** Shown only while another setting has this value (otherwise greyed out, with why). */
 type When = { key: string; is: string | boolean | readonly string[]; why: string }
@@ -20,7 +22,7 @@ const HELD: When = { key: 'active_terminal', is: ['ask', 'wait'], why: 'Not used
 
 /** What counts as you being at Orca, said the same way wherever a setting depends on it. */
 const HERE = 'sending or answering a prompt, typing in a waiting session, switching tabs, using the Auto Hand-off panel or one of its commands'
-const CAREFUL: When = { key: 'active_terminal', is: ['ask'], why: 'Only used when Session on screen is Ask me first.' }
+const ASK_FIRST: When = { key: 'active_terminal', is: ['ask'], why: 'Only used when Session on screen is Ask me first.' }
 
 /** The few choices most people want to make. */
 export const BASIC_SETTINGS: SettingSpec[] = [
@@ -83,8 +85,8 @@ export const ADVANCED_SETTINGS: SettingSpec[] = [
   { key: 'early_percent_left', title: 'Always hand off below (% left)', kind: 'number', default: 1, min: 0, max: 50, unit: '%', help: 'Also hand off when less than this much of the 5-hour window is left, however slowly it is being used. 1 % by default: an account at 99 % is left whatever its pace, since one big turn could use the rest. 0 = by pace only.', when: EARLY },
   { key: 'idle_minutes', title: 'Hand off idle sessions after', kind: 'number', default: 15, min: 0, max: 1440, unit: 'min', help: 'A session idle this long is handed off from an account that is about to run out, or to an account whose weekly quota would expire unused. 0 = never: idle sessions stay, and expiring quota is spent only by new sessions.', when: EARLY },
   { key: 'switch_cooldown_minutes', title: 'Minimum time between early hand-offs', kind: 'number', default: 5, min: 0, max: 240, unit: 'min', help: 'Early hand-offs never change the account more often than this. A limit always hands off.' },
-  { key: 'active_countdown_seconds', title: 'Countdown for the session on screen', kind: 'number', default: 20, min: 10, max: 3600, unit: 's', help: 'How long the countdown lasts before the session on screen hands off anyway.', when: CAREFUL },
-  { key: 'active_presence_seconds', title: 'Keep the session on screen waiting after your last activity', kind: 'number', default: 60, min: 10, max: 3600, unit: 's', help: `You count as using Orca for this long after your last activity (${HERE}).`, when: CAREFUL },
+  { key: 'active_countdown_seconds', title: 'Countdown for the session on screen', kind: 'number', default: 20, min: 10, max: 3600, unit: 's', help: 'How long the countdown lasts before the session on screen hands off anyway.', when: ASK_FIRST },
+  { key: 'active_presence_seconds', title: 'Keep the session on screen waiting after your last activity', kind: 'number', default: 60, min: 10, max: 3600, unit: 's', help: `You count as using Orca for this long after your last activity (${HERE}).`, when: ASK_FIRST },
   { key: 'active_reminder_minutes', title: 'Remind me when the session on screen has waited', kind: 'number', default: 10, min: 0, max: 1440, unit: 'min', help: 'One reminder when the session on screen has waited this long to hand off. 0 = none.', when: HELD },
   { key: 'exact_resume', title: 'Resume Codex and Antigravity sessions by ID', kind: 'boolean', default: true, help: 'Codex and Antigravity: at a limit, or when you hand off by hand, the same session is resumed on the next account by its ID (Orca\'s, or the one the agent prints when OAH ends it with /exit), and a summary hand-off is used only when that fails. Off: always a new session with a summary.' },
   {
@@ -134,7 +136,67 @@ export const HIDDEN_SETTINGS: SettingSpec[] = [
   { key: 'auto_update', title: 'Update automatically', kind: 'boolean', default: false, help: "Installs a new OAH version by itself, an hour after it is released, while no hand-off is running and you are away. A version that asks Orca for more access is never installed by itself; the Update tab shows the command to approve it." }
 ]
 
-export const ALL_SETTINGS: SettingSpec[] = [...BASIC_SETTINGS, ...ADVANCED_SETTINGS, ...STATUS_LINE_SETTINGS, ...HIDDEN_SETTINGS]
+/** OpenCode local-model recovery settings: shown in the panel's dedicated OpenCode local recovery section. */
+export const OPENCODE_SETTINGS: SettingSpec[] = [
+  {
+    key: 'opencode_all_detected',
+    title: 'All detected local models',
+    kind: 'boolean',
+    default: false,
+    help: 'Automatically include newly discovered local models from Ollama, LM Studio, vLLM, and any custom local providers. Off: only models in your explicit eligible list are recovered.'
+  },
+  {
+    key: 'opencode_selected_models',
+    title: 'Eligible local models',
+    kind: 'text',
+    default: '',
+    placeholder: 'lmstudio/google/gemma-4-31b, ollama/qwen3:32b',
+    help: 'Ordered list of local models (`provider/model`, comma-separated) eligible for automatic recovery and fallback. Selecting models enables recovery automatically.'
+  },
+  {
+    key: 'opencode_excluded_models',
+    title: 'Excluded local models',
+    kind: 'text',
+    default: '',
+    placeholder: 'ollama/small-test-model',
+    help: 'Local models (`provider/model`, comma-separated) excluded from automatic recovery, including in All detected local models mode.'
+  },
+  {
+    key: 'opencode_custom_local_providers',
+    title: 'Custom local providers',
+    kind: 'text',
+    default: '',
+    placeholder: 'mlx-server, local-openai',
+    help: 'Additional configured OpenCode provider IDs (comma-separated) explicitly treated as local alongside Ollama, LM Studio, and vLLM.'
+  },
+  {
+    key: 'opencode_workspace_overrides',
+    title: 'Workspace model overrides',
+    kind: 'text',
+    default: '',
+    placeholder: '{"workspace-id":{"allDetected":false,"selectedModels":["ollama/qwen3:32b"]}}',
+    help: 'Optional JSON object mapping a workspace ID or folder path to `{ allDetected, selectedModels, excludedModels }`. Replaces the global list for that workspace.'
+  },
+  {
+    key: 'opencode_max_retries',
+    title: 'OpenCode recovery attempts',
+    kind: 'number',
+    default: 6,
+    min: 0,
+    max: 50,
+    unit: '',
+    help: 'Shared maximum automatic recovery sends per failed turn across all eligible local models (excluding the original failed request). 0 = off.'
+  },
+  {
+    key: 'opencode_continue_prompt',
+    title: 'OpenCode continuation prompt',
+    kind: 'text',
+    default: 'Continue where you left off.',
+    help: 'Brief continuation prompt sent when retrying or after switching to a fallback local model.'
+  }
+]
+
+export const ALL_SETTINGS: SettingSpec[] = [...BASIC_SETTINGS, ...ADVANCED_SETTINGS, ...STATUS_LINE_SETTINGS, ...OPENCODE_SETTINGS, ...HIDDEN_SETTINGS]
 
 /** Every 0.2 setting the upgrade reads. They are no longer declared in orca-plugin.json, and Orca's
  *  `settings.get()` returns declared settings only, so the worker asks for each by name
@@ -177,6 +239,8 @@ export function checked(spec: SettingSpec, value: unknown): SettingValue | undef
       return typeof value === 'boolean' ? value : undefined
     case 'text':
       return typeof value === 'string' ? value : undefined
+    default:
+      return assertNever(spec)
   }
 }
 
@@ -204,7 +268,8 @@ export function settingValues(stored: Record<string, unknown>): SettingValues {
 export function upgradedValues(stored: Record<string, unknown>): Partial<SettingValues> {
   const now = settingValues(stored)
   const out: SettingValues = { ...now }
-  const spec = (key: string) => ALL_SETTINGS.find((x) => x.key === key)!
+  const byKey = new Map(ALL_SETTINGS.map((x) => [x.key, x]))
+  const spec = (key: string) => byKey.get(key)!
   const unset = (key: string) => stored[key] === undefined || stored[key] === spec(key).default
   if (unset('pick')) {
     const ordered = typeof stored.chain === 'string' && stored.chain.trim() !== ''

@@ -115,6 +115,8 @@ export function observe(
     const asOf = seat.usage.updatedAt ?? now
     const direct = seat.usage.origin && seat.usage.origin !== 'pane'
     if (prev?.origin && prev.origin !== 'pane' && (prev.asOf > asOf || (!direct && seat.usage.updatedAt === undefined))) continue
+    // Never let an older timestamped Orca reading overwrite a newer Orca reading.
+    if (prev && !prev.origin && !direct && seat.usage.updatedAt !== undefined && prev.asOf > seat.usage.updatedAt) continue
     if (prev && prev.sig === sig && !(direct && asOf > prev.asOf)) continue
     if (prev?.origin === 'pane' && prev.asOf >= asOf) {
       // A pane reported after Orca took this reading: its session and weekly stand. The model
@@ -176,6 +178,11 @@ export function observeLive(cache: UsageCache, seatKey: string, reading: LiveRea
   const weekly = merged(prev?.weekly, reading.weekly, now)
   if (session) entry.session = session
   if (weekly) entry.weekly = weekly
+  if (prev?.monthly) entry.monthly = kept(prev.monthly)
+  if (prev?.ordinaryUsageAllowed === false) {
+    entry.ordinaryUsageAllowed = false
+    if (prev.rateLimitReachedType) entry.rateLimitReachedType = prev.rateLimitReachedType
+  }
   if (prev) keepBuckets(entry, prev)
   cache.seats[key] = entry
   return true
@@ -186,7 +193,9 @@ function project(w: UsageWindow | undefined, asOf: number, lengthMs: number, now
   if (!w) return undefined
   // A pane reading taken after its window had ended (see `parseLive`).
   if (w.reset && w.resetsAt === null) return now - asOf > lengthMs ? undefined : { usedPercent: 0, resetsAt: null, reset: true }
-  if (w.resetsAt !== null && w.resetsAt <= now) return { usedPercent: 0, resetsAt: null, reset: true }
+  if (w.resetsAt !== null && w.resetsAt <= now) {
+    return now - w.resetsAt > lengthMs ? undefined : { usedPercent: 0, resetsAt: null, reset: true }
+  }
   if (w.resetsAt === null && now - asOf > lengthMs) return undefined
   return { usedPercent: w.usedPercent, resetsAt: w.resetsAt }
 }
@@ -213,8 +222,17 @@ export function resolve(
   const cachedEntry = cache.seats[key]
   const cachedPane = cachedEntry?.origin === 'pane' ? cachedEntry : undefined
   const orcaLive = isLive(seat, activeSince)
-  const newerCachedReading = !!cachedEntry?.origin && cachedEntry.asOf > (current.updatedAt ?? 0)
-    && (!!cachedPane || (maxAgeMs > 0 && now - cachedEntry.asOf <= maxAgeMs))
+  const paneAge = cachedPane ? now - cachedPane.asOf : -1
+  const paneFresh = !!cachedPane && paneAge >= 0 && paneAge <= LIVE_FRESH_MS
+  // A direct reading (Live quota) within its check interval is as current as numbers get: it is
+  // shown as live, not as an old reading.
+  const entryAge = cachedEntry ? now - cachedEntry.asOf : -1
+  const directFresh = !!cachedEntry?.origin && cachedEntry.origin !== 'pane' && entryAge >= 0 && entryAge <= DIRECT_FRESH_MS
+  const newerCachedReading =
+    !!cachedEntry?.origin &&
+    entryAge >= 0 &&
+    cachedEntry.asOf > (current.updatedAt ?? 0) &&
+    (!!cachedPane || (maxAgeMs > 0 && entryAge <= maxAgeMs))
   if (orcaLive && !newerCachedReading) {
     const live: SeatUsage = { ...current, known: true, source: 'live' }
     if (current.updatedAt !== undefined) live.asOf = current.updatedAt
@@ -225,12 +243,8 @@ export function resolve(
   if (current.detail) keep.detail = current.detail
   if (current.retryAt) keep.retryAt = current.retryAt
   const cached = cachedEntry
-  const paneFresh = !!cachedPane && now - cachedPane.asOf <= LIVE_FRESH_MS
-  // A direct reading (Live quota) within its check interval is as current as numbers get: it is
-  // shown as live, not as an old reading.
-  const directFresh = !!cached?.origin && cached.origin !== 'pane' && now - cached.asOf <= DIRECT_FRESH_MS
-  const upToDate = paneFresh || (orcaLive && !!cachedPane) || directFresh
-  if (!cached || (!upToDate && (maxAgeMs <= 0 || now - cached.asOf > maxAgeMs))) {
+  const upToDate = paneFresh || directFresh
+  if (!cached || entryAge < 0 || (!upToDate && (maxAgeMs <= 0 || entryAge > maxAgeMs))) {
     return { ...keep, known: false, source: 'unknown' }
   }
   const session = project(cached.session, cached.asOf, WINDOW_MS.session, now)
@@ -243,10 +257,24 @@ export function resolve(
     if (w) buckets.push({ ...w, name: b.name })
   }
   const modelWin = fullest(buckets)
-  const blockedWindow = cached.rateLimitReachedType === 'weekly' ? cached.weekly
-    : cached.rateLimitReachedType === 'session' ? cached.session : undefined
-  const knownBlocked = cached.ordinaryUsageAllowed === false
-    && (blockedWindow?.resetsAt == null || blockedWindow.resetsAt > now)
+  const blockedWindow =
+    cached.rateLimitReachedType === 'weekly'
+      ? cached.weekly
+      : cached.rateLimitReachedType === 'session'
+        ? cached.session
+        : cached.rateLimitReachedType === 'monthly'
+          ? cached.monthly
+          : cached.rateLimitReachedType === 'model'
+            ? cached.model
+            : undefined
+  const allKnownReset =
+    !blockedWindow &&
+    [cached.session, cached.weekly, cached.monthly, cached.model].some((w) => w?.resetsAt != null) &&
+    [cached.session, cached.weekly, cached.monthly, cached.model].every((w) => w?.resetsAt == null || w.resetsAt <= now)
+  const knownBlocked =
+    cached.ordinaryUsageAllowed === false &&
+    !allKnownReset &&
+    (blockedWindow?.resetsAt == null || blockedWindow.resetsAt > now)
   const usage: SeatUsage = { ...keep, known: !!(session || weekly || monthly || modelWin || knownBlocked), source: upToDate ? 'live' : 'cached', asOf: cached.asOf }
   if (knownBlocked) {
     usage.ordinaryUsageAllowed = false

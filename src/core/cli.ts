@@ -12,7 +12,7 @@ import { createRequire } from 'node:module'
 // (Without it every runtime call below fell back to starting the `orca` CLI.)
 const require = createRequire(import.meta.url)
 import type { ChatInfo, Cli, Conversation, FocusedTab } from './engine.ts'
-import type { Provider } from './types.ts'
+import { assertNever, type Provider } from './types.ts'
 
 const MAC_APP_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca'
 const MAC_UNPACKED_OUT = '/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out'
@@ -26,11 +26,27 @@ export function resolveOrcaCli(configured: string): string {
   return process.platform === 'linux' ? 'orca-ide' : 'orca'
 }
 
+function isTrustedOrcaOutDir(dir: string): boolean {
+  if (dir === MAC_UNPACKED_OUT) return true
+  if (dir.startsWith('/Applications/Orca.app/')) return true
+  if (process.execPath) {
+    const execDir = dirname(process.execPath)
+    if (
+      dir === join(dirname(execDir), 'Resources', 'app.asar.unpacked', 'out') ||
+      dir === join(execDir, 'resources', 'app.asar.unpacked', 'out')
+    ) {
+      return true
+    }
+  }
+  return dir.startsWith('/usr/') || dir.startsWith('/opt/')
+}
+
 function resolveUnpackedOut(cliPath: string): string | null {
   const candidates: string[] = []
   try {
     const real = realpathSync(cliPath)
-    candidates.push(join(dirname(dirname(real)), 'app.asar.unpacked', 'out'))
+    const derived = join(dirname(dirname(real)), 'app.asar.unpacked', 'out')
+    if (isTrustedOrcaOutDir(derived)) candidates.push(derived)
   } catch {
     // `cliPath` may be a bare command name on PATH.
   }
@@ -52,14 +68,19 @@ function openRuntimeClient(cliPath: string, server: string | null, timeoutMs = 3
   const outDir = resolveUnpackedOut(cliPath)
   if (!outDir) throw new Error('Orca runtime client is unavailable on this installation')
   try {
-    const storeExec = require(join(outDir, 'shared', 'remote-runtime', 'host-store', 'runtime-environment-store-execution.js'))
+    const storeExec = require(join(outDir, 'shared', 'remote-runtime', 'host-store', 'runtime-environment-store-execution.js')) as {
+      environmentStoreRunsInline?: () => boolean
+      useInlineEnvironmentStoreForCli?: () => void
+    } | null
     if (storeExec && !storeExec.environmentStoreRunsInline?.()) {
       storeExec.useInlineEnvironmentStoreForCli?.()
     }
   } catch {
     // Already sealed in this process or not needed for local calls.
   }
-  const { RuntimeClient } = require(join(outDir, 'cli', 'runtime', 'client.js'))
+  const { RuntimeClient } = require(join(outDir, 'cli', 'runtime', 'client.js')) as {
+    RuntimeClient: new (a: undefined, timeoutMs: number, b: null, server: string | null) => any
+  }
   return new RuntimeClient(undefined, timeoutMs, null, server)
 }
 
@@ -110,6 +131,14 @@ async function callListAccounts(client: any, refreshUsage: boolean, refreshStale
     client.call('accounts.list', { refreshUsage, refreshStaleUsage }),
     client.call('accounts.antigravityList', { runtime: 'host' }).then((r: any) => r?.result ?? null, () => null)
   ])
+  if (response?.ok === false) {
+    const err = new Error(response.error?.message || 'accounts.list failed') as Error & { code?: string }
+    if (typeof response.error?.code === 'string') err.code = response.error.code
+    throw err
+  }
+  if (!response?.result || typeof response.result !== 'object') {
+    throw new Error('accounts.list returned no result')
+  }
   return antigravity ? { ...response.result, antigravity } : response.result
 }
 
@@ -163,6 +192,8 @@ async function selectThrough(client: any, provider: Provider, accountId: string,
       if (id === null) throw new Error('Antigravity has no system default.')
       done(await client.call('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: id, ...keep }))
       return
+    default:
+      return assertNever(provider)
   }
 }
 
@@ -572,6 +603,43 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
     async chatConversation(sessionId: string, server?: string) {
       const read = await orcaJson(resolveOrcaCli(await getPath()), ['agent', 'read', sessionId, '--limit', '40', ...envArgs(server)], 8_000)
       return conversationOf({}, read)
+    },
+    async sendChat(sessionId: string, text: string, server?: string) {
+      await orcaJson(resolveOrcaCli(await getPath()), ['agent', 'send', `--id=${sessionId}`, `--text=${text}`, ...envArgs(server)], 15_000)
+    },
+    async openCodeTerminals(server?: string) {
+      const cli = resolveOrcaCli(await getPath())
+      const result = await terminalRequest(cli, server, 'terminal.list', { limit: 1000 }, ['terminal', 'list', '--limit', '1000'])
+      if (!Array.isArray(result?.terminals)) return []
+      return result.terminals
+        .filter(
+          (row: any) =>
+            (row?.agentIdentity === 'opencode' || row?.agentIdentity === 'opencode2') &&
+            row.connected !== false &&
+            typeof row.handle === 'string'
+        )
+        .map((row: any) => {
+          const worktreeId = typeof row.worktreeId === 'string' ? row.worktreeId : undefined
+          const sep = worktreeId ? worktreeId.indexOf('::') : -1
+          const directory =
+            typeof row.cwd === 'string' && row.cwd.trim()
+              ? row.cwd.trim()
+              : sep >= 0
+                ? worktreeId!.slice(sep + 2).trim() || undefined
+                : undefined
+          const state = typeof row.agentStatus?.state === 'string' ? row.agentStatus.state : 'done'
+          const hostId = typeof row.executionHostId === 'string' && row.executionHostId.trim() ? row.executionHostId.trim() : 'local'
+          const sessionId = typeof row.agentStatus?.sessionId === 'string' && row.agentStatus.sessionId.trim() ? row.agentStatus.sessionId.trim() : undefined
+          return {
+            terminalId: row.handle as string,
+            agent: row.agentIdentity as 'opencode' | 'opencode2',
+            state,
+            ...(worktreeId ? { workspaceId: worktreeId } : {}),
+            ...(directory ? { directory } : {}),
+            ...(sessionId ? { sessionId } : {}),
+            hostId
+          }
+        })
     },
     async draft(terminalId: string, server?: string) {
       const result = await orcaJson(resolveOrcaCli(await getPath()), ['terminal', 'read', '--terminal', terminalId, '--limit', '1', ...envArgs(server)])

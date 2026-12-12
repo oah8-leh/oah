@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { parseAccounts } from './accounts.ts'
 import { emptyUsageCache, observe, resolve } from './usage-cache.ts'
-import { buildChain, circuitState, exhausted, isEligible, pickNext } from './selector.ts'
+import { buildChain, circuitState, earliestReset, exhausted, isEligible, pickNext } from './selector.ts'
 import { assess, wholeWindowPace } from './smart.ts'
 import { installStopFailureHook, isStopFailureHookInstalledIn, uninstallStopFailureHook } from './statusline.ts'
 import { DEFAULT_CONFIG, SMART_CONFIG, type Seat, type SeatHealth } from './types.ts'
@@ -168,4 +168,49 @@ test('installStopFailureHook and uninstallStopFailureHook preserve user hooks cl
   assert.equal(removed.removed, true)
   assert.equal(isStopFailureHookInstalledIn(removed.text), false)
   assert.match(removed.text!, /PreToolUse/)
+})
+
+test('assess treats needsSignIn seats as out and earliestReset skips them', () => {
+  const now = 1_790_000_000_000
+  const broken: Seat = {
+    key: 'claude:c1',
+    provider: 'claude',
+    accountId: 'c1',
+    label: 'Broken',
+    active: true,
+    usage: { known: true, source: 'cached', reason: 'sign-in', session: { usedPercent: 10, resetsAt: now + HOUR } }
+  }
+  const healthy: Seat = {
+    key: 'claude:c2',
+    provider: 'claude',
+    accountId: 'c2',
+    label: 'Healthy',
+    active: false,
+    usage: { known: true, source: 'live', session: { usedPercent: 100, resetsAt: now + 3 * HOUR } }
+  }
+  assert.equal(assess(broken, undefined, [], SMART_CONFIG, now).state, 'out')
+  const health: Record<string, SeatHealth> = {
+    'claude:c1': { cooldownUntil: now + 60_000 },
+    'claude:c2': { cooldownUntil: now + 3 * HOUR }
+  }
+  // earliestReset skips broken needsSignIn seat and returns c2's reset.
+  assert.equal(earliestReset([broken, healthy], health, now), now + 3 * HOUR)
+})
+
+test('parseAccounts attaches active identity and live usage when Antigravity host login matches a saved account', () => {
+  const parsed = parseAccounts({
+    antigravity: {
+      selectedAccountId: null,
+      currentAccount: { email: 'me@example.test', authMethod: 'oauth' },
+      accounts: [{ id: 'a1', email: 'me@example.test' }]
+    },
+    rateLimits: {
+      antigravity: { status: 'ok', session: { usedPercent: 25, resetsAt: 1_790_000_000_000 } }
+    }
+  })
+  assert.equal(parsed.active.antigravity, 'antigravity:a1')
+  const seat = parsed.seats.find((s) => s.key === 'antigravity:a1')
+  assert.equal(seat?.active, true)
+  assert.equal(seat?.usage.known, true)
+  assert.equal(seat?.usage.session?.usedPercent, 25)
 })

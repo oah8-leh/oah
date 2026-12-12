@@ -4,13 +4,17 @@
 // which is the fullest (for the places that show one).
 import type { ModelWindow, SeatUsage } from './types.ts'
 
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const hasToken = (haystack: string, needle: string) =>
+  new RegExp(`(?:^|[^a-z0-9])${escapeRe(needle)}(?:$|[^a-z0-9])`).test(haystack)
+
 /** Do two model names mean the same model? One is a family as a banner or a bucket names it
- *  (`fable`), the other may be a full model id (`claude-fable-5-2[1m]`): one contains the other. */
+ *  (`fable`), the other may be a full model id (`claude-fable-5-2[1m]`): matched on token boundaries. */
 export function sameModel(a: string | undefined, b: string | undefined): boolean {
   const x = a?.trim().toLowerCase()
   const y = b?.trim().toLowerCase()
   if (!x || !y) return false
-  return x.includes(y) || y.includes(x)
+  return x === y || hasToken(x, y) || hasToken(y, x)
 }
 
 /** Every model bucket of a reading. A reading from before buckets were kept apart (a remembered

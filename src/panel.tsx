@@ -41,12 +41,13 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
-import { accountGroups, HELD_WORDS, minLeft, percentLeft, PROVIDER_NAME, REASON_WORDS, resultWords, runwayWords } from './core/labels.ts'
+import { accountGroups, HELD_WORDS, HISTORY_PROVIDER_NAME, minLeft, percentLeft, PROVIDER_NAME, REASON_WORDS, resultWords, runwayWords } from './core/labels.ts'
 import { modelBuckets } from './core/models.ts'
-import type { SettingValues, Snapshot, UnsentDraft, UpdateState } from './protocol'
-import { ADVANCED_SETTINGS, applies, BASIC_SETTINGS, checked, HIDDEN_SETTINGS, type SettingSpec } from './core/settings.ts'
+import { OPENCODE_ERROR_WORDS, OPENCODE_STOP_WORDS, parseListSetting, parseWorkspaceOverrides } from './core/opencode-recovery.ts'
+import type { OpenCodeCatalog, OpenCodeRecoveryItem, SettingValues, Snapshot, UnsentDraft, UpdateState } from './protocol'
+import { ADVANCED_SETTINGS, applies, BASIC_SETTINGS, checked, HIDDEN_SETTINGS, OPENCODE_SETTINGS, type SettingSpec } from './core/settings.ts'
 import { compareVersions, INSTALL_COMMAND, REPOSITORY_URL, updatable, WEBSITE_URL } from './core/update.ts'
-import type { Provider } from './core/types.ts'
+import { unrefTimer, type Provider } from './core/types.ts'
 import { VERSION } from './core/version.ts'
 
 /** The panel's first line, the switch for everything: named as the panel is in Orca's sidebar
@@ -72,6 +73,10 @@ const TABS = ['accounts', 'history', 'settings', 'update'] as const
 const tab = atom('tab', 'accounts', { persist: 'plugin' })
 /** The Settings tab's values, as the worker last gave them. */
 const settings = atom<SettingValues | null>(null)
+const settingsMissing = atom(false)
+const snapshotMissing = atom(false)
+/** Detected OpenCode providers & local models for the OpenCode local recovery Settings section. */
+const opencodeCatalog = atom<OpenCodeCatalog | null>(null)
 /** The Update tab's state, as the worker last gave it. */
 const update = atom<UpdateState | null>(null)
 /** The update state could not be read (a worker of an older version during an update, or none). */
@@ -90,9 +95,11 @@ function show(next: Snapshot): void {
     set(confirming, null)
   }
   set(snapshot, whole(next))
+  set(snapshotMissing, false)
   // The Settings tab has nothing to show yet (Orca could not be asked when the panel opened):
   // the worker's pushes are the sign to ask again.
   if (read(settings) === null) askSettings()
+  if (read(opencodeCatalog) === null) askOpenCodeCatalog()
   if (read(update) === null) askUpdate()
 }
 
@@ -136,11 +143,42 @@ let askingSettings = false
 function askSettings(): void {
   if (askingSettings) return
   askingSettings = true
+  const mine = opening
   void plugin
     .request('rotator.settings', {})
-    .then((values) => set(settings, values), () => undefined)
+    .then(
+      (values) => {
+        if (mine !== opening) return
+        set(settings, values)
+        set(settingsMissing, false)
+      },
+      () => {
+        if (mine === opening && read(settings) === null) set(settingsMissing, true)
+      }
+    )
     .finally(() => {
       askingSettings = false
+    })
+}
+
+let askingCatalog = false
+let catalogFetched = false
+function askOpenCodeCatalog(force = false): void {
+  if (askingCatalog || (catalogFetched && !force)) return
+  askingCatalog = true
+  const mine = opening
+  void plugin
+    .request('rotator.opencodeCatalog', {})
+    .then(
+      (cat) => {
+        if (mine !== opening) return
+        catalogFetched = true
+        set(opencodeCatalog, cat)
+      },
+      () => undefined
+    )
+    .finally(() => {
+      askingCatalog = false
     })
 }
 
@@ -267,14 +305,24 @@ function NoteLine({ at }: { at?: string }) {
  *  (a millisecond or two, no process started), and the next question is asked only after the
  *  answer. (A workspace or agent change is pushed by the worker at once anyway.) */
 const FOCUS_POLL_MS = 1_000
-const FOCUS_POLL_MAX_MS = 1_000
+const FOCUS_POLL_MAX_MS = 10_000
 
 export function setup(ctx: PanelContext): void {
   opening++
+  catalogFetched = false
+  set(opencodeCatalog, null)
+  set(snapshotMissing, false)
+  set(settingsMissing, false)
   ctx.subscriptions.push(plugin.on('rotator.changed', (payload) => show(payload)))
   // Settings changed here or on Orca's Settings page.
-  ctx.subscriptions.push(plugin.on('rotator.settings', (payload) => set(settings, payload)))
+  ctx.subscriptions.push(
+    plugin.on('rotator.settings', (payload) => {
+      set(settings, payload)
+      set(settingsMissing, false)
+    })
+  )
   askSettings()
+  askOpenCodeCatalog()
   // A check, or an update starting or ending.
   ctx.subscriptions.push(
     plugin.on('rotator.update', (payload) => {
@@ -301,18 +349,28 @@ export function setup(ctx: PanelContext): void {
       if (!closed) poll(moved ? FOCUS_POLL_MS : Math.min(wait * 2, FOCUS_POLL_MAX_MS))
     }, wait)
     // Never keep a Node host (the test runner) alive for the poll.
-    ;(timer as unknown as { unref?: () => void }).unref?.()
+    unrefTimer(timer)
   }
   poll(FOCUS_POLL_MS)
   ctx.subscriptions.push({
     dispose: () => {
       closed = true
       opening++
+      catalogFetched = false
+      set(opencodeCatalog, null)
+      set(confirming, null)
+      set(draftAsk, null)
+      set(message, null)
+      set(snapshotMissing, false)
+      set(settingsMissing, false)
       if (timer) clearTimeout(timer)
     }
   })
   // The first read can race the worker's restart: the worker's next push then fills the list.
-  void load().catch(() => undefined)
+  const mine = opening
+  void load().catch(() => {
+    if (mine === opening && read(snapshot) === null) set(snapshotMissing, true)
+  })
 }
 
 // ---- wording ------------------------------------------------------------------------------
@@ -381,6 +439,7 @@ function headroomTone(left: number | undefined): Tone {
 /** Only outcomes that need attention get colour. */
 const RESULT_TONE: Partial<Record<Snapshot['history'][number]['result'], Tone>> = {
   waiting: 'warning',
+  stopped: 'warning',
   failed: 'danger'
 }
 
@@ -879,9 +938,235 @@ function AboutLine() {
   )
 }
 
+function saveOpenCodeKey(key: string, value: string | number | boolean, note?: string): void {
+  void act(
+    `setting:${key}`,
+    async () => {
+      set(settings, await plugin.request('rotator.settings', { key, value }))
+      dropDraft(key)
+      askOpenCodeCatalog(true)
+      return note
+    },
+    undefined,
+    'opencode-settings'
+  )
+}
+
+function OpenCodeSettingsSection({ values }: { values: SettingValues }) {
+  const catalog = read(opencodeCatalog)
+  const specOf = (key: string) => OPENCODE_SETTINGS.find((s) => s.key === key)!
+  const selected = parseListSetting(values.opencode_selected_models)
+  const excluded = parseListSetting(values.opencode_excluded_models)
+  const customProviders = parseListSetting(values.opencode_custom_local_providers)
+  const allDetected = values.opencode_all_detected === true
+  const overrides = parseWorkspaceOverrides(values.opencode_workspace_overrides)
+  const wsKey = catalog?.workspaceKey
+  const hasWsOverride = !!(wsKey && overrides[wsKey])
+
+  const toggleModel = (modelKey: string, currentlyEligible: boolean) => {
+    if (allDetected) {
+      const nextExcl = currentlyEligible
+        ? [...new Set([...excluded, modelKey])]
+        : excluded.filter((m) => m !== modelKey)
+      saveOpenCodeKey('opencode_excluded_models', nextExcl.join(', '), `${modelKey}: ${currentlyEligible ? 'excluded' : 'included'}`)
+    } else {
+      const nextSel = currentlyEligible
+        ? selected.filter((m) => m !== modelKey)
+        : [...new Set([...selected, modelKey])]
+      saveOpenCodeKey('opencode_selected_models', nextSel.join(', '), `${modelKey}: ${currentlyEligible ? 'removed' : 'selected'}`)
+    }
+  }
+
+  const moveModel = (modelKey: string, by: -1 | 1) => {
+    const base = catalog?.eligible.length ? [...catalog.eligible] : [...selected]
+    const idx = base.indexOf(modelKey)
+    const to = idx + by
+    if (idx < 0 || to < 0 || to >= base.length) return
+    ;[base[idx], base[to]] = [base[to]!, base[idx]!]
+    saveOpenCodeKey('opencode_selected_models', base.join(', '), `Moved ${modelKey} ${by < 0 ? 'up' : 'down'}`)
+  }
+
+  const toggleCustomProvider = (providerId: string, currentlyCustom: boolean) => {
+    const next = currentlyCustom
+      ? customProviders.filter((p) => p.toLowerCase() !== providerId.toLowerCase())
+      : [...new Set([...customProviders, providerId])]
+    saveOpenCodeKey('opencode_custom_local_providers', next.join(', '), `${providerId}: ${currentlyCustom ? 'not local' : 'marked local'}`)
+  }
+
+  const toggleWorkspaceOverride = () => {
+    if (!wsKey) return
+    const next = { ...overrides }
+    if (hasWsOverride) {
+      delete next[wsKey]
+      saveOpenCodeKey('opencode_workspace_overrides', Object.keys(next).length ? JSON.stringify(next) : '', 'Workspace now inherits global local models')
+    } else {
+      next[wsKey] = {
+        allDetected,
+        selectedModels: catalog?.eligible.length ? catalog.eligible : selected,
+        excludedModels: excluded
+      }
+      saveOpenCodeKey('opencode_workspace_overrides', JSON.stringify(next), 'Saved workspace override from current eligible models')
+    }
+  }
+
+  return (
+    <Stack gap="sm">
+      <SplitRow
+        actions={
+          <SmallAction
+            label="Refresh models"
+            disabled={isBusy('opencode-catalog')}
+            onPress={() =>
+              act(
+                'opencode-catalog',
+                async () => {
+                  set(opencodeCatalog, await plugin.request('rotator.opencodeCatalog', {}))
+                  return 'OpenCode models refreshed'
+                },
+                undefined,
+                'opencode-settings'
+              )
+            }
+          />
+        }
+      >
+        <Heading level={2}>OpenCode local recovery</Heading>
+      </SplitRow>
+      <Text size="xs" muted>
+        Automatically retries transient failures on local OpenCode models (Ollama, LM Studio, vLLM, or custom local providers) and falls back across eligible models in order. Selecting models or enabling All detected local models turns recovery on.
+      </Text>
+      <SettingRow spec={specOf('opencode_all_detected')} values={values} />
+      <Columns
+        items={[
+          { key: 'opencode_max_retries', node: <SettingRow spec={specOf('opencode_max_retries')} values={values} /> },
+          { key: 'opencode_continue_prompt', node: <SettingRow spec={specOf('opencode_continue_prompt')} values={values} /> }
+        ]}
+      />
+      {catalog?.available ? (
+        <Stack gap="xs">
+          {wsKey ? (
+            <SplitRow
+              actions={
+                <SmallAction
+                  label={hasWsOverride ? 'Use global list' : 'Override for this workspace'}
+                  onPress={toggleWorkspaceOverride}
+                />
+              }
+            >
+              <Text size="xs" muted>
+                {hasWsOverride
+                  ? 'This workspace uses its own eligible-model override.'
+                  : 'This workspace inherits the global eligible-model list.'}
+              </Text>
+            </SplitRow>
+          ) : null}
+          {catalog.localModels.length > 0 ? (
+            <Stack gap="xs">
+              <Text size="xs" weight="semibold" muted>
+                {`Detected local models (${catalog.eligible.length} eligible)`}
+              </Text>
+              {catalog.localModels.map((m) => {
+                const pos = catalog.eligible.indexOf(m.key)
+                return (
+                  <Box key={m.key} border radius="md" padding="xs" gap="xs">
+                    <SplitRow
+                      actions={
+                        <Row gap="xs" align="center">
+                          {pos > 0 ? <SmallAction label="Up" onPress={() => moveModel(m.key, -1)} /> : null}
+                          {pos >= 0 && pos < catalog.eligible.length - 1 ? (
+                            <SmallAction label="Down" onPress={() => moveModel(m.key, 1)} />
+                          ) : null}
+                          <SmallAction
+                            label={m.eligible ? 'Exclude' : 'Include'}
+                            onPress={() => toggleModel(m.key, m.eligible)}
+                          />
+                        </Row>
+                      }
+                    >
+                      <Row gap="xs" align="center" wrap>
+                        <Text size="xs" weight="medium">
+                          {m.key}
+                        </Text>
+                        <Badge tone={m.available ? (m.eligible ? 'success' : 'neutral') : 'warning'}>
+                          {!m.available ? 'unavailable' : m.eligible ? `#${pos + 1}` : 'off'}
+                        </Badge>
+                      </Row>
+                    </SplitRow>
+                  </Box>
+                )
+              })}
+            </Stack>
+          ) : (
+            <Text size="xs" muted>
+              No local models detected from Ollama, LM Studio, or vLLM yet.
+            </Text>
+          )}
+          {catalog.providers.filter((p) => !p.knownLocal).length > 0 ? (
+            <Stack gap="xs">
+              <Text size="xs" weight="semibold" muted>
+                Other OpenCode providers
+              </Text>
+              {catalog.providers
+                .filter((p) => !p.knownLocal)
+                .map((p) => (
+                  <SplitRow
+                    key={p.id}
+                    actions={
+                      <SmallAction
+                        label={p.customLocal ? 'Unmark local' : 'Mark local'}
+                        onPress={() => toggleCustomProvider(p.id, p.customLocal)}
+                      />
+                    }
+                  >
+                    <Row gap="xs" align="center">
+                      <Text size="xs">{p.name}</Text>
+                      <Text size="xs" muted>
+                        {`(${p.id})`}
+                      </Text>
+                      {p.customLocal ? <Badge tone="success">local</Badge> : null}
+                    </Row>
+                  </SplitRow>
+                ))}
+            </Stack>
+          ) : null}
+        </Stack>
+      ) : catalog && !catalog.available ? (
+        <Text size="xs" muted>
+          OpenCode local service was not reached; you can still edit eligible models and custom local providers below.
+        </Text>
+      ) : null}
+      <Collapsible title="Manual lists & workspace overrides" description="Edit eligible models, exclusions, custom local providers, or per-workspace overrides directly.">
+        <Stack gap="md">
+          <SettingRow spec={specOf('opencode_selected_models')} values={values} />
+          <SettingRow spec={specOf('opencode_excluded_models')} values={values} />
+          <SettingRow spec={specOf('opencode_custom_local_providers')} values={values} />
+          <SettingRow spec={specOf('opencode_workspace_overrides')} values={values} />
+        </Stack>
+      </Collapsible>
+      <NoteLine at="opencode-settings" />
+    </Stack>
+  )
+}
+
 function SettingsView() {
   const values = read(settings)
-  if (!values) return <Skeleton shape="text" lines={4} label="Loading settings" />
+  if (!values) {
+    if (read(settingsMissing)) {
+      return (
+        <Callout tone="warning" title="Couldn't load settings">
+          <Stack gap="xs">
+            <Text size="xs">The OAH worker did not respond.</Text>
+            <Row gap="xs">
+              <Button variant="outline" onPress={() => { set(settingsMissing, false); askSettings() }}>
+                Try again
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      )
+    }
+    return <Skeleton shape="text" lines={4} label="Loading settings" />
+  }
   return (
     <Stack gap="md">
       {/* What matters most first: how and when sessions hand off. */}
@@ -909,6 +1194,7 @@ function SettingsView() {
           ))}
         </Stack>
       </Collapsible>
+      <OpenCodeSettingsSection values={values} />
       <Text size="xs" muted>
         The same settings are on Orca's Settings page under Plugins → Auto Hand-off.
       </Text>
@@ -918,10 +1204,7 @@ function SettingsView() {
 }
 
 function ServiceSection({ provider, seats, snap, now }: { provider: Provider; seats: Snapshot['seats']; snap: Snapshot; now: number }) {
-  const seatOrder = snap.order?.[provider]
-  const displaySeats = seatOrder
-    ? [...seats].sort((a, b) => seatOrder.indexOf(a.key) - seatOrder.indexOf(b.key))
-    : seats
+  const displaySeats = seats
   const on = snap.services?.[provider] !== false
   const name = PROVIDER_NAME[provider]
   // Ready means there is room to hand off to: a limited account (cooling down) and a drained one
@@ -1140,7 +1423,7 @@ function History({ snap }: { snap: Snapshot }) {
     return (
       <Stack gap="sm">
         <Box maxWidth={360}>
-          <Image src="assets/brand/oah-flow.svg" alt="An account hand-off moving a session to an account with room" size="full" fit="contain" />
+          <Image src="assets/brand/oah-flow.png" alt="An account hand-off moving a session to an account with room" size="full" fit="contain" />
         </Box>
         <EmptyState title="No hand-offs yet" description="Hand-offs of the last 7 days appear here." icon="activity" />
       </Stack>
@@ -1177,8 +1460,8 @@ function History({ snap }: { snap: Snapshot }) {
                 <SplitRow min={140} actions={<RelativeTime at={h.at} format="short" muted />}>
                   <Row gap="xs" align="center" wrap>
                     <Text size="sm" weight="medium">
-                      {PROVIDER_NAME[h.provider] ?? h.provider} · {REASON_WORDS[h.reason] ?? h.reason}
-                      {(h.server ?? undefined) !== snap.server ? ` · ${h.server ?? 'this Mac'}` : ''}
+                      {HISTORY_PROVIDER_NAME[h.provider] ?? h.provider} · {REASON_WORDS[h.reason] ?? h.reason}
+                      {(h.server ?? undefined) !== snap.server ? ` · ${h.server ?? 'this machine'}` : ''}
                     </Text>
                     <Badge tone={RESULT_TONE[h.result] ?? 'neutral'}>{resultWords(h)}</Badge>
                   </Row>
@@ -1633,11 +1916,11 @@ function UpdateView() {
             ) : null}
             {u.run?.phase !== 'running' && u.latest ? (
               skipped ? (
-                <Button variant="ghost" onPress={() => updateAction('unskip', `Reminders for ${u.latest} are back.`)}>
+                <Button variant="ghost" disabled={isBusy('update:unskip')} onPress={() => updateAction('unskip', `Reminders for ${u.latest} are back.`)}>
                   Don't skip
                 </Button>
               ) : (
-                <Button variant="ghost" onPress={() => updateAction('skip', `Skipped ${u.latest}: no reminders for it.`)}>
+                <Button variant="ghost" disabled={isBusy('update:skip')} onPress={() => updateAction('skip', `Skipped ${u.latest}: no reminders for it.`)}>
                   Skip this version
                 </Button>
               )
@@ -1672,13 +1955,16 @@ function UpdateView() {
       {u.log.length ? (
         <Stack gap="xs">
           <Heading level={3}>Recent updates</Heading>
-          {u.log.slice(0, 5).map((e) => (
-            <Row key={`${e.at}-${e.result}`} gap="xs" align="center" wrap>
-              <Badge tone={LOG_WORDS[e.result].tone}>{LOG_WORDS[e.result].word}</Badge>
-              <Text size="xs">{`${e.from}${e.to ? ` → ${e.to}` : ''} · ${e.by === 'auto' ? 'automatically' : 'by you'}`}</Text>
-              <RelativeTime at={e.at} format="short" muted />
-            </Row>
-          ))}
+          {u.log.slice(0, 5).map((e) => {
+            const logWord = LOG_WORDS[e.result] ?? { word: e.result, tone: 'neutral' as Tone }
+            return (
+              <Row key={`${e.at}-${e.result}`} gap="xs" align="center" wrap>
+                <Badge tone={logWord.tone}>{logWord.word}</Badge>
+                <Text size="xs">{`${e.from}${e.to ? ` → ${e.to}` : ''} · ${e.by === 'auto' ? 'automatically' : 'by you'}`}</Text>
+                <RelativeTime at={e.at} format="short" muted />
+              </Row>
+            )
+          })}
         </Stack>
       ) : null}
 
@@ -1687,9 +1973,119 @@ function UpdateView() {
   )
 }
 
+function OpenCodeRecoveries({ snap }: { snap: Snapshot }) {
+  if (snap.server) return null
+  const items: OpenCodeRecoveryItem[] = snap.opencodeRecovery ?? []
+  if (items.length === 0) return null
+  const hasStopped = items.some((i) => i.status === 'stopped')
+  const tone: Tone = hasStopped ? 'warning' : 'neutral'
+  return (
+    <Callout tone={tone} title="OpenCode local recovery">
+      <Stack gap="xs">
+        {items.map((item) => {
+          const surface = item.surface === 'chat' ? 'Chat' : 'Terminal'
+          const label = item.title ? `${surface} · ${item.title}` : surface
+          const err = item.errorCategory ? ` · ${OPENCODE_ERROR_WORDS[item.errorCategory]}` : ''
+          const stop = item.stopReason ? OPENCODE_STOP_WORDS[item.stopReason] : undefined
+          return (
+            <SplitRow
+              key={item.sessionId}
+              actions={
+                item.canRetry ? (
+                  <SmallAction
+                    main
+                    label="Try again"
+                    disabled={isBusy(`oc-retry:${item.sessionId}`)}
+                    onPress={() =>
+                      act(
+                        `oc-retry:${item.sessionId}`,
+                        async () => {
+                          const res = await plugin.request('rotator.opencodeRetry', { sessionId: item.sessionId })
+                          return res.message
+                        },
+                        () => load()
+                      )
+                    }
+                  />
+                ) : null
+              }
+            >
+              <Stack gap="none">
+                <Row gap="xs" align="center" wrap>
+                  <Text size="xs" weight="medium">
+                    {label} · {item.currentModel}
+                  </Text>
+                  <Badge tone={item.status === 'stopped' ? 'warning' : item.status === 'succeeded' ? 'success' : 'neutral'}>
+                    {item.status === 'stopped'
+                      ? 'stopped'
+                      : item.status === 'succeeded'
+                        ? 'recovered'
+                        : `retry ${item.attempt}/${item.maxAttempts}`}
+                  </Badge>
+                </Row>
+                <Text size="xs" muted>
+                  {item.status === 'waiting' && item.nextRetryAt ? (
+                    <>
+                      Next attempt ({item.attempt + 1}/{item.maxAttempts}) <RelativeTime at={item.nextRetryAt} />
+                      {err}
+                    </>
+                  ) : item.status === 'retrying' ? (
+                    <>
+                      Continuing on {item.currentModel} (attempt {item.attempt}/{item.maxAttempts}){err}
+                    </>
+                  ) : item.status === 'stopped' ? (
+                    <>
+                      {stop ?? 'Stopped'}
+                      {item.retryAfterAt ? (
+                        <>
+                          {' · retry '}
+                          <RelativeTime at={item.retryAfterAt} />
+                        </>
+                      ) : null}
+                      {err}
+                    </>
+                  ) : (
+                    <>Recovered on {item.currentModel}</>
+                  )}
+                </Text>
+              </Stack>
+            </SplitRow>
+          )
+        })}
+      </Stack>
+    </Callout>
+  )
+}
+
 export default function Panel() {
   const snap = read(snapshot)
-  if (!snap) return <Skeleton shape="text" lines={6} label="Loading accounts" />
+  if (!snap) {
+    if (read(snapshotMissing)) {
+      return (
+        <Box maxWidth={PANEL_MAX}>
+          <Callout tone="warning" title="Couldn't load accounts">
+            <Stack gap="xs">
+              <Text size="xs">The OAH worker did not respond.</Text>
+              <Row gap="xs">
+                <Button
+                  variant="outline"
+                  onPress={() => {
+                    set(snapshotMissing, false)
+                    void load().catch(() => {
+                      if (read(snapshot) === null) set(snapshotMissing, true)
+                    })
+                  }}
+                >
+                  Try again
+                </Button>
+              </Row>
+            </Stack>
+          </Callout>
+        </Box>
+      )
+    }
+    return <Skeleton shape="text" lines={6} label="Loading accounts" />
+  }
   const stored = read(tab)
   const current = (TABS as readonly string[]).includes(stored) ? stored : 'accounts'
   return (
@@ -1703,7 +2099,7 @@ export default function Panel() {
         <Stack gap="xs">
           <Row gap="sm" align="center">
             <Box width={30} height={30} shrink={false}>
-              <Image src="assets/brand/oah-mark.svg" alt="" size="full" fit="contain" />
+              <Image src="assets/brand/oah-mark.png" alt="" size="full" fit="contain" />
             </Box>
             <Switch
               label={PANEL_TITLE}
@@ -1756,6 +2152,7 @@ export default function Panel() {
           </Callout>
         ) : null}
         <Waiting snap={snap} />
+        <OpenCodeRecoveries snap={snap} />
         {current !== 'update' ? <UpdateReminder /> : null}
         <NoteLine />
 

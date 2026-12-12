@@ -461,6 +461,54 @@ test('Claude auto-continue limit is handed off once even without a status event'
   await worker.deactivate()
 })
 
+test('Claude compaction session-limit error is handed off automatically', async () => {
+  const terminals = ['t1']
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'working', sessionId: 's1' }],
+    claudeTerminals: terminals,
+    tails: { t1: fx.CLAUDE_COMPACTION_SESSION_LIMIT },
+    redraw: true,
+    settings: { active_terminal: 'now' }
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  w.panes[0]!.state = 'waiting'
+  await w.rotator.tick()
+  terminals.splice(0, 1, 't2')
+  await w.rotator.tick()
+  assert.deepEqual(w.host.callsOf('agent.resume'), [{ workspaceId: 'w1', agent: 'claude', sessionId: 's1' }])
+  assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 't1' }])
+  assert.equal(stored(w).history.at(-1)?.result, 'resumed')
+  await worker.deactivate()
+})
+
+test('Claude compaction limit error without a reset time confirms immediately even when live reading has room', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'waiting', sessionId: 's1' }],
+    claudeTerminals: ['t1'],
+    tails: {
+      t1: [
+        '❯ /compact',
+        "  ⎿  Error during compaction: You've hit your 5-hour limit",
+        '───────────────────────────────────────────────',
+        '❯',
+        '───────────────────────────────────────────────',
+        '  ⏵⏵ bypass permissions on (shift+tab to cycle)'
+      ]
+    },
+    claudeUsage: { session: 10, weekly: 10 },
+    state: { paneSeat: { t1: 'claude:c1' } },
+    settings: { active_terminal: 'now' }
+  })
+  const worker = await w.mount()
+  await w.rotator.tick()
+  assert.deepEqual(w.host.callsOf('agent.resume'), [{ workspaceId: 'w1', agent: 'claude', sessionId: 's1' }])
+  assert.deepEqual(w.host.callsOf('terminal.close'), [{ terminalId: 't1' }])
+  assert.equal(stored(w).history.at(-1)?.result, 'resumed')
+  await worker.deactivate()
+})
+
 test('a Claude terminal with no verified session is reported once and can be recovered when Orca identifies it', async () => {
   const w = world({
     panes: [],
@@ -1515,7 +1563,7 @@ test('a service switched off is left alone; the others still switch', async () =
   assert.ok(w.cliCalls.includes('select claude c2'), w.cliCalls.join(','))
   const snap = await worker.request('rotator.snapshot', {})
   assert.equal(snap.services.claude, true)
-  await assert.rejects(worker.request('rotator.setService', { provider: 'gpt', enabled: true }))
+  await assert.rejects(worker.request('rotator.setService', { provider: 'gpt' as any, enabled: true }))
   await worker.deactivate()
 })
 
@@ -4289,7 +4337,7 @@ test('unsent text Orca reports apart from the screen: a limit does not close the
   assert.equal(w.host.callsOf('agent.resume').length, 0)
   assert.deepEqual(selects(w), [])
   assert.deepEqual(w.typed, [])
-  assert.deepEqual(notes(w), ['Claude hit its limit on one. Send or clear the text you were typing and the session hands off to two.'])
+  assert.deepEqual(notes(w), ['Claude: hit its limit on one. Send or clear the text you were typing and the session hands off to two.'])
   assert.ok(stored(w).waiting[0]?.draftAt)
   // Cleared: the next look carries the move out.
   delete drafts.t1
@@ -4376,7 +4424,7 @@ test('unsent text: a limit does not close the pane; it is said once and noted on
   assert.deepEqual(selects(w), [])
   assert.deepEqual(w.typed, [])
   assert.ok(w.panes.some((p) => p.terminalId === 't1'))
-  assert.deepEqual(notes(w), ['Claude hit its limit on one. Send or clear the text you were typing and the session hands off to two.'])
+  assert.deepEqual(notes(w), ['Claude: hit its limit on one. Send or clear the text you were typing and the session hands off to two.'])
   let state = stored(w)
   assert.equal(state.waiting.length, 1)
   assert.equal(state.waiting[0]!.reason, 'rate_limit')
@@ -4543,7 +4591,7 @@ test('unsent text: a Codex limit (handoff) launches nothing and closes nothing u
   await worker.emit('agent.status.changed', statusEvent('k1'))
   assert.equal(w.host.callsOf('agent.launch').length, 0)
   assert.equal(w.host.callsOf('terminal.close').length, 0)
-  assert.equal(notes(w).filter((n) => /^Codex hit its limit.*Send or clear/.test(n)).length, 1)
+  assert.equal(notes(w).filter((n) => /^Codex: hit its limit.*Send or clear/.test(n)).length, 1)
   w.tails.k1 = [...fx.CODEX_USAGE_LIMIT, '', '› Ask Codex to do anything', '  gpt-5 default · ~/projects/demo']
   await w.rotator.tick()
   assert.equal(w.host.callsOf('agent.launch').length, 1)
@@ -5580,7 +5628,7 @@ test('fail closed: when Orca cannot say what the input box holds, a limit does n
     assert.deepEqual(selects(w), [], how)
     assert.deepEqual(w.typed, [], how)
     // Said once, in plain words, and not as "the text you were typing": nobody knows there is any.
-    assert.deepEqual(notes(w), ['Claude hit its limit on one. Orca could not be asked whether the session is between turns with an empty input box, so it was not handed off. It hands off to two once that can be checked.'], how)
+    assert.deepEqual(notes(w), ['Claude: hit its limit on one. Orca could not be asked whether the session is between turns with an empty input box, so it was not handed off. It hands off to two once that can be checked.'], how)
     assert.equal(stored(w).history.at(-1)?.detail, 'could not check the session', how)
     assert.ok(stored(w).waiting[0]?.draftAt, how)
     // Orca answers again, and the box is empty: the next look carries the move out.
@@ -9957,8 +10005,9 @@ test('notifications: the service a notice is about is its title, and the rest it
   const { notice, NOTICE_TITLE } = await import('./core/labels.ts')
   assert.deepEqual(notice('Claude: one hit a usage limit; handed off to two.'), { title: 'Claude', body: 'one hit a usage limit; handed off to two.' })
   assert.deepEqual(notice('Antigravity: every account is used up.'), { title: 'Antigravity', body: 'every account is used up.' })
-  // A service OAH does not hand off is not one.
-  assert.deepEqual(notice('OpenCode: every account is used up.'), { title: NOTICE_TITLE, body: 'OpenCode: every account is used up.' })
+  assert.deepEqual(notice('OpenCode: every account is used up.'), { title: 'OpenCode', body: 'every account is used up.' })
+  // A service OAH does not handle is not one.
+  assert.deepEqual(notice('Cursor: every account is used up.'), { title: NOTICE_TITLE, body: 'Cursor: every account is used up.' })
   // Not a service's name, or no sentence after it: nothing is cut off.
   assert.deepEqual(notice('Note: nothing to do.'), { title: NOTICE_TITLE, body: 'Note: nothing to do.' })
   assert.deepEqual(notice('Limit detected · session ID unavailable'), { title: NOTICE_TITLE, body: 'Limit detected · session ID unavailable' })
@@ -10818,5 +10867,43 @@ test("Orca moved a Claude session at a limit with no known reset time (banner or
   const moved = movedByOrca(w)[0]!
   assert.ok(health?.cooldownUntil, 'cooled')
   assert.ok(health!.cooldownUntil! - moved.at >= 5 * 3_600_000 - 60_000, `cooled ${Math.round((health!.cooldownUntil! - moved.at) / 60_000)} min`)
+  await worker.deactivate()
+})
+
+test("A Claude terminal limit left to Orca sets the next tick for when Orca's 30 s are up, so OAH's hand-off is not a period late", async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    orcaVersion: '1.4.304',
+    orcaSwitchesChatsAtLimit: async () => true
+  })
+  const worker = await w.mount()
+  assert.equal(w.rotator.countdownDueIn(), undefined)
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.equal(w.host.callsOf('agent.resume').length, 0, 'Orca gets the first go')
+  assert.equal(w.rotator.countdownDueIn(), 30_000)
+  w.advance(12_000)
+  assert.equal(w.rotator.countdownDueIn(), 18_000)
+  w.advance(18_000)
+  assert.equal(w.rotator.countdownDueIn(), undefined, 'up: the ordinary tick hands it off')
+  await worker.deactivate()
+})
+
+test('Auto (smart) mode ignores Orca account order for headroom/expiring selection while keeping snap.order', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    orcaOrder: { claude: ['claude:c1', 'claude:c2', 'claude:c3'] },
+    inactiveClaude: {
+      c2: { session: 80, weekly: 80 },
+      c3: { session: 5, weekly: 5 }
+    },
+    settings: { pick: 'smart', active_terminal: 'now' }
+  })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  // c3 has far more headroom than c2, so Smart picks c3 despite Orca listing c2 ahead of c3.
+  assert.deepEqual(selects(w), ['select claude c3'])
+  assert.deepEqual(w.rotator.snapshot().order?.claude, ['claude:c1', 'claude:c2', 'claude:c3'])
   await worker.deactivate()
 })

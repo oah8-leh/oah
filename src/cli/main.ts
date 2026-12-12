@@ -1,4 +1,5 @@
 // Executable entrypoint for the `oah` CLI.
+import { unrefTimer } from '../core/types.ts'
 import { OahClient } from './client.ts'
 import { runCli } from './commands.ts'
 import { runSession } from './session.ts'
@@ -34,7 +35,7 @@ function readBoundedStdin(timeoutMs = 200, maxBytes = 65_536): Promise<string | 
       if (total >= maxBytes) finish()
     }
     const timer = setTimeout(finish, timeoutMs)
-    ;(timer as unknown as { unref?: () => void }).unref?.()
+    unrefTimer(timer)
     process.stdin.on('data', onData)
     process.stdin.on('end', finish)
     process.stdin.on('error', finish)
@@ -43,13 +44,14 @@ function readBoundedStdin(timeoutMs = 200, maxBytes = 65_536): Promise<string | 
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2)
+  const wantHelp = args.includes('-h') || args.includes('--help')
   const [command, provider] = args
-  if (command === 'statusline' && (provider === 'antigravity' || provider === 'codex')) {
+  if (!wantHelp && command === 'statusline' && (provider === 'antigravity' || provider === 'codex')) {
     await runFooter(provider)
     return
   }
   const client = new OahClient()
-  if (args[0] === 'session') {
+  if (!wantHelp && args[0] === 'session') {
     await runSession(client)
     process.exit(0)
   }
@@ -61,6 +63,11 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  process.stderr.write(`oah: ${String((err as Error)?.message ?? err)}\n`)
+  const msg = String((err as Error)?.message ?? err)
+  if (process.argv.includes('--json')) {
+    process.stdout.write(`${JSON.stringify({ ok: false, error: { message: msg } }, null, 2)}\n`)
+  } else {
+    process.stderr.write(`oah: ${msg}\n`)
+  }
   process.exit(1)
 })

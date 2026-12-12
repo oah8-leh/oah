@@ -12,20 +12,60 @@ export type CliOutput = {
   stderr: string
 }
 
+const VALUE_FLAGS = new Set(['limit', 'session', 'terminal', 'workspace', 'cwd', 'error', 'server'])
+const BOOL_FLAGS = new Set(['json', 'force', 'help'])
+
 function parseArgs(argv: readonly string[]): { words: string[]; flags: Record<string, string | boolean> } {
   const words: string[] = []
   const flags: Record<string, string | boolean> = {}
+  let positionalOnly = false
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!
-    if (a === '--json' || a === '--force' || a === '-h' || a === '--help') {
-      flags[a === '-h' ? 'help' : a.replace(/^--/, '')] = true
-    } else if (a === '--limit' || a === '--port' || a === '--priority' || a === '--session' || a === '--terminal' || a === '--workspace' || a === '--cwd' || a === '--error' || a === '--server') {
-      flags[a.slice(2)] = argv[++i] ?? ''
-    } else {
-      words.push(a)
+    if (!positionalOnly && a === '--') {
+      positionalOnly = true
+      continue
     }
+    if (!positionalOnly && a === '-h') {
+      flags.help = true
+      continue
+    }
+    if (!positionalOnly && a.startsWith('--')) {
+      const eq = a.indexOf('=')
+      const name = eq >= 0 ? a.slice(2, eq) : a.slice(2)
+      const inlineVal = eq >= 0 ? a.slice(eq + 1) : undefined
+      if (BOOL_FLAGS.has(name)) {
+        if (inlineVal !== undefined) throw new Error(`Flag --${name} does not take a value.`)
+        flags[name] = true
+        continue
+      }
+      if (VALUE_FLAGS.has(name)) {
+        if (inlineVal !== undefined) {
+          flags[name] = inlineVal
+        } else {
+          const next = argv[i + 1]
+          if (next === undefined || /^-(?!\d)/.test(next)) {
+            throw new Error(`Flag --${name} requires a value.`)
+          }
+          flags[name] = next
+          i++
+        }
+        continue
+      }
+      throw new Error(`Unknown flag "--${name}". Run \`oah help\`.`)
+    }
+    if (!positionalOnly && /^-(?!\d)/.test(a)) {
+      throw new Error(`Unknown flag "${a}". Run \`oah help\`.`)
+    }
+    words.push(a)
   }
   return { words, flags }
+}
+
+function parseLimit(raw: string | boolean | undefined, fallback = 50): number {
+  if (raw === undefined) return fallback
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`Invalid --limit value "${String(raw)}". Expected a positive integer.`)
+  return n
 }
 
 function parseOnOff(word: string | undefined, fallback?: boolean): boolean {
@@ -50,15 +90,15 @@ export async function runCli(
   client: OahClient,
   opts: { autoStart?: boolean; now?: () => number; stdin?: string } = {}
 ): Promise<CliOutput> {
-  const { words, flags } = parseArgs(argv)
-  const json = flags.json === true
-  const ok = (text: string, data?: unknown): CliOutput => ({
-    code: 0,
+  const json = argv.includes('--json')
+  const ok = (text: string, data?: unknown, code = 0): CliOutput => ({
+    code,
     stdout: `${json ? JSON.stringify(data ?? { message: text }, null, 2) : text}\n`,
     stderr: ''
   })
 
   try {
+    const { words, flags } = parseArgs(argv)
     if (flags.help || words[0] === 'help') return ok(HELP_TEXT, { help: HELP_TEXT })
 
     const cmd = words[0] ?? 'status'
@@ -86,8 +126,9 @@ export async function runCli(
       if (sub === 'logs') {
         const logFile = logPathFor(client.home)
         if (!existsSync(logFile)) return ok('No daemon log yet.', { logFile, lines: [] })
-        const lines = readFileSync(logFile, 'utf8').trim().split('\n')
-        const limit = Number(flags.limit) > 0 ? Number(flags.limit) : 50
+        const trimmed = readFileSync(logFile, 'utf8').trim()
+        const lines = trimmed ? trimmed.split('\n') : []
+        const limit = parseLimit(flags.limit)
         const tail = lines.slice(-limit)
         return ok(tail.join('\n'), { logFile, lines: tail })
       }
@@ -122,7 +163,7 @@ export async function runCli(
         return ok(formatStatus(data, VERSION, opts.now?.()), data)
       }
       case 'history': {
-        const limit = Number(flags.limit) > 0 ? Number(flags.limit) : 50
+        const limit = parseLimit(flags.limit)
         const data = await client.call<HistoryEntry[]>('history', { limit })
         return ok(formatHistory(data), data)
       }
@@ -133,7 +174,7 @@ export async function runCli(
           res = await client.call('switchTo', { target: { seatKey: seat.key, server }, acceptDraft: true, draft: res.draft }, 120_000)
         }
         const extra = res.draft ? '\nRun again with --force to hand it off anyway; that text will be lost.' : ''
-        return ok(`${res.message}${extra}`, res)
+        return ok(`${res.message}${extra}`, res, res.draft ? 2 : 0)
       }
       case 'handoff': {
         const res = await client.call<{ message: string }>('handoff', {}, 120_000)
@@ -313,7 +354,8 @@ export async function runCli(
         }
         if (sub === 'import') {
           const file = words[2]
-          if (!file || !existsSync(file)) throw new Error('Usage: oah sync import <config.json>')
+          if (!file) throw new Error('Usage: oah sync import <config.json>')
+          if (!existsSync(file)) throw new Error(`File not found: ${file}`)
           const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
           const res = await client.call('sync.import', { config: parsed })
           return ok(`Imported config from ${file}`, res)

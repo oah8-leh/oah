@@ -1,7 +1,8 @@
 // The console status line's side effects: the script and status file under `~/.orca/account-
 // rotator/`, and the focused workspace's `.claude/settings.local.json`. `Files` is injected so the
 // worker tests run against memory; `nodeFiles` is what Orca runs.
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname } from 'node:path'
 import { hostFromWorkspaceIdentity, type Deps } from './engine.ts'
@@ -19,8 +20,7 @@ import {
   isInstalledIn,
   needsUpgrade
 } from './statusline.ts'
-import type { ConsoleLineState } from '../protocol'
-import type { Snapshot } from './types.ts'
+import type { ConsoleLineState, Snapshot } from './types.ts'
 
 export type Files = {
   home: string
@@ -51,10 +51,22 @@ export function nodeFiles(): Files {
       const dir = dirname(path)
       mkdirSync(dir, { recursive: true, ...(dirMode !== undefined ? { mode: dirMode } : {}) })
       if (dirMode !== undefined) chmodSync(dir, dirMode)
-      const tmp = `${path}.tmp-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
-      writeFileSync(tmp, text, { encoding: 'utf8', mode: mode ?? 0o644 })
-      if (mode !== undefined) chmodSync(tmp, mode)
-      renameSync(tmp, path)
+      if (existsSync(path) && lstatSync(path).isSymbolicLink()) {
+        throw new Error(`Refusing to overwrite symlink: ${path}`)
+      }
+      const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`
+      try {
+        writeFileSync(tmp, text, { encoding: 'utf8', mode: mode ?? 0o644, flag: 'wx' })
+        if (mode !== undefined) chmodSync(tmp, mode)
+        renameSync(tmp, path)
+      } catch (err) {
+        try {
+          if (existsSync(tmp)) unlinkSync(tmp)
+        } catch {
+          // Ignore cleanup failure.
+        }
+        throw err
+      }
     },
     remove(path) {
       try {
@@ -218,9 +230,9 @@ export class ConsoleStatusLine {
       const { format, barWidth } = await this.format()
       const text = renderStatusFile(snapshot, format, this.ctx.now(), barWidth, this.configDirs(snapshot))
       if (text === this.lastStatus) return
-      this.lastStatus = text
       this.ensureScript()
       this.files.write(this.statusPath, text, PRIVATE_FILE, PRIVATE_DIR)
+      this.lastStatus = text
     } catch (error) {
       this.ctx.log(`console status line: cannot write ${this.statusPath}: ${String((error as Error)?.message ?? error)}`)
     }

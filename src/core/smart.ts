@@ -127,6 +127,7 @@ export function assess(
   const runway = runwayOf(samples, now, 1, pacedWindows(samples, model, rotateModel))
   const base = { left, rate, runwayMs: runway?.ms ?? null }
   const cooling = !!health?.cooldownUntil && health.cooldownUntil > now
+  if (u.reason === 'sign-in') return { ...base, state: 'out', over: false }
   if (!u.known) return { ...base, state: cooling ? 'out' : 'unknown', over: false }
   const session = current(u.session, now)
   const weekly = current(u.weekly, now)

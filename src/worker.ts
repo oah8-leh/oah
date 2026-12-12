@@ -6,6 +6,7 @@ import { nodeCli } from './core/cli.ts'
 import { Rotator, type Deps, type StatusEvent } from './core/engine.ts'
 import { NOTICE_TITLE, PROVIDER_NAME } from './core/labels.ts'
 import { ALL_SETTINGS, checked, LEGACY_KEYS, settingValues, upgradedValues, wasManual, type SettingValues } from './core/settings.ts'
+import { DEFAULT_OPENCODE_CONTINUE_PROMPT, parseListSetting, parseWorkspaceOverrides } from './core/opencode-recovery.ts'
 import { LIVE_KEY, liveFileName } from './core/live-usage.ts'
 import { DATA_DIR, LIVE_DIR } from './core/statusline.ts'
 import { ConsoleStatusLine, nodeFiles, memoryFiles, type Files } from './core/statusline-files.ts'
@@ -142,7 +143,16 @@ export function configFrom(s: Record<string, unknown>): Config {
     directQuota: v.direct_quota !== false,
     awayMinutes: num('away_minutes'),
     modelWindowPolicy: v.model_window_policy as Config['modelWindowPolicy'],
-    services: Object.fromEntries(PROVIDERS.map((p) => [p, typeof s[`service_${p}`] === 'boolean' ? s[`service_${p}`] : d.services[p]])) as Config['services']
+    services: Object.fromEntries(PROVIDERS.map((p) => [p, typeof s[`service_${p}`] === 'boolean' ? s[`service_${p}`] : d.services[p]])) as Config['services'],
+    opencodeRecovery: {
+      allDetected: v.opencode_all_detected === true,
+      selectedModels: parseListSetting(str('opencode_selected_models')),
+      excludedModels: parseListSetting(str('opencode_excluded_models')),
+      customLocalProviders: parseListSetting(str('opencode_custom_local_providers')),
+      workspaceOverrides: parseWorkspaceOverrides(str('opencode_workspace_overrides')),
+      maxRetries: num('opencode_max_retries'),
+      continuePrompt: str('opencode_continue_prompt').trim() || DEFAULT_OPENCODE_CONTINUE_PROMPT
+    }
   }
 }
 

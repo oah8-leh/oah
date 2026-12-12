@@ -33,4 +33,6 @@ The daemon's settings, history and usage live in `~/.orca/oah` and survive a re-
 npm run typecheck
 npm run test:plugin    # the engine tests; they need `orca plugin test`, not plain `node --test`
 npm run test:cli
+npm run validate
+orca plugin check . --json
 ```

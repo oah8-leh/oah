@@ -77,11 +77,39 @@ export function isAgentCommand(command: string): boolean {
   return !!script && ['node', 'bun', 'deno'].includes(base(program)) && AGENTS.has(scriptName(script))
 }
 
+const SECRET_FLAG = /^--?(?:token|api[-_]?key|key|password|passwd|secret|auth|bearer|credential)(?:=.*)?$/i
+
+function redactArgs(args: string[]): string[] {
+  const out: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    if (SECRET_FLAG.test(a)) {
+      const eq = a.indexOf('=')
+      if (eq >= 0) {
+        out.push(`${a.slice(0, eq + 1)}[redacted]`)
+      } else {
+        out.push(a)
+        if (i + 1 < args.length && !args[i + 1]!.startsWith('-')) {
+          out.push('[redacted]')
+          i++
+        }
+      }
+      continue
+    }
+    if (/^bearer\s+/i.test(a)) {
+      out.push('Bearer [redacted]')
+      continue
+    }
+    out.push(a)
+  }
+  return out
+}
+
 /** How a job is named: the program's own name and its arguments, without its folder or its
  *  environment, at most JOB_NAME_MAX characters (`node vite --port 5173`). */
 export function jobName(command: string): string {
   const [program = '', ...rest] = argsOf(command)
-  const name = [base(program), ...rest].join(' ')
+  const name = [base(program), ...redactArgs(rest)].join(' ')
   return name.length > JOB_NAME_MAX ? `${name.slice(0, JOB_NAME_MAX - 1)}…` : name
 }
 

@@ -3,8 +3,8 @@
   "id": "oah",
   "publisher": "oah8-leh",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.18.0",
-  "description": "Quota-aware terminal hand-offs for Claude, Codex and Antigravity. OAH reads Orca's account order and paused accounts, and handles early moves, fallback, reset waits and terminal cases Orca cannot move. Its name also echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’. Requires Orca's automatic account switching setting.",
+  "version": "0.19.0",
+  "description": "Quota-aware terminal hand-offs for Claude, Codex and Antigravity, plus resilient local-model auto-continue and fallback for OpenCode. OAH reads Orca's account order and paused accounts, and handles early moves, fallback, reset waits and terminal cases Orca cannot move. Its name also echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’. Requires Orca's automatic account switching setting.",
   "author": {
     "name": "ngoohebi",
     "url": "https://github.com/ngoohebi"
@@ -21,7 +21,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.18.0",
+        "title": "OAH (Orca Auto Hand-off) v0.19.0",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -307,6 +307,55 @@
         "type": "string",
         "default": "",
         "description": "An optional first line of the Claude status line. Empty = account rows only. In the panel: under the Claude Status line switch."
+      },
+      {
+        "key": "opencode_all_detected",
+        "title": "OpenCode local recovery: All detected local models",
+        "type": "boolean",
+        "default": false,
+        "description": "Automatically include newly discovered local models from Ollama, LM Studio, vLLM, and any custom local providers. Off: only models in your explicit eligible list are recovered."
+      },
+      {
+        "key": "opencode_selected_models",
+        "title": "OpenCode local recovery: Eligible local models",
+        "type": "string",
+        "default": "",
+        "description": "Ordered list of local models (provider/model, comma-separated) eligible for automatic recovery and fallback. Selecting models enables recovery automatically."
+      },
+      {
+        "key": "opencode_excluded_models",
+        "title": "OpenCode local recovery: Excluded local models",
+        "type": "string",
+        "default": "",
+        "description": "Local models (provider/model, comma-separated) excluded from automatic recovery, including in All detected local models mode."
+      },
+      {
+        "key": "opencode_custom_local_providers",
+        "title": "OpenCode local recovery: Custom local providers",
+        "type": "string",
+        "default": "",
+        "description": "Additional configured OpenCode provider IDs (comma-separated) explicitly treated as local alongside Ollama, LM Studio, and vLLM."
+      },
+      {
+        "key": "opencode_workspace_overrides",
+        "title": "OpenCode local recovery: Workspace model overrides",
+        "type": "string",
+        "default": "",
+        "description": "Optional JSON object mapping a workspace ID or folder path to { allDetected, selectedModels, excludedModels }. Replaces the global list for that workspace."
+      },
+      {
+        "key": "opencode_max_retries",
+        "title": "OpenCode local recovery: Recovery attempts",
+        "type": "number",
+        "default": 6,
+        "description": "Shared maximum automatic recovery sends per failed turn across all eligible local models (excluding the original failed request). 0 to 50."
+      },
+      {
+        "key": "opencode_continue_prompt",
+        "title": "OpenCode local recovery: Continuation prompt",
+        "type": "string",
+        "default": "Continue where you left off.",
+        "description": "Brief continuation prompt sent when retrying or after switching to a fallback local model."
       },
       {
         "key": "update_check",
