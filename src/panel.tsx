@@ -977,15 +977,6 @@ function OpenCodeSettingsSection({ values }: { values: SettingValues }) {
     }
   }
 
-  const moveModel = (modelKey: string, by: -1 | 1) => {
-    const base = catalog?.eligible.length ? [...catalog.eligible] : [...selected]
-    const idx = base.indexOf(modelKey)
-    const to = idx + by
-    if (idx < 0 || to < 0 || to >= base.length) return
-    ;[base[idx], base[to]] = [base[to]!, base[idx]!]
-    saveOpenCodeKey('opencode_selected_models', base.join(', '), `Moved ${modelKey} ${by < 0 ? 'up' : 'down'}`)
-  }
-
   const toggleCustomProvider = (providerId: string, currentlyCustom: boolean) => {
     const next = currentlyCustom
       ? customProviders.filter((p) => p.toLowerCase() !== providerId.toLowerCase())
@@ -1033,7 +1024,7 @@ function OpenCodeSettingsSection({ values }: { values: SettingValues }) {
         <Heading level={2}>OpenCode local recovery</Heading>
       </SplitRow>
       <Text size="xs" muted>
-        Automatically retries transient failures on local OpenCode models (Ollama, LM Studio, vLLM, or custom local providers) and falls back across eligible models in order. Selecting models or enabling All detected local models turns recovery on.
+        Automatically retries transient failures on local OpenCode models (Ollama, LM Studio, vLLM, or custom local providers) without switching models. Selecting models or enabling All detected local models turns recovery on.
       </Text>
       <SettingRow spec={specOf('opencode_all_detected')} values={values} />
       <Columns
@@ -1065,22 +1056,14 @@ function OpenCodeSettingsSection({ values }: { values: SettingValues }) {
               <Text size="xs" weight="semibold" muted>
                 {`Detected local models (${catalog.eligible.length} eligible)`}
               </Text>
-              {catalog.localModels.map((m) => {
-                const pos = catalog.eligible.indexOf(m.key)
-                return (
+              {catalog.localModels.map((m) => (
                   <Box key={m.key} border radius="md" padding="xs" gap="xs">
                     <SplitRow
                       actions={
-                        <Row gap="xs" align="center">
-                          {pos > 0 ? <SmallAction label="Up" onPress={() => moveModel(m.key, -1)} /> : null}
-                          {pos >= 0 && pos < catalog.eligible.length - 1 ? (
-                            <SmallAction label="Down" onPress={() => moveModel(m.key, 1)} />
-                          ) : null}
-                          <SmallAction
-                            label={m.eligible ? 'Exclude' : 'Include'}
-                            onPress={() => toggleModel(m.key, m.eligible)}
-                          />
-                        </Row>
+                        <SmallAction
+                          label={m.eligible ? 'Exclude' : 'Include'}
+                          onPress={() => toggleModel(m.key, m.eligible)}
+                        />
                       }
                     >
                       <Row gap="xs" align="center" wrap>
@@ -1088,13 +1071,12 @@ function OpenCodeSettingsSection({ values }: { values: SettingValues }) {
                           {m.key}
                         </Text>
                         <Badge tone={m.available ? (m.eligible ? 'success' : 'neutral') : 'warning'}>
-                          {!m.available ? 'unavailable' : m.eligible ? `#${pos + 1}` : 'off'}
+                          {!m.available ? 'unavailable' : m.eligible ? 'on' : 'off'}
                         </Badge>
                       </Row>
                     </SplitRow>
                   </Box>
-                )
-              })}
+              ))}
             </Stack>
           ) : (
             <Text size="xs" muted>

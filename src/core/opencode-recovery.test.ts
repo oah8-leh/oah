@@ -126,39 +126,34 @@ test('classifyOpenCodeError accepts transient failures and rejects auth, config,
   })
 })
 
-test('pickNextRecoveryTarget retries current once, advances in order, skips unavailable, wraps around, and respects 6-attempt budget', () => {
+test('pickNextRecoveryTarget only retries current eligible available model, never switches models, and respects 6-attempt budget', () => {
   const eligible = ['lmstudio/a', 'ollama/b', 'vllm/c']
   const available = new Set(['lmstudio/a', 'vllm/c']) // ollama/b is unavailable
 
-  // Failure 1 on A: retry A once.
+  // Failure 1 on A: retry A (no switch).
   assert.deepEqual(
     pickNextRecoveryTarget({ currentModel: 'lmstudio/a', eligible, available, totalAttempts: 0, attemptsOnCurrent: 0, maxRetries: 6 }),
     { ok: true, model: 'lmstudio/a', switched: false }
   )
-  // Failure 2 on A: skip unavailable B, switch to C.
+  // Failure 2 on A: still retries A, never switches to C.
   assert.deepEqual(
     pickNextRecoveryTarget({ currentModel: 'lmstudio/a', eligible, available, totalAttempts: 1, attemptsOnCurrent: 1, maxRetries: 6 }),
-    { ok: true, model: 'vllm/c', switched: true }
+    { ok: true, model: 'lmstudio/a', switched: false }
   )
-  // Failure 3 on C: wrap around to A.
+  // Failure on unavailable model B: stops instead of switching to A or C.
   assert.deepEqual(
-    pickNextRecoveryTarget({ currentModel: 'vllm/c', eligible, available, totalAttempts: 2, attemptsOnCurrent: 1, maxRetries: 6 }),
-    { ok: true, model: 'lmstudio/a', switched: true }
+    pickNextRecoveryTarget({ currentModel: 'ollama/b', eligible, available, totalAttempts: 0, attemptsOnCurrent: 0, maxRetries: 6 }),
+    { ok: false, stopReason: 'no_available_models' }
   )
   // Budget exhausted at 6 attempts.
   assert.deepEqual(
-    pickNextRecoveryTarget({ currentModel: 'lmstudio/a', eligible, available, totalAttempts: 6, attemptsOnCurrent: 1, maxRetries: 6 }),
+    pickNextRecoveryTarget({ currentModel: 'lmstudio/a', eligible, available, totalAttempts: 6, attemptsOnCurrent: 6, maxRetries: 6 }),
     { ok: false, stopReason: 'retry_limit' }
   )
-  // Single eligible model still wraps up to 6 retries.
-  assert.deepEqual(
-    pickNextRecoveryTarget({ currentModel: 'lmstudio/a', eligible: ['lmstudio/a'], available: new Set(['lmstudio/a']), totalAttempts: 3, attemptsOnCurrent: 3, maxRetries: 6 }),
-    { ok: true, model: 'lmstudio/a', switched: false }
-  )
-  // Manual Try again starts from first available eligible model.
+  // Manual Try again retries the current model without switching.
   assert.deepEqual(
     pickNextRecoveryTarget({ currentModel: 'vllm/c', eligible, available, totalAttempts: 0, attemptsOnCurrent: 0, maxRetries: 6, fromFirst: true }),
-    { ok: true, model: 'lmstudio/a', switched: true }
+    { ok: true, model: 'vllm/c', switched: false }
   )
 })
 
@@ -311,7 +306,7 @@ function makeHarness(opts: {
   }
 }
 
-test('end-to-end terminal recovery: draft guard, retry current once, switch model, keep model and reset budget on success', async () => {
+test('end-to-end terminal recovery: draft guard, retries same model without switching, and resets budget on success', async () => {
   const h = makeHarness({
     sessions: [
       {
@@ -353,7 +348,7 @@ test('end-to-end terminal recovery: draft guard, retry current once, switch mode
   assert.deepEqual(h.prompted, [{ sessionId: 'ses_1', text: 'Continue where you left off.' }])
   assert.equal(h.mgr.items()[0]?.attempt, 1)
 
-  // Second transient failure -> switches to second eligible model (ollama/qwen3:32b).
+  // Second transient failure -> retries the same model (lmstudio/google/gemma-4-31b), never switches.
   h.idleMessages.ses_1 = {
     id: 'idle_2',
     created: 1_010_000,
@@ -364,24 +359,25 @@ test('end-to-end terminal recovery: draft guard, retry current once, switch mode
   assert.equal(h.mgr.items()[0]?.status, 'waiting')
   h.advance(5_000)
   await h.mgr.tick()
-  assert.deepEqual(h.switched, [{ sessionId: 'ses_1', providerID: 'ollama', id: 'qwen3:32b' }])
+  assert.deepEqual(h.switched, [])
   assert.equal(h.prompted.length, 2)
-  assert.equal(h.mgr.items()[0]?.currentModel, 'ollama/qwen3:32b')
+  assert.equal(h.mgr.items()[0]?.currentModel, 'lmstudio/google/gemma-4-31b')
   assert.equal(h.mgr.items()[0]?.attempt, 2)
 
-  // Assistant turn succeeds -> stays on ollama/qwen3:32b and resets retry budget.
+  // Assistant turn succeeds -> stays on lmstudio/google/gemma-4-31b and resets retry budget.
   h.sessions[0]!.outcome = 'succeeded'
   await h.mgr.tick()
   assert.equal(h.mgr.items()[0]?.status, 'succeeded')
   assert.equal(h.mgr.items()[0]?.attempt, 0)
-  assert.equal(h.mgr.items()[0]?.currentModel, 'ollama/qwen3:32b')
+  assert.equal(h.mgr.items()[0]?.currentModel, 'lmstudio/google/gemma-4-31b')
 
   // Verify Q31: no raw error text or conversation content leaked into history.
   const serialized = JSON.stringify(h.history)
   assert.ok(!serialized.includes('secret user context'))
   assert.ok(h.history.some((e) => e.outcome === 'retried' && e.errorCategory === 'network'))
-  assert.ok(h.history.some((e) => e.outcome === 'model_switched' && e.toModel === 'ollama/qwen3:32b'))
-  assert.ok(h.history.some((e) => e.outcome === 'succeeded' && e.toModel === 'ollama/qwen3:32b'))
+  assert.ok(h.history.some((e) => e.outcome === 'retried' && e.errorCategory === 'overload' && e.toModel === 'lmstudio/google/gemma-4-31b'))
+  assert.ok(!h.history.some((e) => e.outcome === 'model_switched'))
+  assert.ok(h.history.some((e) => e.outcome === 'succeeded' && e.toModel === 'lmstudio/google/gemma-4-31b'))
 })
 
 test('Orca chat recovery supports in-place orca agent send fallback on same-model retry and Retry-After > 2 min stop + manual Try again', async () => {
@@ -416,16 +412,15 @@ test('Orca chat recovery supports in-place orca agent send fallback on same-mode
   assert.equal(item?.canRetry, true)
   assert.equal(h.notices.length, 1)
 
-  // Manual Try again starts from first eligible model (lmstudio/google/gemma-4-31b); switches model + prompts.
+  // Manual Try again retries the current model (ollama/qwen3:32b) without switching models.
   h.setFailSendPrompt(false)
   const res = await h.mgr.retryNow('ses_chat')
   assert.equal(res.ok, true)
-  assert.deepEqual(h.switched, [{ sessionId: 'ses_chat', providerID: 'lmstudio', id: 'google/gemma-4-31b' }])
+  assert.deepEqual(h.switched, [])
   assert.equal(h.prompted.length, 1)
 
   // Now simulate same-model retry on chat where OpenCode prompt fails -> falls back to orca.sendChat.
   h.setFailSendPrompt(true)
-  h.setConfig({ selectedModels: ['lmstudio/google/gemma-4-31b'] })
   const res2 = await h.mgr.retryNow('ses_chat')
   assert.equal(res2.ok, true)
   assert.deepEqual(h.chatSent, [{ orcaSessionId: 'orca-chat-1', text: 'Continue where you left off.' }])

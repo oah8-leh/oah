@@ -1,4 +1,4 @@
-// Resilient auto-continue and model-fallback recovery for local LLMs run through OpenCode.
+// Resilient auto-continue retry recovery for local LLMs run through OpenCode.
 // Pure domain rules + stateful coordinator. Never stores conversation content or raw error text.
 
 export const OPENCODE_AGENTS = ['opencode', 'opencode2'] as const
@@ -511,7 +511,7 @@ export function classifyOpenCodeError(
   return { transient: false, category: 'other' }
 }
 
-/** Picks the next eligible & available model within the shared retry budget (Q10, Q17, Q25, Q32, Q38, Q39, Q41). */
+/** Retries the current local model when it is eligible and available, within the retry budget. Never switches models. */
 export function pickNextRecoveryTarget(params: {
   currentModel: string
   eligible: readonly string[]
@@ -521,32 +521,14 @@ export function pickNextRecoveryTarget(params: {
   maxRetries: number
   fromFirst?: boolean
 }):
-  | { ok: true; model: string; switched: boolean }
+  | { ok: true; model: string; switched: false }
   | { ok: false; stopReason: 'retry_limit' | 'no_available_models' } {
-  const { currentModel, eligible, available, totalAttempts, attemptsOnCurrent, maxRetries, fromFirst } = params
+  const { currentModel, eligible, available, totalAttempts, maxRetries } = params
   if (maxRetries <= 0 || totalAttempts >= maxRetries) {
     return { ok: false, stopReason: 'retry_limit' }
   }
-  const availableEligible = eligible.filter((m) => available.has(m))
-  if (availableEligible.length === 0) {
-    return { ok: false, stopReason: 'no_available_models' }
-  }
-  if (fromFirst) {
-    const first = availableEligible[0]!
-    return { ok: true, model: first, switched: first !== currentModel }
-  }
-  // Q10, Q32: retry the current model once first if it is eligible and available.
-  if (attemptsOnCurrent === 0 && eligible.includes(currentModel) && available.has(currentModel)) {
+  if (eligible.includes(currentModel) && available.has(currentModel)) {
     return { ok: true, model: currentModel, switched: false }
-  }
-  // Q25, Q32, Q41: advance through eligible models in order, wrapping around and skipping unavailable models.
-  const idx = eligible.indexOf(currentModel)
-  const start = idx >= 0 ? idx + 1 : 0
-  for (let step = 0; step < eligible.length; step++) {
-    const candidate = eligible[(start + step) % eligible.length]!
-    if (available.has(candidate)) {
-      return { ok: true, model: candidate, switched: candidate !== currentModel }
-    }
   }
   return { ok: false, stopReason: 'no_available_models' }
 }
@@ -581,7 +563,7 @@ export const OPENCODE_ERROR_WORDS: Record<OpenCodeErrorCategory, string> = {
 
 export const OPENCODE_STOP_WORDS: Record<OpenCodeStopReason, string> = {
   retry_limit: 'reached retry limit',
-  no_available_models: 'no eligible local models available',
+  no_available_models: 'local model is not eligible or available',
   retry_after_exceeded: 'provider requested wait over 2 min',
   unsent_draft: 'paused for unsent text in input box',
   unchecked_draft: 'could not confirm input box is empty',
@@ -1122,7 +1104,7 @@ export class OpenCodeRecoveryManager {
         'OpenCode',
         next.stopReason === 'retry_limit'
           ? `${currentModel} recovery stopped — reached ${cfg.maxRetries} automatic recovery attempts (${OPENCODE_ERROR_WORDS[classified.category]}).`
-          : `${currentModel} recovery stopped — no eligible local models are currently available.`
+          : `${currentModel} recovery stopped — model is not currently eligible or available.`
       )
       return true
     }
@@ -1174,7 +1156,7 @@ export class OpenCodeRecoveryManager {
         'OpenCode',
         target.stopReason === 'retry_limit'
           ? `${tracker.currentModel} recovery stopped — reached ${cfg.maxRetries} automatic recovery attempts.`
-          : `${tracker.currentModel} recovery stopped — no eligible local models are currently available.`
+          : `${tracker.currentModel} recovery stopped — model is not currently eligible or available.`
       )
       return true
     }
@@ -1269,7 +1251,7 @@ export class OpenCodeRecoveryManager {
     })
   }
 
-  /** Manual "Try again": starts a fresh retry budget from the first eligible available model (Q12, Q39). */
+  /** Manual "Try again": starts a fresh retry budget on the current local model (never switches models). */
   async retryNow(sessionId: string): Promise<{ ok: boolean; message: string }> {
     this.ensureLoaded()
     const tracker = this.state.sessions[sessionId]

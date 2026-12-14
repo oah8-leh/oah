@@ -1,6 +1,6 @@
 {
   "name": "orca-auto-handoff",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Orca plugin with quota-aware terminal hand-offs for Claude, Codex and Antigravity, plus resilient local-model recovery and fallback for OpenCode. Reads Orca's account order and paused accounts; handles early moves, fallback, reset waits and terminal cases Orca cannot move. Its name also echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’. Requires Orca's automatic switching opt-in.",
   "type": "module",
   "license": "MIT",

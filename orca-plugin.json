@@ -3,7 +3,7 @@
   "id": "oah",
   "publisher": "oah8-leh",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Quota-aware terminal hand-offs for Claude, Codex and Antigravity, plus resilient local-model auto-continue and fallback for OpenCode. OAH reads Orca's account order and paused accounts, and handles early moves, fallback, reset waits and terminal cases Orca cannot move. Its name also echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’. Requires Orca's automatic account switching setting.",
   "author": {
     "name": "ngoohebi",
@@ -21,7 +21,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.20.0",
+        "title": "OAH (Orca Auto Hand-off) v0.21.0",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -320,7 +320,7 @@
         "title": "OpenCode local recovery: Eligible local models",
         "type": "string",
         "default": "",
-        "description": "Ordered list of local models (provider/model, comma-separated) eligible for automatic recovery and fallback. Selecting models enables recovery automatically."
+        "description": "List of local models (provider/model, comma-separated) eligible for automatic retry on transient errors (never switches models). Selecting models enables recovery automatically."
       },
       {
         "key": "opencode_excluded_models",
@@ -348,14 +348,14 @@
         "title": "OpenCode local recovery: Recovery attempts",
         "type": "number",
         "default": 6,
-        "description": "Shared maximum automatic recovery sends per failed turn across all eligible local models (excluding the original failed request). 0 to 50."
+        "description": "Maximum automatic retry sends per failed turn on the current local model (excluding the original failed request). 0 to 50."
       },
       {
         "key": "opencode_continue_prompt",
         "title": "OpenCode local recovery: Continuation prompt",
         "type": "string",
         "default": "Continue where you left off.",
-        "description": "Brief continuation prompt sent when retrying or after switching to a fallback local model."
+        "description": "Brief continuation prompt sent when retrying a failed local model turn."
       },
       {
         "key": "update_check",

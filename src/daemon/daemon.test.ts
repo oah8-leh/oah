@@ -679,13 +679,13 @@ test('OahDaemon integrates OpenCode local recovery catalog, snapshot status, 7-d
     assert.equal(snap.opencodeRecovery?.[0]?.stopReason, 'retry_after_exceeded')
     assert.ok(snap.history.some((h) => h.provider === 'opencode' && h.result === 'stopped'))
 
-    // Manual Try again resets budget and starts from the first eligible model (mlx-custom/qwen3-mlx).
+    // Manual Try again resets budget and retries the current model without switching.
     clock += 1000
     const retried = (await daemon.dispatch(null, 'opencode.retry', { sessionId: 'ses_local_1' })) as { ok: boolean; message: string }
     assert.equal(retried.ok, true)
-    assert.deepEqual(switched, [{ sessionId: 'ses_local_1', providerID: 'mlx-custom', id: 'qwen3-mlx' }])
+    assert.deepEqual(switched, [])
     assert.deepEqual(prompted, [{ sessionId: 'ses_local_1', text: 'Continue where you left off.' }])
-    assert.ok(daemon.rotator.snapshot().history.some((h) => h.provider === 'opencode' && h.result === 'model'))
+    assert.ok(daemon.rotator.snapshot().history.some((h) => h.provider === 'opencode' && h.result === 'retried'))
   } finally {
     await daemon.stop()
     rmSync(home, { recursive: true, force: true })

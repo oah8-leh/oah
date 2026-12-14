@@ -151,7 +151,7 @@ export const OPENCODE_SETTINGS: SettingSpec[] = [
     kind: 'text',
     default: '',
     placeholder: 'lmstudio/google/gemma-4-31b, ollama/qwen3:32b',
-    help: 'Ordered list of local models (`provider/model`, comma-separated) eligible for automatic recovery and fallback. Selecting models enables recovery automatically.'
+    help: 'List of local models (`provider/model`, comma-separated) eligible for automatic retry on transient errors (never switches models). Selecting models enables recovery automatically.'
   },
   {
     key: 'opencode_excluded_models',
@@ -185,14 +185,14 @@ export const OPENCODE_SETTINGS: SettingSpec[] = [
     min: 0,
     max: 50,
     unit: '',
-    help: 'Shared maximum automatic recovery sends per failed turn across all eligible local models (excluding the original failed request). 0 = off.'
+    help: 'Maximum automatic retry sends per failed turn on the current local model (excluding the original failed request). 0 = off.'
   },
   {
     key: 'opencode_continue_prompt',
     title: 'OpenCode continuation prompt',
     kind: 'text',
     default: 'Continue where you left off.',
-    help: 'Brief continuation prompt sent when retrying or after switching to a fallback local model.'
+    help: 'Brief continuation prompt sent when retrying a failed local model turn.'
   }
 ]
 
