@@ -10,9 +10,11 @@ import { Updater, type ExecLike, type FetchLike } from './updater.ts'
 import { directQuotaUnavailable, managedProfileQuota } from './probes.ts'
 import { Rotator, type Cli, type Deps, type HostLike, type StatusEvent } from '../core/engine.ts'
 import { clockWords, PROVIDER_NAME } from '../core/labels.ts'
+import { nodeHermesClient } from '../core/hermes-client.ts'
 import { directoryFromWorktreeId, nodeOpenCodeClient } from '../core/opencode-client.ts'
 import {
   DEFAULT_OPENCODE_RECOVERY_CONFIG,
+  isHermesAgent,
   isOpenCodeAgent,
   OPENCODE_ERROR_WORDS,
   OPENCODE_STOP_WORDS,
@@ -92,6 +94,7 @@ export type DaemonOptions = {
   entryPath?: string
   /** OpenCode v2 API client (tests inject a stub). */
   opencode?: OpenCodeClientLike
+  hermes?: OpenCodeClientLike
   /** Invoked after `stop()` completes (used by `main.ts` to remove PID file and exit). */
   onStop?: () => void
 }
@@ -115,6 +118,7 @@ export class OahDaemon {
   readonly transport: OrcaTransport
   readonly rotator: Rotator
   readonly opencodeRecovery: OpenCodeRecoveryManager
+  readonly hermesRecovery: OpenCodeRecoveryManager
   readonly consoleLine: ConsoleStatusLine
   readonly updater: Updater
   private updating: Promise<void> | undefined
@@ -233,16 +237,17 @@ export class OahDaemon {
           : undefined
         return { ...found, ready: shareTranscript(found, target), command: resumeCommand(found, target) }
       },
-      opencodeRecoveryItems: () => this.opencodeRecovery?.items() ?? []
+      opencodeRecoveryItems: () => this.opencodeRecovery?.items() ?? [],
+      hermesRecoveryItems: () => this.hermesRecovery?.items() ?? []
     }
 
     this.rotator = new Rotator(deps)
 
-    const formatOpenCodeWhy = (ev: OpenCodeHistoryEvent): string => {
+    const formatLocalRecoveryWhy = (serviceLabel: string, ev: OpenCodeHistoryEvent): string => {
       const err = ev.errorCategory ? ` (${OPENCODE_ERROR_WORDS[ev.errorCategory]})` : ''
       const surface = ev.surface === 'chat' ? 'chat' : 'terminal'
       if (ev.outcome === 'succeeded') {
-        return `OpenCode ${surface} recovered on ${ev.toModel} after ${ev.attempt} ${ev.attempt === 1 ? 'attempt' : 'attempts'}${err}`
+        return `${serviceLabel} ${surface} recovered on ${ev.toModel} after ${ev.attempt} ${ev.attempt === 1 ? 'attempt' : 'attempts'}${err}`
       }
       if (ev.outcome === 'model_switched') {
         return `attempt ${ev.attempt}/${ev.maxAttempts}: switched ${ev.fromModel} → ${ev.toModel}${err}`
@@ -252,10 +257,63 @@ export class OahDaemon {
       }
       const stop = ev.stopReason ? OPENCODE_STOP_WORDS[ev.stopReason] : 'stopped'
       const retryAt = ev.retryAfterAt ? ` (retry after ${clockWords(ev.retryAfterAt, ev.at)})` : ''
-      return `OpenCode ${surface} ${stop}${err}${retryAt}`
+      return `${serviceLabel} ${surface} ${stop}${err}${retryAt}`
+    }
+
+    const focusedWorkspace = async () => {
+      const list = await host.call('workspace.list').catch(() => null)
+      const rows: any[] = Array.isArray(list?.workspaces) ? list.workspaces : Array.isArray(list) ? list : []
+      const focused = rows.find((w) => w?.active || w?.focused) ?? rows[0]
+      if (!focused) return null
+      const workspaceId = typeof focused.id === 'string' ? focused.id : typeof focused.workspaceId === 'string' ? focused.workspaceId : undefined
+      const directory =
+        typeof focused.path === 'string'
+          ? focused.path
+          : typeof focused.directory === 'string'
+            ? focused.directory
+            : directoryFromWorktreeId(workspaceId)
+      const hostId = typeof focused.hostId === 'string' ? focused.hostId : undefined
+      return { ...(workspaceId ? { workspaceId } : {}), ...(directory ? { directory } : {}), ...(hostId ? { hostId } : {}) }
+    }
+
+    const sendTerminalPrompt = async (terminalId: string, text: string): Promise<void> => {
+      await host.call('terminal.sendText', { terminalId, text, enter: true })
+    }
+
+    const recordRecoveryHistory = (provider: 'opencode' | 'hermes', serviceLabel: string, ev: OpenCodeHistoryEvent) => {
+      const result =
+        ev.outcome === 'model_switched'
+          ? 'model'
+          : ev.outcome === 'retried'
+            ? 'retried'
+            : ev.outcome === 'succeeded'
+              ? 'resumed'
+              : 'stopped'
+      this.rotator.recordExternalHistory({
+        at: ev.at,
+        provider,
+        ...(ev.terminalId ? { terminalId: ev.terminalId } : {}),
+        from: ev.fromModel,
+        to: ev.toModel,
+        reason: provider === 'hermes' ? 'hermes_recovery' : 'opencode_recovery',
+        result,
+        why: formatLocalRecoveryWhy(serviceLabel, ev)
+      })
+    }
+
+    const notifyRecovery = async (title: string, body: string) => {
+      await host.call('notifications.show', { title, body }).catch((err: Error) => {
+        this.log(`notify failed: ${err.message}`)
+      })
+    }
+
+    const onRecoveryChange = () => {
+      this.rotator.publishNow()
+      this.scheduleTick()
     }
 
     this.opencodeRecovery = new OpenCodeRecoveryManager({
+      serviceName: 'OpenCode',
       opencode: opts.opencode ?? nodeOpenCodeClient(),
       orca: {
         listTerminals: async () => (await cli.openCodeTerminals?.()) ?? [],
@@ -276,57 +334,54 @@ export class OahDaemon {
         },
         readTerminalDraft: (terminalId) => cli.draft(terminalId),
         sendChat: cli.sendChat ? (orcaSessionId, text) => cli.sendChat!(orcaSessionId, text) : undefined,
-        focusedWorkspace: async () => {
-          const list = await host.call('workspace.list').catch(() => null)
-          const rows: any[] = Array.isArray(list?.workspaces) ? list.workspaces : Array.isArray(list) ? list : []
-          const focused = rows.find((w) => w?.active || w?.focused) ?? rows[0]
-          if (!focused) return null
-          const workspaceId = typeof focused.id === 'string' ? focused.id : typeof focused.workspaceId === 'string' ? focused.workspaceId : undefined
-          const directory =
-            typeof focused.path === 'string'
-              ? focused.path
-              : typeof focused.directory === 'string'
-                ? focused.directory
-                : directoryFromWorktreeId(workspaceId)
-          const hostId = typeof focused.hostId === 'string' ? focused.hostId : undefined
-          return { ...(workspaceId ? { workspaceId } : {}), ...(directory ? { directory } : {}), ...(hostId ? { hostId } : {}) }
-        }
+        sendTerminal: sendTerminalPrompt,
+        focusedWorkspace
       },
       config: () => this.store.loadConfig().opencodeRecovery ?? DEFAULT_OPENCODE_RECOVERY_CONFIG,
       isPaused: () => this.rotator.isPaused,
       loadState: () => this.store.loadOpenCodeState(),
       saveState: (s) => this.store.saveOpenCodeState(s),
-      recordHistory: (ev) => {
-        const result =
-          ev.outcome === 'model_switched'
-            ? 'model'
-            : ev.outcome === 'retried'
-              ? 'retried'
-              : ev.outcome === 'succeeded'
-                ? 'resumed'
-                : 'stopped'
-        this.rotator.recordExternalHistory({
-          at: ev.at,
-          provider: 'opencode',
-          ...(ev.terminalId ? { terminalId: ev.terminalId } : {}),
-          from: ev.fromModel,
-          to: ev.toModel,
-          reason: 'opencode_recovery',
-          result,
-          why: formatOpenCodeWhy(ev)
-        })
-      },
-      notify: async (title, body) => {
-        await host.call('notifications.show', { title, body }).catch((err: Error) => {
-          this.log(`notify failed: ${err.message}`)
-        })
-      },
+      recordHistory: (ev) => recordRecoveryHistory('opencode', 'OpenCode', ev),
+      notify: notifyRecovery,
       log: this.log,
       now: this.now,
-      onChange: () => {
-        this.rotator.publishNow()
-        this.scheduleTick()
-      }
+      onChange: onRecoveryChange
+    })
+
+    this.hermesRecovery = new OpenCodeRecoveryManager({
+      serviceName: 'Hermes',
+      opencode: opts.hermes ?? nodeHermesClient(),
+      orca: {
+        listTerminals: async () => (await cli.hermesTerminals?.()) ?? [],
+        listChats: async () => {
+          const chats = (await cli.chats?.()) ?? []
+          return chats
+            .filter((c) => isHermesAgent(c.agent))
+            .map((c) => ({
+              orcaSessionId: c.sessionId,
+              agent: 'hermes' as const,
+              state: c.state,
+              ...(c.workspaceId ? { workspaceId: c.workspaceId } : {}),
+              ...(directoryFromWorktreeId(c.workspaceId) ? { directory: directoryFromWorktreeId(c.workspaceId) } : {}),
+              ...(c.title ? { title: c.title } : {}),
+              ...(c.updatedAt !== undefined ? { updatedAt: c.updatedAt } : {}),
+              ...(c.hostId ? { hostId: c.hostId } : {})
+            }))
+        },
+        readTerminalDraft: (terminalId) => cli.draft(terminalId),
+        sendChat: cli.sendChat ? (orcaSessionId, text) => cli.sendChat!(orcaSessionId, text) : undefined,
+        sendTerminal: sendTerminalPrompt,
+        focusedWorkspace
+      },
+      config: () => this.store.loadConfig().hermesRecovery ?? DEFAULT_OPENCODE_RECOVERY_CONFIG,
+      isPaused: () => this.rotator.isPaused,
+      loadState: () => this.store.loadHermesState(),
+      saveState: (s) => this.store.saveHermesState(s),
+      recordHistory: (ev) => recordRecoveryHistory('hermes', 'Hermes', ev),
+      notify: notifyRecovery,
+      log: this.log,
+      now: this.now,
+      onChange: onRecoveryChange
     })
 
     const fetchImpl: FetchLike =
@@ -458,6 +513,7 @@ export class OahDaemon {
       this.store.removeStaleSocket(this.sockPath)
       await this.rotator.init()
       this.opencodeRecovery.init()
+      this.hermesRecovery.init()
       // An update that restarted this daemon is done (or, much later, has failed).
       try {
         this.updater.resumeAfterRestart()
@@ -583,14 +639,12 @@ export class OahDaemon {
       return
     }
     const period = tickMs(this.store.loadConfig().pollIntervalSeconds)
-    const rotatorDue = this.rotator.countdownDueIn()
-    const opencodeDue = this.opencodeRecovery.nextDueIn(this.now())
-    const due =
-      rotatorDue === undefined
-        ? opencodeDue
-        : opencodeDue === undefined
-          ? rotatorDue
-          : Math.min(rotatorDue, opencodeDue)
+    const dueCandidates = [
+      this.rotator.countdownDueIn(),
+      this.opencodeRecovery.nextDueIn(this.now()),
+      this.hermesRecovery.nextDueIn(this.now())
+    ].filter((d): d is number => d !== undefined)
+    const due = dueCandidates.length ? Math.min(...dueCandidates) : undefined
     const delay = nextTickMs(period, due)
     const now = this.now()
     // (A timer that fired is a tick running: it sets the next one when it ends.)
@@ -621,6 +675,7 @@ export class OahDaemon {
     try {
       await this.rotator.tick()
       await this.opencodeRecovery.tick().catch((err) => this.log(`opencode recovery tick failed: ${String((err as Error)?.message ?? err)}`))
+      await this.hermesRecovery.tick().catch((err) => this.log(`hermes recovery tick failed: ${String((err as Error)?.message ?? err)}`))
       if (!this.rotator.snapshot().error) this.lastAccountListError = null
       this.tickUpdater()
     } catch (err) {
@@ -976,6 +1031,7 @@ export class OahDaemon {
         await this.rotator.onAgentStatus(p as StatusEvent)
         if ((p as StatusEvent)?.state !== 'working') {
           await this.opencodeRecovery.tick().catch((err) => this.log(`opencode recovery status tick failed: ${String((err as Error)?.message ?? err)}`))
+          await this.hermesRecovery.tick().catch((err) => this.log(`hermes recovery status tick failed: ${String((err as Error)?.message ?? err)}`))
         }
         this.scheduleTick()
         return { ok: true }
@@ -1098,6 +1154,24 @@ export class OahDaemon {
         if (typeof p.sessionId !== 'string' || !p.sessionId.trim()) throw new Error('sessionId is required')
         this.rotator.notePresence()
         const res = await this.opencodeRecovery.retryNow(p.sessionId.trim())
+        this.rotator.publishNow()
+        this.scheduleTick()
+        return res
+      }
+      case 'hermes.catalog': {
+        const workspace =
+          typeof p.workspaceId === 'string' || typeof p.directory === 'string'
+            ? {
+                ...(typeof p.workspaceId === 'string' ? { workspaceId: p.workspaceId } : {}),
+                ...(typeof p.directory === 'string' ? { directory: p.directory } : {})
+              }
+            : undefined
+        return this.hermesRecovery.discoverCatalog(workspace)
+      }
+      case 'hermes.retry': {
+        if (typeof p.sessionId !== 'string' || !p.sessionId.trim()) throw new Error('sessionId is required')
+        this.rotator.notePresence()
+        const res = await this.hermesRecovery.retryNow(p.sessionId.trim())
         this.rotator.publishNow()
         this.scheduleTick()
         return res

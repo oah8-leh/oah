@@ -692,6 +692,107 @@ test('OahDaemon integrates OpenCode local recovery catalog, snapshot status, 7-d
   }
 })
 
+test('OahDaemon integrates Hermes local recovery catalog, snapshot status, 7-day history, and manual Try again RPC', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'oah-hermes-daemon-'))
+  let clock = 2_000_000
+  const sentTerminal: { terminalId: string; text: string; enter: boolean }[] = []
+  const hermes = {
+    async listProviders() {
+      return [
+        { id: 'lmstudio', name: 'LM Studio', baseURL: 'http://127.0.0.1:1234/v1' },
+        { id: 'mlx-custom', name: 'MLX Custom', baseURL: 'http://127.0.0.1:9000/v1' }
+      ]
+    },
+    async listModels() {
+      return [
+        { id: 'nvidia-nemotron-mlx', providerID: 'lmstudio', name: 'Nemotron MLX', enabled: true },
+        { id: 'qwen3-mlx', providerID: 'mlx-custom', name: 'Qwen 3 MLX', enabled: true }
+      ]
+    },
+    async listSessions() {
+      return [
+        {
+          id: 'local-hermes-1',
+          directory: '/repo/demo',
+          title: 'Hermes task',
+          model: { providerID: 'lmstudio', id: 'nvidia-nemotron-mlx' },
+          outcome: 'failed' as const,
+          time: { created: 1_900_000, updated: 1_999_000 }
+        }
+      ]
+    },
+    async activeSessions() {
+      return new Set<string>()
+    },
+    async latestIdleMessage() {
+      return {
+        id: '534',
+        created: 1_999_000,
+        outcome: 'failed' as const,
+        error: { type: 'rate_limit', message: 'HTTP 429: Too Many Requests', status: 429, retryAfterMs: 300_000 }
+      }
+    },
+    async switchModel() {
+      throw new Error('should not switch models')
+    }
+  }
+  const daemon = new OahDaemon({
+    home,
+    background: false,
+    now: () => clock,
+    host: {
+      async call(method, params) {
+        if (method === 'workspace.list') return { workspaces: [{ id: 'ws-demo', path: '/repo/demo', active: true }] }
+        if (method === 'terminal.sendText') {
+          sentTerminal.push(params as { terminalId: string; text: string; enter: boolean })
+          return { accepted: true }
+        }
+        return {}
+      }
+    },
+    cli: {
+      ...fakeCli(),
+      async hermesTerminals() {
+        return [{ terminalId: 't-hm1', agent: 'hermes' as const, state: 'done', workspaceId: 'ws-demo', directory: '/repo/demo', hostId: 'local' }]
+      },
+      async chats() {
+        return []
+      },
+      async draft() {
+        return ''
+      }
+    },
+    hermes
+  })
+
+  try {
+    await daemon.start()
+    await daemon.dispatch(null, 'settings', { key: 'hermes_custom_local_providers', value: 'mlx-custom' })
+    await daemon.dispatch(null, 'settings', { key: 'hermes_selected_models', value: 'mlx-custom/qwen3-mlx, lmstudio/nvidia-nemotron-mlx' })
+
+    const catalog = (await daemon.dispatch(null, 'hermes.catalog', {})) as any
+    assert.equal(catalog.available, true)
+    assert.deepEqual(catalog.eligible, ['mlx-custom/qwen3-mlx', 'lmstudio/nvidia-nemotron-mlx'])
+
+    await daemon.hermesRecovery.tick()
+    const snap = daemon.rotator.snapshot()
+    assert.equal(snap.hermesRecovery?.length, 1)
+    assert.equal(snap.hermesRecovery?.[0]?.status, 'stopped')
+    assert.equal(snap.hermesRecovery?.[0]?.stopReason, 'retry_after_exceeded')
+    assert.ok(snap.history.some((h) => h.provider === 'hermes' && h.reason === 'hermes_recovery' && h.result === 'stopped'))
+
+    clock += 1000
+    const retried = (await daemon.dispatch(null, 'hermes.retry', { sessionId: 'local-hermes-1' })) as { ok: boolean; message: string }
+    assert.equal(retried.ok, true)
+    assert.match(retried.message, /^Hermes: retrying on lmstudio\/nvidia-nemotron-mlx/)
+    assert.deepEqual(sentTerminal, [{ terminalId: 't-hm1', text: 'Continue where you left off.', enter: true }])
+    assert.ok(daemon.rotator.snapshot().history.some((h) => h.provider === 'hermes' && h.result === 'retried'))
+  } finally {
+    await daemon.stop()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('FileStore importConfig preserves disabledServers, serverChains, and quotaLinks', () => {
   const home = mkdtempSync(join(tmpdir(), 'oah-import-'))
   try {

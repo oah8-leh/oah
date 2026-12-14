@@ -1,8 +1,8 @@
-# OAH (Orca Auto Hand-off) v0.21.0
+# OAH (Orca Auto Hand-off) v0.22.0
 
-**Terminal hand-offs, early account switching, and OpenCode local-model recovery for Orca.**
+**Terminal hand-offs, early account switching, and OpenCode / Hermes local-model recovery for Orca.**
 
-OAH uses your saved **Claude, Codex and Antigravity** accounts (including custom account names and paused accounts from Orca) to hand off terminal sessions and switch accounts before quota runs out, and also provides resilient auto-continue retries for local **OpenCode** models (Ollama, LM Studio, vLLM, or custom local providers) without switching models. Orca handles confirmed chat limits and can also move eligible terminal sessions when they hit a usage limit: Claude since **1.4.302**, Codex and Antigravity since **1.4.304**. OAH gives Orca the first chance on those terminal limits, then handles the hand-off itself if Orca does not move the session. OAH also handles early switching, SSH sessions, waiting for a reset, and fallback. Account switching requires Orca's **Switch accounts automatically** setting on each host.
+OAH uses your saved **Claude, Codex and Antigravity** accounts (including custom account names and paused accounts from Orca) to hand off terminal sessions and switch accounts before quota runs out, and also provides resilient auto-continue retries for local **OpenCode** and **Hermes** models (LM Studio, Ollama, vLLM, llama.cpp, or custom local providers) without switching models. Orca handles confirmed chat limits and can also move eligible terminal sessions when they hit a usage limit: Claude since **1.4.302**, Codex and Antigravity since **1.4.304**. OAH gives Orca the first chance on those terminal limits, then handles the hand-off itself if Orca does not move the session. OAH also handles early switching, SSH sessions, waiting for a reset, and fallback. Account switching requires Orca's **Switch accounts automatically** setting on each host.
 
 The name also echoes **OA̍H**, a Taigi Pe̍h-ōe-jī word meaning “alive.”
 
@@ -23,7 +23,7 @@ Orca owns accounts, credentials, pauses, account order, and its native response 
 | Back to a preferred account | Takes the next account after the current one; never returns by itself | In **Orca's order** mode, returns to a higher account once it has room again |
 | Cooldowns | Sets an account aside until the reset the limit names, or 5 hours; only that time ends it | Ends a cooldown early when a reading shows the account refilled; after Orca's own move, keeps Orca's 5 hours when no reset is known |
 | Hosts and visibility | Native account settings and limit switching | Local and paired-host terminal hand-offs, usage across accounts, runway, cooldowns, history (Orca's terminal moves included, with a notice), waiting sessions, and a CLI |
-| Local OpenCode models | Runs OpenCode (`opencode` / `opencode2`) sessions | Bounded auto-continue retries on eligible local models (Ollama, LM Studio, vLLM, or custom local providers) on transient failures without switching models, for both terminals and Orca chats |
+| Local OpenCode & Hermes models | Runs OpenCode (`opencode` / `opencode2`) and Hermes (`hermes`) sessions | Bounded auto-continue retries on eligible local models (LM Studio, Ollama, vLLM, llama.cpp, or custom local providers) on transient failures without switching models, for both terminals and Orca chats |
 
 OAH complements Orca by handling the work around a switch: spotting low runway, choosing a destination using Orca's order or live quota, keeping the session safe while moving it, and waiting when all accounts are spent. Orca remains the source of truth for accounts and credentials.
 
@@ -63,13 +63,13 @@ OAH complements Orca by handling the work around a switch: spotting low runway, 
 - **Spread over the accounts (Auto):** sessions moved onto an account in the last minute count as sessions already there when Auto projects each account's runway, so the next session of a burst goes to the account with the most room left after them.
 - **First messages one after another (both modes):** the second session resumed on the same account within a minute waits 15 s before its first message, the third 30 s, and so on (at most 60 s), so they do not all start a turn in the same second. The wait runs after the hand-off, without holding up the other sessions, and the usual checks (a turn already running, unsent text in the box) come after it.
 
-### OpenCode Local-Model Recovery
-OAH recovers local-host **OpenCode** (`opencode` and `opencode2`) main sessions—both **terminals** and **Orca chats**—when a local LLM fails with a transient error:
-- **Local provider detection & opt-in:** Recognizes **Ollama**, **LM Studio**, and **vLLM** automatically by provider source, and lets you explicitly mark custom configured OpenCode providers as local. Selection is the opt-in: choose an explicit ordered model list or enable **All detected local models** (which auto-includes newly discovered local models and lists them in Settings for review). Leaving the eligible list empty keeps recovery off. OpenCode's own config files are never modified.
-- **Global defaults with workspace overrides:** Eligible models, exclusions, and fallback order live in OAH Settings (`~/.orca/oah/config.json`). Workspaces inherit the global list by default; setting a workspace override replaces the global list for that workspace.
-- **Transient errors & dual safety guards:** Retries only recognized transient failures (connection/network errors, timeouts, rate limits, server overload, and 5xx errors). Authentication/configuration errors, context-length limits, malformed/empty responses, and refusals are never retried automatically. Recovery runs only on main sessions (OpenCode subagents with a `parentID` are ignored) and requires both a structured transient failure from OpenCode and a safely idle session with no unsent draft. Ambiguous session matches or unavailable session interfaces are left untouched with a clear reason.
+### OpenCode & Hermes Local-Model Recovery
+OAH recovers local-host **OpenCode** (`opencode` and `opencode2`) and **Hermes** (`hermes`) main sessions—both **terminals** and **Orca chats**—when a local LLM fails with a transient error:
+- **Local provider detection & opt-in:** Recognizes **LM Studio**, **Ollama**, **vLLM**, and **llama.cpp** automatically by provider source, and lets you explicitly mark custom configured OpenCode or Hermes providers as local. Selection is the opt-in: choose an explicit model list or enable **All detected local models** (which auto-includes newly discovered local models and lists them in Settings for review). Leaving the eligible list empty keeps recovery off. OpenCode and Hermes config files are never modified.
+- **Global defaults with workspace overrides:** Eligible models and exclusions live in OAH Settings (`~/.orca/oah/config.json`) independently for OpenCode and Hermes. Workspaces inherit the global list by default; setting a workspace override replaces the global list for that workspace.
+- **Transient errors & dual safety guards:** Retries only recognized transient failures (connection/network errors, timeouts, rate limits, server overload, and 5xx errors). Authentication/configuration errors, context-length limits, malformed/empty responses, and refusals are never retried automatically. Recovery runs only on main sessions (subagents with a parent session and Hermes cron/subagent jobs are ignored) and requires both a structured transient failure (OpenCode `idle` error or Hermes `failed_turn` metadata in `~/.hermes/state.db`) and a safely idle session with no unsent draft. Ambiguous session matches or unavailable session interfaces are left untouched with a clear reason.
 - **Bounded retries & backoff (no model switching):** Uses a per-turn retry budget (default **6** automatic retry sends, excluding the original failed request) that resets after a successful assistant turn. On a failure, OAH retries the current local model in place—never switching to a different model—using Fibonacci backoff capped at **2 minutes**. Provider-reported `Retry-After` delays are honored up to 2 minutes; longer requested waits stop automatic recovery and show when to retry. OAH sends a brief continuation prompt (`Continue where you left off.` by default).
-- **In-place control, live status & manual retry:** Continues sessions in place through OpenCode's session interface (or `orca agent send` for Orca chat retries when appropriate). While recovery runs, the OAH panel shows the active model and retry count; when recovery stops, it shows the stop reason and offers **Try again** to start a fresh 6-retry budget on the current model while keeping session context intact. Recovery events are stored in the same 7-day History log with metadata only (model names, attempt counts, error categories, timestamps, outcomes, and stop reasons—never conversation text or raw error bodies).
+- **In-place control, live status & manual retry:** Continues OpenCode sessions in place through OpenCode's session interface (or `orca agent send` for Orca chats), and continues Hermes sessions in place via `orca agent send` (Orca chats) or `terminal.sendText` (Orca terminals, after verifying the input box is empty). While recovery runs, the OAH panel shows the active model and retry count; when recovery stops, it shows the stop reason and offers **Try again** to start a fresh 6-retry budget on the current model while keeping session context intact. Recovery events are stored in the same 7-day History log with metadata only (model names, attempt counts, error categories, timestamps, outcomes, and stop reasons—never conversation text or raw error bodies).
 
 ### Direct Live Quota (on by default)
 Orca is the primary source of usage (OAH reads Orca's local socket in ~1 ms, using stale-only refreshes within Orca's throttles). Because Orca only polls the active account while you are using Orca, **Live quota** fills missing or stale readings (>15 min for Claude, >10 min for other services) directly from each provider using the sign-in Orca already saved:
@@ -95,10 +95,10 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 
 ### Quiet 4-Tab Orca Panel
 - **Fits any sidebar width:** In a narrow sidebar, usage bars keep a readable track and their readings, account actions and waiting-session buttons wrap to the next line instead of squeezing, and only the tab strip scrolls sideways. In a wide sidebar, services and the main settings sit side by side in columns, and the panel stops at a readable width (960 px).
-- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.21.0`), with current state, reading age, and refresh icon directly below.
-- **Accounts:** Monochrome, hairline-divided rows follow Orca's account order and show Orca-paused accounts. Actions include **Early hand off** and **End cooldown**. **Early hand off** moves the on-screen session and keeps automatic hand-off ON. The focused service follows tab switches within ~1 second. Active or stopped OpenCode local-model recoveries appear in a status callout above the tabs with active model, retry count, stop reason, and **Try again**.
-- **History:** Entries grouped by day (failed hand-offs highlighted in danger tone), including OpenCode local-model retries, model switches, recoveries, and stop reasons.
-- **Settings:** 6 core settings up front, grouped **Advanced** fine-tuning below, a dedicated **OpenCode local recovery** section (with live local provider/model discovery, reordering, custom local provider toggles, and workspace overrides), and explicit **Save / Undo** buttons for typed values.
+- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.22.0`), with current state, reading age, and refresh icon directly below.
+- **Accounts:** Monochrome, hairline-divided rows follow Orca's account order and show Orca-paused accounts. Actions include **Early hand off** and **End cooldown**. **Early hand off** moves the on-screen session and keeps automatic hand-off ON. The focused service follows tab switches within ~1 second. Active or stopped OpenCode and Hermes local-model recoveries appear in status callouts above the tabs with active model, retry count, stop reason, and **Try again**.
+- **History:** Entries grouped by day (failed hand-offs highlighted in danger tone), including OpenCode and Hermes local-model retries, recoveries, and stop reasons.
+- **Settings:** 6 core settings up front, grouped **Advanced** fine-tuning below, dedicated **OpenCode local recovery** and **Hermes local recovery** sections (with live local provider/model discovery, custom local provider toggles, and workspace overrides), and explicit **Save / Undo** buttons for typed values.
 - **Update:** Installed and latest version, **Check now**, the release notes, **Update now**, **Remind me later** and **Skip this version**, the update switches, and a log of recent updates. The bottom of Settings and Update links the website, source and issues.
 
 ### Updates
@@ -167,16 +167,18 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 | `service_claude` / `service_codex` / `service_antigravity` | `true` | boolean | Per-service automatic hand-off toggles |
 | `orca_cli_path` | empty | path | Custom `orca` CLI binary path if not auto-detected |
 
-### OpenCode Local Recovery Settings
+### OpenCode & Hermes Local Recovery Settings
+Both OpenCode (`opencode_*`) and Hermes (`hermes_*`) expose the same set of settings:
+
 | Key | Default | Range / Format | Purpose |
 |---|---|---|---|
-| `opencode_all_detected` | `false` | boolean | Automatically include newly discovered local models from Ollama, LM Studio, vLLM, and any custom local providers |
-| `opencode_selected_models` | empty | `provider/model, …` | Eligible local models (`lmstudio/google/gemma-4-31b, ollama/qwen3:32b`) for automatic retry (never switches models). Selecting models turns recovery on |
-| `opencode_excluded_models` | empty | `provider/model, …` | Local models excluded from recovery, including in All detected local models mode |
-| `opencode_custom_local_providers` | empty | `provider, …` | Custom configured OpenCode provider IDs explicitly marked as local alongside Ollama, LM Studio, and vLLM |
-| `opencode_workspace_overrides` | empty | JSON map | Optional per-workspace overrides (`{ "<workspaceId or dir>": { "allDetected", "selectedModels", "excludedModels" } }`) replacing the global list |
-| `opencode_max_retries` | `6` | `0–50` | Maximum automatic retry sends per failed turn on the current local model (`0` = off) |
-| `opencode_continue_prompt` | `Continue where you left off.` | text | Continuation prompt sent when retrying a failed local model turn |
+| `opencode_all_detected` / `hermes_all_detected` | `false` | boolean | Automatically include newly discovered local models from LM Studio, Ollama, vLLM, llama.cpp, and any custom local providers |
+| `opencode_selected_models` / `hermes_selected_models` | empty | `provider/model, …` | Eligible local models (`lmstudio/google/gemma-4-31b, ollama/qwen3:32b`) for automatic retry (never switches models). Selecting models turns recovery on |
+| `opencode_excluded_models` / `hermes_excluded_models` | empty | `provider/model, …` | Local models excluded from recovery, including in All detected local models mode |
+| `opencode_custom_local_providers` / `hermes_custom_local_providers` | empty | `provider, …` | Custom configured OpenCode or Hermes provider IDs explicitly marked as local alongside LM Studio, Ollama, vLLM, and llama.cpp |
+| `opencode_workspace_overrides` / `hermes_workspace_overrides` | empty | JSON map | Optional per-workspace overrides (`{ "<workspaceId or dir>": { "allDetected", "selectedModels", "excludedModels" } }`) replacing the global list |
+| `opencode_max_retries` / `hermes_max_retries` | `6` | `0–50` | Maximum automatic retry sends per failed turn on the current local model (`0` = off) |
+| `opencode_continue_prompt` / `hermes_continue_prompt` | `Continue where you left off.` | text | Continuation prompt sent when retrying a failed local model turn |
 
 ---
 
@@ -185,14 +187,14 @@ All settings are in the **OAH** panel's **Settings** tab (stored in `~/.orca/oah
 - **Credentials stay with Orca and provider CLIs:** OAH never writes the macOS Keychain, never creates accounts, and never copies subscription tokens into its own config.
 - **Owner-only local storage (`~/.orca/oah/`):** Directory mode `0700`, files mode `0600`.
 - **Session history, titles only:** OAH asks Orca for the list of past agent sessions (`history:read`) to find the ID of a Codex or Antigravity session to resume. It gets each session's ID, agent, workspace and title, never the conversation.
-- **Metadata-only OpenCode recovery:** OAH queries OpenCode only for provider/model catalogs, root session metadata, and the newest `idle` error outcome (`type=idle`, `limit=1`), never modifies OpenCode's configuration, and records only model names, attempt counts, error categories, timestamps, and outcomes in 7-day history (never conversation text or raw error bodies).
+- **Metadata-only OpenCode & Hermes recovery:** OAH queries OpenCode only for provider/model catalogs, root session metadata, and the newest `idle` error outcome (`type=idle`, `limit=1`), and reads Hermes `~/.hermes/config.yaml` and `~/.hermes/state.db` read-only (selecting only session metadata and `failed_turn` `display_metadata`, never message `content`). OAH never modifies OpenCode or Hermes configuration, and records only model names, attempt counts, error categories, timestamps, and outcomes in 7-day history (never conversation text or raw error bodies).
 - **No shell interpolation:** Runs external CLIs (`orca`, `opencode`, `claude`, `git`) via argument arrays only.
 
 ## Known Limitations
 
 - A hand-off closes the old pane, which stops whatever runs in it. OAH holds the hand-off for a job you started there (`protect_background_jobs`), but not for panes on a paired Orca server (their processes are not visible from this computer), when the setting is off, or after **Hand off anyway**.
 - Codex and Antigravity are resumed by ID only at real limits or by hand (never as early/idle advice).
-- Account hand-off covers Claude, Codex and Antigravity. OpenCode (`opencode` / `opencode2`) supports local-model transient-error recovery on the local host only (hosted OpenCode models and remote/SSH hosts are left alone). Other agents Orca runs (Devin and the rest) are left alone.
+- Account hand-off covers Claude, Codex and Antigravity. OpenCode (`opencode` / `opencode2`) and Hermes (`hermes`) support local-model transient-error recovery on the local host only (hosted models and remote/SSH hosts are left alone). Other agents Orca runs (Devin and the rest) are left alone.
 - Antigravity direct quota checks apply to the account signed in on this Mac; other saved profiles fall back to Orca's cached readings.
 - Scroll position is not preserved across pane hand-offs.
 - The Claude console status line is a POSIX `sh` script (macOS/Linux/WSL).
@@ -280,7 +282,7 @@ You never need the command line for everyday use in Orca. Under the hood, OAH ru
 
 | Command | Arguments / Flags | What it does |
 |---|---|---|
-| `oah` / `oah status` | `[--server <id>] [--json]` | Show accounts, 5h/day/week usage, runway, cooldowns, circuit state, waiting sessions, and active/stopped OpenCode local recoveries |
+| `oah` / `oah status` | `[--server <id>] [--json]` | Show accounts, 5h/day/week usage, runway, cooldowns, circuit state, waiting sessions, and active/stopped OpenCode and Hermes local recoveries |
 | `oah active` | `[service] [--server <id>] [--json]` | Print active account(s) with key and circuit state for scripts and external agents |
 | `oah refresh` | `[--server <id>] [--json]` | Refresh usage, then show status |
 | `oah version` / `oah debug` | `[--json]` | Print CLI/daemon version or daemon health & recent status events |
@@ -291,7 +293,7 @@ You never need the command line for everyday use in Orca. Under the hood, OAH ru
 | `oah order` | `up\|down <account>` | Move an account in Orca's own account order (for hosts without an Orca window) |
 | `oah pin` / `oah unpin` / `oah pins` | `<id> <account>` | Pin a workspace or terminal ID to one account, remove a pin, or list pins |
 | `oah now` / `oah notnow` / `oah cancel` | `<terminalId>` | Answer a waiting on-screen hand-off |
-| `oah history` | `[--limit 50] [--json]` | Show recent hand-off and OpenCode local recovery history |
+| `oah history` | `[--limit 50] [--json]` | Show recent hand-off and OpenCode/Hermes local recovery history |
 | `oah config` | `[get [key]] \| set <k> <v>` | Read or update `~/.orca/oah/config.json` (aliases: `oah settings`, `oah set`) |
 | `oah statusline` | `[status\|install\|remove]` / `antigravity\|codex` | Check, enable, or disable the Claude status line, or print the Antigravity or Codex footer |
 | `oah event` | `stop-failure [--session <id>]` | Instant Claude Code `StopFailure` hook trigger |

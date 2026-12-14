@@ -7,7 +7,10 @@ declare module 'node:sqlite' {
   export class DatabaseSync {
     constructor(path: string, options?: { readOnly?: boolean })
     exec(sql: string): void
-    prepare(sql: string): { all(): Record<string, unknown>[] }
+    prepare(sql: string): {
+      all(...params: unknown[]): Record<string, unknown>[]
+      get(...params: unknown[]): Record<string, unknown> | undefined
+    }
     close(): void
   }
 }

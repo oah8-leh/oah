@@ -130,7 +130,7 @@ async function probeClaudeProfile(home: string, email: string, org: string, now:
       if (response.status === 429) {
         return { known: false, reason: 'rate-limited', retryAt: retryAfter(response, now()) }
       }
-      if (!response.ok) return { known: false, reason: response.status === 401 || response.status === 403 ? 'sign-in' : 'error' }
+      if (!response.ok) return { known: false, reason: response.status === 401 || response.status === 403 ? 'stale-token' : 'error' }
       const result = await response.json() as Json
       if (endpoint === 'usage') return parseClaudeOAuthQuota(result, now())
       if (result.account?.email?.toLowerCase() !== email.toLowerCase() || result.organization?.uuid !== org) {
@@ -226,7 +226,7 @@ function antigravityNativeQuota(now: () => number, backoff: QuotaBackoff) {
         backoff.record(seat.key, retryAt)
         recordIssue('rate-limited', retryAt)
       } else {
-        recordIssue(response.status === 401 || response.status === 403 ? 'sign-in' : 'error')
+        recordIssue(response.status === 401 || response.status === 403 ? 'stale-token' : 'error')
       }
     }
     if (now() >= Math.max(blockedUntil, nextCheck.get(seat.key) ?? 0)) {
@@ -235,9 +235,15 @@ function antigravityNativeQuota(now: () => number, backoff: QuotaBackoff) {
         const secret = await readKeychainSecret('gemini', antigravityKeychainAccount())
         const prefix = 'go-keyring-base64:'
         const raw = secret.startsWith(prefix) ? Buffer.from(secret.slice(prefix.length), 'base64').toString('utf8') : secret
-        const accessToken = JSON.parse(raw).token?.access_token
+        const token = JSON.parse(raw).token
+        const accessToken = token?.access_token
         if (typeof accessToken !== 'string' || !accessToken) {
           recordIssue('sign-in')
+          return
+        }
+        const expiresAt = toMs(token?.expiry)
+        if (expiresAt !== null && expiresAt <= now()) {
+          recordIssue('stale-token')
           return
         }
         const signal = AbortSignal.timeout(6000)

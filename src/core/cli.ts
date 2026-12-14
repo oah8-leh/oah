@@ -609,37 +609,11 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
     },
     async openCodeTerminals(server?: string) {
       const cli = resolveOrcaCli(await getPath())
-      const result = await terminalRequest(cli, server, 'terminal.list', { limit: 1000 }, ['terminal', 'list', '--limit', '1000'])
-      if (!Array.isArray(result?.terminals)) return []
-      return result.terminals
-        .filter(
-          (row: any) =>
-            (row?.agentIdentity === 'opencode' || row?.agentIdentity === 'opencode2') &&
-            row.connected !== false &&
-            typeof row.handle === 'string'
-        )
-        .map((row: any) => {
-          const worktreeId = typeof row.worktreeId === 'string' ? row.worktreeId : undefined
-          const sep = worktreeId ? worktreeId.indexOf('::') : -1
-          const directory =
-            typeof row.cwd === 'string' && row.cwd.trim()
-              ? row.cwd.trim()
-              : sep >= 0
-                ? worktreeId!.slice(sep + 2).trim() || undefined
-                : undefined
-          const state = typeof row.agentStatus?.state === 'string' ? row.agentStatus.state : 'done'
-          const hostId = typeof row.executionHostId === 'string' && row.executionHostId.trim() ? row.executionHostId.trim() : 'local'
-          const sessionId = typeof row.agentStatus?.sessionId === 'string' && row.agentStatus.sessionId.trim() ? row.agentStatus.sessionId.trim() : undefined
-          return {
-            terminalId: row.handle as string,
-            agent: row.agentIdentity as 'opencode' | 'opencode2',
-            state,
-            ...(worktreeId ? { workspaceId: worktreeId } : {}),
-            ...(directory ? { directory } : {}),
-            ...(sessionId ? { sessionId } : {}),
-            hostId
-          }
-        })
+      return listAgentTerminals<'opencode' | 'opencode2'>(cli, ['opencode', 'opencode2'], server)
+    },
+    async hermesTerminals(server?: string) {
+      const cli = resolveOrcaCli(await getPath())
+      return listAgentTerminals<'hermes'>(cli, ['hermes'], server)
     },
     async draft(terminalId: string, server?: string) {
       const result = await orcaJson(resolveOrcaCli(await getPath()), ['terminal', 'read', '--terminal', terminalId, '--limit', '1', ...envArgs(server)])
@@ -653,6 +627,56 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
       return resolveWorkspaceHostFromCatalog(resolveOrcaCli(await getPath()), workspaceId)
     }
   }
+}
+
+/** Lists live connected Orca terminal panes matching the given agent identities. */
+async function listAgentTerminals<T extends string>(
+  cli: string,
+  agents: readonly T[],
+  server?: string
+): Promise<
+  {
+    terminalId: string
+    agent: T
+    state: string
+    workspaceId?: string
+    directory?: string
+    sessionId?: string
+    hostId?: string
+  }[]
+> {
+  const result = await terminalRequest(cli, server, 'terminal.list', { limit: 1000 }, ['terminal', 'list', '--limit', '1000'])
+  if (!Array.isArray(result?.terminals)) return []
+  return result.terminals
+    .filter(
+      (row: any) =>
+        typeof row?.agentIdentity === 'string' &&
+        (agents as readonly string[]).includes(row.agentIdentity) &&
+        row.connected !== false &&
+        typeof row.handle === 'string'
+    )
+    .map((row: any) => {
+      const worktreeId = typeof row.worktreeId === 'string' ? row.worktreeId : undefined
+      const sep = worktreeId ? worktreeId.indexOf('::') : -1
+      const directory =
+        typeof row.cwd === 'string' && row.cwd.trim()
+          ? row.cwd.trim()
+          : sep >= 0
+            ? worktreeId!.slice(sep + 2).trim() || undefined
+            : undefined
+      const state = typeof row.agentStatus?.state === 'string' ? row.agentStatus.state : 'done'
+      const hostId = typeof row.executionHostId === 'string' && row.executionHostId.trim() ? row.executionHostId.trim() : 'local'
+      const sessionId = typeof row.agentStatus?.sessionId === 'string' && row.agentStatus.sessionId.trim() ? row.agentStatus.sessionId.trim() : undefined
+      return {
+        terminalId: row.handle as string,
+        agent: row.agentIdentity as T,
+        state,
+        ...(worktreeId ? { workspaceId: worktreeId } : {}),
+        ...(directory ? { directory } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        hostId
+      }
+    })
 }
 
 /** Read a renderer tab snapshot. Terminal rows are panes, so a split tab can have several rows

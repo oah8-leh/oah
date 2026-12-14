@@ -160,6 +160,18 @@ export type Cli = {
       hostId?: string
     }[]
   >
+  /** Live Hermes terminal panes on this host (`hermes`). */
+  hermesTerminals?(server?: string): Promise<
+    {
+      terminalId: string
+      agent: 'hermes'
+      state: string
+      workspaceId?: string
+      directory?: string
+      sessionId?: string
+      hostId?: string
+    }[]
+  >
   /** Resolves a workspace's host (`runtime:<env>` or `local`) from the desktop's paired-server
    *  catalog when local `workspace.list` / `project.list` does not carry the paired server's rows. */
   workspaceServer?(workspaceId?: string): Promise<string | undefined>
@@ -283,6 +295,7 @@ export type Deps = {
   paneJobs?(terminalId: string): Promise<{ pid: number; command: string }[] | null>
   /** Active or recently stopped local OpenCode recoveries to include in published snapshots. */
   opencodeRecoveryItems?(): NonNullable<Snapshot['opencodeRecovery']>
+  hermesRecoveryItems?(): NonNullable<Snapshot['hermesRecovery']>
 }
 
 /** What the plugin knows about one agent pane. */
@@ -6537,6 +6550,8 @@ export class Rotator {
     if (this.chosenConfig) snap.activeTerminal = this.chosenConfig.activeTerminal
     const ocItems = this.deps.opencodeRecoveryItems?.()
     if (ocItems && ocItems.length > 0) snap.opencodeRecovery = ocItems
+    const hermesItems = this.deps.hermesRecoveryItems?.()
+    if (hermesItems && hermesItems.length > 0) snap.hermesRecovery = hermesItems
     if (this.lowOnScreen && (this.lowOnScreen.server ?? undefined) === this.server && snap.held !== 'orca-account-switching') {
       snap.lowOnScreen = { ...this.lowOnScreen }
     }

@@ -140,7 +140,7 @@ test('worker pushes keep the panel current; waiting sessions are called out', as
   await view.press({ text: 'Cancel' })
   assert.deepEqual(cancelled, ['t1'])
   await view.post('rotator.changed', snapshot({ paused: true }))
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.21.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.22.0' }), false)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -288,7 +288,7 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   const state = () => view.find({ text: /^(Early hand-offs on|Early once you step away|At limit only|Paused)$/ })
   assert.equal(state()?.text, 'Early hand-offs on')
   assert.equal(state()?.props.tone, 'success')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.21.0' }), true)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.22.0' }), true)
   await view.post('rotator.changed', snapshot({ mode: 'smart', userHere: true }))
   assert.equal(state()?.text, 'Early once you step away')
   assert.equal(state()?.props.tone, 'success')
@@ -298,9 +298,9 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   await view.post('rotator.changed', snapshot({ mode: 'smart', paused: true }))
   assert.equal(state()?.text, 'Paused')
   assert.equal(state()?.props.tone, 'warning')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.21.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.22.0' }), false)
   // The first line is named as the panel is in Orca's sidebar; refresh beside the state.
-  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.21.0' }))
+  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.22.0' }))
   assert.ok(view.find({ label: 'Refresh usage' }))
   await view.unmount()
 })
@@ -1050,7 +1050,13 @@ test('Live quota is a setting, on by default; a check that needs a look says so 
   const asked: unknown[] = []
   let stored: Record<string, string | number | boolean> = { pick: 'smart', timing: 'early', when_all_used: 'wait', active_terminal: 'ask', direct_quota: true }
   const snap = snapshot()
-  snap.seats = snap.seats.map((s) => (s.key === 'claude:c2' ? { ...s, quotaLinked: true, directQuotaIssue: { reason: 'stale-token' as const, retryAt: 0 } } : s))
+  snap.seats = snap.seats.map((s) => (
+    s.key === 'claude:c2'
+      ? { ...s, quotaLinked: true, directQuotaIssue: { reason: 'stale-token' as const, retryAt: 0 } }
+      : s.key === 'claude:c1'
+        ? { ...s, quotaLinked: true, directQuotaIssue: { reason: 'sign-in' as const, retryAt: 0 } }
+        : s
+  ))
   const host = mockHost({
     requests: {
       'rotator.snapshot': (input: unknown) => {
@@ -1067,6 +1073,7 @@ test('Live quota is a setting, on by default; a check that needs a look says so 
   const view = await mount(panel, { host, persisted: { plugin: { tab: 'proxy' } } })
   // No Live Quota tab: a tab stored by an earlier version opens Accounts.
   assert.ok(view.find({ text: 'one@example.test' }))
+  assert.ok(view.find({ text: 'Live quota: no matching saved sign-in for this account.' }))
   assert.ok(view.find({ text: 'Live quota: sign-in expired; it updates once Claude renews it.' }))
   await view.press({ label: 'Refresh usage' })
   assert.deepEqual(asked.at(-1), { refresh: true, directQuota: true })
@@ -1600,6 +1607,97 @@ test('OpenCode local recovery: shows live retry status, stopped Try again action
   assert.equal(stored.opencode_custom_local_providers, 'mlx-custom')
   await view.press({ text: 'Override for this workspace' })
   assert.ok(String(stored.opencode_workspace_overrides).includes('ws-local'))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('Hermes local recovery: shows live retry status, stopped Try again action, history, and Settings discovery controls', async () => {
+  const retriedSessions: string[] = []
+  let stored: Record<string, string | number | boolean> = {
+    hermes_all_detected: false,
+    hermes_selected_models: 'lmstudio/nvidia-nemotron-mlx',
+    hermes_excluded_models: '',
+    hermes_custom_local_providers: '',
+    hermes_workspace_overrides: '',
+    hermes_max_retries: 6,
+    hermes_continue_prompt: 'Continue where you left off.'
+  }
+  const snap = snapshot({
+    hermesRecovery: [
+      {
+        sessionId: 'local-hm-stopped',
+        surface: 'terminal',
+        title: 'Hermes task',
+        status: 'stopped',
+        currentModel: 'lmstudio/nvidia-nemotron-mlx',
+        initialModel: 'lmstudio/nvidia-nemotron-mlx',
+        attempt: 6,
+        maxAttempts: 6,
+        errorCategory: 'overload',
+        stopReason: 'retry_limit',
+        canRetry: true,
+        updatedAt: NOW - 1000
+      }
+    ],
+    history: [
+      {
+        at: NOW - 5_000,
+        provider: 'hermes',
+        reason: 'hermes_recovery',
+        result: 'retried',
+        from: 'lmstudio/nvidia-nemotron-mlx',
+        to: 'lmstudio/nvidia-nemotron-mlx',
+        why: 'attempt 1/6: retried lmstudio/nvidia-nemotron-mlx (server overloaded)'
+      }
+    ]
+  })
+  const host = mockHost({
+    requests: {
+      'rotator.snapshot': () => snap,
+      'rotator.settings': ({ key, value }: { key?: string; value?: string | number | boolean }) => {
+        if (key !== undefined && value !== undefined) stored = { ...stored, [key]: value }
+        return stored
+      },
+      'rotator.hermesRetry': ({ sessionId }: { sessionId: string }) => {
+        retriedSessions.push(sessionId)
+        return { ok: true, message: 'Hermes: retrying on lmstudio/nvidia-nemotron-mlx (1/6).' }
+      },
+      'rotator.hermesCatalog': () => ({
+        available: true,
+        workspaceKey: 'ws-hermes',
+        usingWorkspaceOverride: false,
+        providers: [
+          { id: 'lmstudio', name: 'LM Studio', knownLocal: true, customLocal: false, local: true },
+          { id: 'mlx-local', name: 'MLX Local', knownLocal: false, customLocal: String(stored.hermes_custom_local_providers).includes('mlx-local'), local: String(stored.hermes_custom_local_providers).includes('mlx-local') }
+        ],
+        localModels: [
+          { key: 'lmstudio/nvidia-nemotron-mlx', providerID: 'lmstudio', id: 'nvidia-nemotron-mlx', name: 'Nemotron', available: true, eligible: true, excluded: false },
+          { key: 'ollama/qwen3:32b', providerID: 'ollama', id: 'qwen3:32b', name: 'Qwen 3', available: true, eligible: String(stored.hermes_selected_models).includes('ollama/qwen3:32b'), excluded: false }
+        ],
+        eligible: String(stored.hermes_selected_models).split(',').map((s) => s.trim()).filter(Boolean)
+      })
+    }
+  })
+
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: /Hermes local recovery/ }))
+  assert.ok(view.find({ text: /lmstudio\/nvidia-nemotron-mlx/ }))
+  await view.press({ text: 'Try again' })
+  assert.deepEqual(retriedSessions, ['local-hm-stopped'])
+
+  await view.select({ role: 'tablist' }, 'history')
+  assert.ok(view.find({ text: /Hermes · Local recovery/ }))
+
+  await view.select({ role: 'tablist' }, 'settings')
+  assert.ok(view.find({ text: 'Hermes local recovery' }))
+  assert.ok(view.find({ text: 'Detected local models (1 eligible)' }))
+  await view.press({ text: 'Include' })
+  assert.ok(String(stored.hermes_selected_models).includes('ollama/qwen3:32b'))
+  await view.press({ text: 'Mark local' })
+  assert.equal(stored.hermes_custom_local_providers, 'mlx-local')
+  await view.press({ text: 'Override for this workspace' })
+  assert.ok(String(stored.hermes_workspace_overrides).includes('ws-hermes'))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

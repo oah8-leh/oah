@@ -159,7 +159,10 @@ export function directoryFromWorktreeId(worktreeId: string | undefined): string 
   return worktreeId.startsWith('/') ? worktreeId : undefined
 }
 
-export function nodeOpenCodeClient(getPath: () => string = () => '', exec: ExecJsonFn = defaultExec): OpenCodeClientLike {
+export function nodeOpenCodeClient(
+  getPath: () => string = () => '',
+  exec: ExecJsonFn = defaultExec
+): OpenCodeClientLike & { sendPrompt: NonNullable<OpenCodeClientLike['sendPrompt']> } {
   const apiJson = async (operation: string, params: string[] = [], data?: unknown, timeoutMs = 15_000): Promise<any> => {
     const cli = resolveOpenCodeCli(getPath())
     const args = ['api', operation]

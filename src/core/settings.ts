@@ -143,7 +143,7 @@ export const OPENCODE_SETTINGS: SettingSpec[] = [
     title: 'All detected local models',
     kind: 'boolean',
     default: false,
-    help: 'Automatically include newly discovered local models from Ollama, LM Studio, vLLM, and any custom local providers. Off: only models in your explicit eligible list are recovered.'
+    help: 'Automatically include newly discovered local models from Ollama, LM Studio, vLLM, llama.cpp, and any custom local providers. Off: only models in your explicit eligible list are recovered.'
   },
   {
     key: 'opencode_selected_models',
@@ -167,7 +167,7 @@ export const OPENCODE_SETTINGS: SettingSpec[] = [
     kind: 'text',
     default: '',
     placeholder: 'mlx-server, local-openai',
-    help: 'Additional configured OpenCode provider IDs (comma-separated) explicitly treated as local alongside Ollama, LM Studio, and vLLM.'
+    help: 'Additional configured OpenCode provider IDs (comma-separated) explicitly treated as local alongside Ollama, LM Studio, vLLM, and llama.cpp.'
   },
   {
     key: 'opencode_workspace_overrides',
@@ -196,7 +196,74 @@ export const OPENCODE_SETTINGS: SettingSpec[] = [
   }
 ]
 
-export const ALL_SETTINGS: SettingSpec[] = [...BASIC_SETTINGS, ...ADVANCED_SETTINGS, ...STATUS_LINE_SETTINGS, ...OPENCODE_SETTINGS, ...HIDDEN_SETTINGS]
+/** Hermes local-model recovery settings: shown in the panel's dedicated Hermes local recovery section. */
+export const HERMES_SETTINGS: SettingSpec[] = [
+  {
+    key: 'hermes_all_detected',
+    title: 'All detected local models',
+    kind: 'boolean',
+    default: false,
+    help: 'Automatically include newly discovered local models from LM Studio, Ollama, vLLM, llama.cpp, and any custom local providers. Off: only models in your explicit eligible list are recovered.'
+  },
+  {
+    key: 'hermes_selected_models',
+    title: 'Eligible local models',
+    kind: 'text',
+    default: '',
+    placeholder: 'lmstudio/google/gemma-4-31b, ollama/qwen3:32b',
+    help: 'List of local models (`provider/model`, comma-separated) eligible for automatic retry on transient errors (never switches models). Selecting models enables recovery automatically.'
+  },
+  {
+    key: 'hermes_excluded_models',
+    title: 'Excluded local models',
+    kind: 'text',
+    default: '',
+    placeholder: 'ollama/small-test-model',
+    help: 'Local models (`provider/model`, comma-separated) excluded from automatic recovery, including in All detected local models mode.'
+  },
+  {
+    key: 'hermes_custom_local_providers',
+    title: 'Custom local providers',
+    kind: 'text',
+    default: '',
+    placeholder: 'mlx-server, local-openai',
+    help: 'Additional configured Hermes provider IDs (comma-separated) explicitly treated as local alongside LM Studio, Ollama, vLLM, and llama.cpp.'
+  },
+  {
+    key: 'hermes_workspace_overrides',
+    title: 'Workspace model overrides',
+    kind: 'text',
+    default: '',
+    placeholder: '{"workspace-id":{"allDetected":false,"selectedModels":["ollama/qwen3:32b"]}}',
+    help: 'Optional JSON object mapping a workspace ID or folder path to `{ allDetected, selectedModels, excludedModels }`. Replaces the global list for that workspace.'
+  },
+  {
+    key: 'hermes_max_retries',
+    title: 'Hermes recovery attempts',
+    kind: 'number',
+    default: 6,
+    min: 0,
+    max: 50,
+    unit: '',
+    help: 'Maximum automatic retry sends per failed turn on the current local model (excluding the original failed request). 0 = off.'
+  },
+  {
+    key: 'hermes_continue_prompt',
+    title: 'Hermes continuation prompt',
+    kind: 'text',
+    default: 'Continue where you left off.',
+    help: 'Brief continuation prompt sent when retrying a failed local model turn.'
+  }
+]
+
+export const ALL_SETTINGS: SettingSpec[] = [
+  ...BASIC_SETTINGS,
+  ...ADVANCED_SETTINGS,
+  ...STATUS_LINE_SETTINGS,
+  ...OPENCODE_SETTINGS,
+  ...HERMES_SETTINGS,
+  ...HIDDEN_SETTINGS
+]
 
 /** Every 0.2 setting the upgrade reads. They are no longer declared in orca-plugin.json, and Orca's
  *  `settings.get()` returns declared settings only, so the worker asks for each by name

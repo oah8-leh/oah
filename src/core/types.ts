@@ -7,14 +7,14 @@ import {
 
 export const PROVIDERS = ['claude', 'codex', 'antigravity'] as const
 export type Provider = (typeof PROVIDERS)[number]
-export type HistoryProvider = Provider | 'opencode'
+export type HistoryProvider = Provider | 'opencode' | 'hermes'
 
 export function isProvider(value: unknown): value is Provider {
   return typeof value === 'string' && (PROVIDERS as readonly string[]).includes(value)
 }
 
 export function isHistoryProvider(value: unknown): value is HistoryProvider {
-  return isProvider(value) || value === 'opencode'
+  return isProvider(value) || value === 'opencode' || value === 'hermes'
 }
 
 /** One usage window as Orca reports it (`rateLimits.<provider>.session|weekly`). */
@@ -182,7 +182,7 @@ export type HistoryEntry = {
   provider: HistoryProvider
   from?: string
   to?: string
-  reason: SwapReason | 'api_error' | 'opencode_recovery'
+  reason: SwapReason | 'api_error' | 'opencode_recovery' | 'hermes_recovery'
   result: SwapResult
   detail?: string
   /** Why it happened, in one line a person can read ("work is over its usage threshold (used
@@ -359,6 +359,7 @@ export type Config = {
   held?: Held
   /** Resilient local-model auto-continue / model-fallback config for OpenCode sessions. */
   opencodeRecovery?: OpenCodeRecoveryConfig
+  hermesRecovery?: OpenCodeRecoveryConfig
 }
 
 /** Why every service counts as off although none was turned off (`Config.held`). */
@@ -409,7 +410,8 @@ export const DEFAULT_CONFIG: Config = {
   heldOut: [],
   quotaLinks: [],
   directQuota: true,
-  opencodeRecovery: DEFAULT_OPENCODE_RECOVERY_CONFIG
+  opencodeRecovery: DEFAULT_OPENCODE_RECOVERY_CONFIG,
+  hermesRecovery: DEFAULT_OPENCODE_RECOVERY_CONFIG
 }
 
 /** Auto (`pick: smart`) with the thresholds of Early when away, for tests. */
@@ -534,6 +536,7 @@ export type Snapshot = {
   sshHost?: string
   /** Active or recently stopped OpenCode local-model recoveries on this host. */
   opencodeRecovery?: OpenCodeRecoveryItem[]
+  hermesRecovery?: OpenCodeRecoveryItem[]
   error?: string
 }
 

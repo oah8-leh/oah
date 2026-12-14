@@ -76,6 +76,10 @@ declare module 'orca' {
     'rotator.opencodeCatalog': { input: { workspaceId?: string; directory?: string }; output: OpenCodeCatalog }
     /** Manual "Try again" for a stopped OpenCode local-model recovery session (fresh retry budget from first eligible model). */
     'rotator.opencodeRetry': { input: { sessionId: string }; output: { ok: boolean; message: string } }
+    /** Hermes local-model discovery catalog for OAH Settings (providers, local models, active override). */
+    'rotator.hermesCatalog': { input: { workspaceId?: string; directory?: string }; output: OpenCodeCatalog }
+    /** Manual "Try again" for a stopped Hermes local-model recovery session (fresh retry budget on the current model). */
+    'rotator.hermesRetry': { input: { sessionId: string }; output: { ok: boolean; message: string } }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel when anything the panel shows changes. */

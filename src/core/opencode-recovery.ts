@@ -4,13 +4,22 @@
 export const OPENCODE_AGENTS = ['opencode', 'opencode2'] as const
 export type OpenCodeAgentId = (typeof OPENCODE_AGENTS)[number]
 
+export const HERMES_AGENTS = ['hermes'] as const
+export type HermesAgentId = (typeof HERMES_AGENTS)[number]
+
+export type LocalRecoveryAgentId = OpenCodeAgentId | HermesAgentId
+
 export function isOpenCodeAgent(agent: unknown): agent is OpenCodeAgentId {
   return typeof agent === 'string' && (OPENCODE_AGENTS as readonly string[]).includes(agent)
 }
 
+export function isHermesAgent(agent: unknown): agent is HermesAgentId {
+  return typeof agent === 'string' && (HERMES_AGENTS as readonly string[]).includes(agent)
+}
+
 /** Provider sources automatically recognized as local (Q13, Q16). */
-export const KNOWN_LOCAL_PROVIDERS = ['ollama', 'lmstudio', 'vllm'] as const
-const KNOWN_LOCAL_ALIASES = new Set<string>(['ollama', 'lmstudio', 'lm-studio', 'vllm'])
+export const KNOWN_LOCAL_PROVIDERS = ['ollama', 'lmstudio', 'vllm', 'llamacpp'] as const
+const KNOWN_LOCAL_ALIASES = new Set<string>(['ollama', 'lmstudio', 'lm-studio', 'vllm', 'llamacpp', 'llama-cpp', 'llama.cpp'])
 
 /** Hard backoff / Retry-After cap (2 minutes, matching OAH's Fibonacci backoff ceiling; Q26, Q29, Q37). */
 export const MAX_RECOVERY_BACKOFF_MS = 120_000
@@ -214,7 +223,7 @@ export type OpenCodeHistoryEvent = {
 
 export type OrcaOpenCodeTerminal = {
   terminalId: string
-  agent: OpenCodeAgentId
+  agent: LocalRecoveryAgentId
   state: string
   workspaceId?: string
   directory?: string
@@ -224,7 +233,7 @@ export type OrcaOpenCodeTerminal = {
 
 export type OrcaOpenCodeChat = {
   orcaSessionId: string
-  agent: OpenCodeAgentId
+  agent: LocalRecoveryAgentId
   state: string
   workspaceId?: string
   directory?: string
@@ -240,7 +249,7 @@ export type OpenCodeClientLike = {
   activeSessions(): Promise<Set<string>>
   latestIdleMessage(sessionId: string): Promise<OpenCodeIdleMessage | null>
   switchModel(sessionId: string, model: OpenCodeModelRef): Promise<void>
-  sendPrompt(sessionId: string, text: string): Promise<void>
+  sendPrompt?(sessionId: string, text: string): Promise<void>
 }
 
 export type OpenCodeOrcaBridge = {
@@ -248,10 +257,12 @@ export type OpenCodeOrcaBridge = {
   listChats(): Promise<OrcaOpenCodeChat[]>
   readTerminalDraft(terminalId: string): Promise<string | undefined>
   sendChat?(orcaSessionId: string, text: string): Promise<void>
+  sendTerminal?(terminalId: string, text: string): Promise<void>
   focusedWorkspace?(): Promise<{ workspaceId?: string; directory?: string; hostId?: string } | null>
 }
 
 export type OpenCodeRecoveryDeps = {
+  serviceName?: string
   opencode: OpenCodeClientLike
   orca: OpenCodeOrcaBridge
   config: () => OpenCodeRecoveryConfig
@@ -567,8 +578,8 @@ export const OPENCODE_STOP_WORDS: Record<OpenCodeStopReason, string> = {
   retry_after_exceeded: 'provider requested wait over 2 min',
   unsent_draft: 'paused for unsent text in input box',
   unchecked_draft: 'could not confirm input box is empty',
-  session_ambiguous: 'could not safely match OpenCode session',
-  interface_unavailable: 'OpenCode session interface unavailable',
+  session_ambiguous: 'could not safely match session',
+  interface_unavailable: 'session interface unavailable',
   non_transient_error: 'non-transient error',
   send_failed: 'could not send continuation prompt'
 }
@@ -700,12 +711,14 @@ const SUCCEEDED_DISPLAY_MS = 10 * 60_000
 
 export class OpenCodeRecoveryManager {
   private readonly deps: OpenCodeRecoveryDeps
+  private readonly serviceName: string
   private state: OpenCodeRecoveryState = emptyOpenCodeRecoveryState()
   private loaded = false
   private running = false
 
   constructor(deps: OpenCodeRecoveryDeps) {
     this.deps = deps
+    this.serviceName = deps.serviceName?.trim() || 'OpenCode'
   }
 
   init(): void {
@@ -871,7 +884,7 @@ export class OpenCodeRecoveryManager {
         this.deps.opencode.activeSessions()
       ])
     } catch (err) {
-      this.deps.log(`opencode recovery: session interface unavailable (${String((err as Error)?.message ?? err)})`)
+      this.deps.log(`${this.serviceName.toLowerCase()} recovery: session interface unavailable (${String((err as Error)?.message ?? err)})`)
       return
     }
 
@@ -1083,7 +1096,7 @@ export class OpenCodeRecoveryManager {
       const retryAfterAt = now + delay.retryAfterMs
       this.stopTracker(baseTracker, 'retry_after_exceeded', now, retryAfterAt)
       await this.deps.notify(
-        'OpenCode',
+        this.serviceName,
         `${currentModel} recovery stopped — provider requested waiting longer than 2 min (retry after ${new Date(retryAfterAt).toLocaleTimeString()}).`
       )
       return true
@@ -1101,7 +1114,7 @@ export class OpenCodeRecoveryManager {
     if (!next.ok) {
       this.stopTracker(baseTracker, next.stopReason, now, undefined)
       await this.deps.notify(
-        'OpenCode',
+        this.serviceName,
         next.stopReason === 'retry_limit'
           ? `${currentModel} recovery stopped — reached ${cfg.maxRetries} automatic recovery attempts (${OPENCODE_ERROR_WORDS[classified.category]}).`
           : `${currentModel} recovery stopped — model is not currently eligible or available.`
@@ -1153,7 +1166,7 @@ export class OpenCodeRecoveryManager {
     if (!target.ok) {
       this.stopTracker(tracker, target.stopReason, now, undefined)
       await this.deps.notify(
-        'OpenCode',
+        this.serviceName,
         target.stopReason === 'retry_limit'
           ? `${tracker.currentModel} recovery stopped — reached ${cfg.maxRetries} automatic recovery attempts.`
           : `${tracker.currentModel} recovery stopped — model is not currently eligible or available.`
@@ -1176,18 +1189,28 @@ export class OpenCodeRecoveryManager {
         if (!ref) throw new Error(`Invalid model key: ${target.model}`)
         await this.deps.opencode.switchModel(tracker.sessionId, ref)
       }
-      // Prefer OpenCode session interface; for same-model Orca chat fallback to `orca agent send` if needed (Q43).
-      try {
-        await this.deps.opencode.sendPrompt(tracker.sessionId, prompt)
-      } catch (promptErr) {
-        if (!target.switched && match.surface === 'chat' && match.orcaSessionId && this.deps.orca.sendChat) {
-          await this.deps.orca.sendChat(match.orcaSessionId, prompt)
-        } else {
-          throw promptErr
+      // Prefer native session interface when provided; otherwise deliver via Orca chat or terminal surface.
+      if (this.deps.opencode.sendPrompt) {
+        try {
+          await this.deps.opencode.sendPrompt(tracker.sessionId, prompt)
+        } catch (promptErr) {
+          if (!target.switched && match.surface === 'chat' && match.orcaSessionId && this.deps.orca.sendChat) {
+            await this.deps.orca.sendChat(match.orcaSessionId, prompt)
+          } else if (!target.switched && match.surface === 'terminal' && match.terminalId && this.deps.orca.sendTerminal) {
+            await this.deps.orca.sendTerminal(match.terminalId, prompt)
+          } else {
+            throw promptErr
+          }
         }
+      } else if (match.surface === 'chat' && match.orcaSessionId && this.deps.orca.sendChat) {
+        await this.deps.orca.sendChat(match.orcaSessionId, prompt)
+      } else if (match.surface === 'terminal' && match.terminalId && this.deps.orca.sendTerminal) {
+        await this.deps.orca.sendTerminal(match.terminalId, prompt)
+      } else {
+        throw new Error(`No delivery surface available for ${this.serviceName} ${match.surface} session`)
       }
     } catch (err) {
-      this.deps.log(`opencode recovery send failed for ${tracker.sessionId}: ${String((err as Error)?.message ?? err)}`)
+      this.deps.log(`${this.serviceName.toLowerCase()} recovery send failed for ${tracker.sessionId}: ${String((err as Error)?.message ?? err)}`)
       this.stopTracker(tracker, 'send_failed', this.deps.now(), undefined)
       return true
     }
@@ -1255,14 +1278,14 @@ export class OpenCodeRecoveryManager {
   async retryNow(sessionId: string): Promise<{ ok: boolean; message: string }> {
     this.ensureLoaded()
     const tracker = this.state.sessions[sessionId]
-    if (!tracker) return { ok: false, message: 'OpenCode recovery session not found.' }
+    if (!tracker) return { ok: false, message: `${this.serviceName} recovery session not found.` }
     if (sessionId.startsWith('chat:') || sessionId.startsWith('terminal:')) {
-      return { ok: false, message: 'Could not safely match this session to OpenCode.' }
+      return { ok: false, message: `Could not safely match this session to ${this.serviceName}.` }
     }
 
     const cfg = this.deps.config()
     if (cfg.maxRetries <= 0) {
-      return { ok: false, message: 'OpenCode recovery retry limit is 0.' }
+      return { ok: false, message: `${this.serviceName} recovery retry limit is 0.` }
     }
 
     let active: Set<string>
@@ -1273,7 +1296,7 @@ export class OpenCodeRecoveryManager {
         this.deps.opencode.listModels(tracker.directory)
       ])
     } catch {
-      return { ok: false, message: 'OpenCode session interface is unavailable.' }
+      return { ok: false, message: `${this.serviceName} session interface is unavailable.` }
     }
     if (active.has(sessionId)) {
       return { ok: false, message: 'Session is already running.' }
@@ -1316,11 +1339,11 @@ export class OpenCodeRecoveryManager {
     const updated = this.state.sessions[sessionId]
     if (updated?.status === 'stopped') {
       const reasonText = updated.stopReason ? OPENCODE_STOP_WORDS[updated.stopReason] : 'stopped'
-      return { ok: false, message: `OpenCode: ${reasonText}.` }
+      return { ok: false, message: `${this.serviceName}: ${reasonText}.` }
     }
     return {
       ok: true,
-      message: `OpenCode: retrying on ${updated?.currentModel ?? tracker.currentModel} (1/${cfg.maxRetries}).`
+      message: `${this.serviceName}: retrying on ${updated?.currentModel ?? tracker.currentModel} (1/${cfg.maxRetries}).`
     }
   }
 }

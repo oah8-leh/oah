@@ -152,6 +152,15 @@ export function configFrom(s: Record<string, unknown>): Config {
       workspaceOverrides: parseWorkspaceOverrides(str('opencode_workspace_overrides')),
       maxRetries: num('opencode_max_retries'),
       continuePrompt: str('opencode_continue_prompt').trim() || DEFAULT_OPENCODE_CONTINUE_PROMPT
+    },
+    hermesRecovery: {
+      allDetected: v.hermes_all_detected === true,
+      selectedModels: parseListSetting(str('hermes_selected_models')),
+      excludedModels: parseListSetting(str('hermes_excluded_models')),
+      customLocalProviders: parseListSetting(str('hermes_custom_local_providers')),
+      workspaceOverrides: parseWorkspaceOverrides(str('hermes_workspace_overrides')),
+      maxRetries: num('hermes_max_retries'),
+      continuePrompt: str('hermes_continue_prompt').trim() || DEFAULT_OPENCODE_CONTINUE_PROMPT
     }
   }
 }

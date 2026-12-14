@@ -419,6 +419,8 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
   orca.panels.handle('rotator.update', (input) => rpc('update', (input ?? {}) as Record<string, unknown>, 60_000))
   orca.panels.handle('rotator.opencodeCatalog', (input) => rpc('opencode.catalog', (input ?? {}) as Record<string, unknown>, 30_000))
   orca.panels.handle('rotator.opencodeRetry', (input) => rpc('opencode.retry', (input ?? {}) as Record<string, unknown>, 30_000))
+  orca.panels.handle('rotator.hermesCatalog', (input) => rpc('hermes.catalog', (input ?? {}) as Record<string, unknown>, 30_000))
+  orca.panels.handle('rotator.hermesRetry', (input) => rpc('hermes.retry', (input ?? {}) as Record<string, unknown>, 30_000))
 
   return bridge
 }

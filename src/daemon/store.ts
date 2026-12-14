@@ -124,6 +124,15 @@ export function configFromStored(s: Record<string, unknown>): Config {
       workspaceOverrides: parseWorkspaceOverrides(str('opencode_workspace_overrides')),
       maxRetries: num('opencode_max_retries'),
       continuePrompt: str('opencode_continue_prompt').trim() || DEFAULT_OPENCODE_CONTINUE_PROMPT
+    },
+    hermesRecovery: {
+      allDetected: v.hermes_all_detected === true,
+      selectedModels: parseListSetting(str('hermes_selected_models')),
+      excludedModels: parseListSetting(str('hermes_excluded_models')),
+      customLocalProviders: parseListSetting(str('hermes_custom_local_providers')),
+      workspaceOverrides: parseWorkspaceOverrides(str('hermes_workspace_overrides')),
+      maxRetries: num('hermes_max_retries'),
+      continuePrompt: str('hermes_continue_prompt').trim() || DEFAULT_OPENCODE_CONTINUE_PROMPT
     }
   }
 }
@@ -136,6 +145,7 @@ export class FileStore {
   readonly samplesPath: string
   readonly updatePath: string
   readonly opencodeStatePath: string
+  readonly hermesStatePath: string
   readonly liveDir: string
   /** Legacy/shared statusline live directory (`~/.orca/account-rotator/live`) written by `claude-statusline.sh`. */
   readonly fallbackLiveDir: string | null
@@ -149,6 +159,7 @@ export class FileStore {
     this.samplesPath = join(home, 'samples.json')
     this.updatePath = join(home, 'update.json')
     this.opencodeStatePath = join(home, 'opencode-recovery.json')
+    this.hermesStatePath = join(home, 'hermes-recovery.json')
     this.liveDir = join(home, 'live')
     const defaultHome = join(homedir(), '.orca', 'oah')
     this.fallbackLiveDir = fallbackLiveDir !== undefined ? fallbackLiveDir : home === defaultHome ? join(homedir(), DATA_DIR, LIVE_DIR) : null
@@ -292,6 +303,14 @@ export class FileStore {
 
   saveOpenCodeState(state: OpenCodeRecoveryState): void {
     this.writeJson(this.opencodeStatePath, state)
+  }
+
+  loadHermesState(): OpenCodeRecoveryState | null {
+    return this.readJson<OpenCodeRecoveryState>(this.hermesStatePath)
+  }
+
+  saveHermesState(state: OpenCodeRecoveryState): void {
+    this.writeJson(this.hermesStatePath, state)
   }
 
   loadUsage(): unknown {

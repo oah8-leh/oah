@@ -45,7 +45,7 @@ import { accountGroups, HELD_WORDS, HISTORY_PROVIDER_NAME, minLeft, percentLeft,
 import { modelBuckets } from './core/models.ts'
 import { OPENCODE_ERROR_WORDS, OPENCODE_STOP_WORDS, parseListSetting, parseWorkspaceOverrides } from './core/opencode-recovery.ts'
 import type { OpenCodeCatalog, OpenCodeRecoveryItem, SettingValues, Snapshot, UnsentDraft, UpdateState } from './protocol'
-import { ADVANCED_SETTINGS, applies, BASIC_SETTINGS, checked, HIDDEN_SETTINGS, OPENCODE_SETTINGS, type SettingSpec } from './core/settings.ts'
+import { ADVANCED_SETTINGS, applies, BASIC_SETTINGS, checked, HERMES_SETTINGS, HIDDEN_SETTINGS, OPENCODE_SETTINGS, type SettingSpec } from './core/settings.ts'
 import { compareVersions, INSTALL_COMMAND, REPOSITORY_URL, updatable, WEBSITE_URL } from './core/update.ts'
 import { unrefTimer, type Provider } from './core/types.ts'
 import { VERSION } from './core/version.ts'
@@ -77,6 +77,8 @@ const settingsMissing = atom(false)
 const snapshotMissing = atom(false)
 /** Detected OpenCode providers & local models for the OpenCode local recovery Settings section. */
 const opencodeCatalog = atom<OpenCodeCatalog | null>(null)
+/** Detected Hermes providers & local models for the Hermes local recovery Settings section. */
+const hermesCatalog = atom<OpenCodeCatalog | null>(null)
 /** The Update tab's state, as the worker last gave it. */
 const update = atom<UpdateState | null>(null)
 /** The update state could not be read (a worker of an older version during an update, or none). */
@@ -100,6 +102,7 @@ function show(next: Snapshot): void {
   // the worker's pushes are the sign to ask again.
   if (read(settings) === null) askSettings()
   if (read(opencodeCatalog) === null) askOpenCodeCatalog()
+  if (read(hermesCatalog) === null) askHermesCatalog()
   if (read(update) === null) askUpdate()
 }
 
@@ -179,6 +182,27 @@ function askOpenCodeCatalog(force = false): void {
     )
     .finally(() => {
       askingCatalog = false
+    })
+}
+
+let askingHermesCatalog = false
+let hermesCatalogFetched = false
+function askHermesCatalog(force = false): void {
+  if (askingHermesCatalog || (hermesCatalogFetched && !force)) return
+  askingHermesCatalog = true
+  const mine = opening
+  void plugin
+    .request('rotator.hermesCatalog', {})
+    .then(
+      (cat) => {
+        if (mine !== opening) return
+        hermesCatalogFetched = true
+        set(hermesCatalog, cat)
+      },
+      () => undefined
+    )
+    .finally(() => {
+      askingHermesCatalog = false
     })
 }
 
@@ -310,7 +334,9 @@ const FOCUS_POLL_MAX_MS = 10_000
 export function setup(ctx: PanelContext): void {
   opening++
   catalogFetched = false
+  hermesCatalogFetched = false
   set(opencodeCatalog, null)
+  set(hermesCatalog, null)
   set(snapshotMissing, false)
   set(settingsMissing, false)
   ctx.subscriptions.push(plugin.on('rotator.changed', (payload) => show(payload)))
@@ -323,6 +349,7 @@ export function setup(ctx: PanelContext): void {
   )
   askSettings()
   askOpenCodeCatalog()
+  askHermesCatalog()
   // A check, or an update starting or ending.
   ctx.subscriptions.push(
     plugin.on('rotator.update', (payload) => {
@@ -357,7 +384,9 @@ export function setup(ctx: PanelContext): void {
       closed = true
       opening++
       catalogFetched = false
+      hermesCatalogFetched = false
       set(opencodeCatalog, null)
+      set(hermesCatalog, null)
       set(confirming, null)
       set(draftAsk, null)
       set(message, null)
@@ -603,7 +632,7 @@ function DirectIssue({ seat, now }: { seat: SeatRow; now: number }) {
       : issue.reason === 'stale-token'
         ? `Live quota: sign-in expired; it updates once ${name} renews it.`
         : issue.reason === 'sign-in'
-          ? 'Live quota: sign in to this account again in Orca.'
+          ? 'Live quota: no matching saved sign-in for this account.'
           : issue.reason === 'native-sign-in-required'
             ? `Live quota: sign in to this account in ${name} first.`
             : issue.reason === 'no-usage-api'
@@ -938,28 +967,65 @@ function AboutLine() {
   )
 }
 
-function saveOpenCodeKey(key: string, value: string | number | boolean, note?: string): void {
+type LocalRecoveryUiSpec = {
+  prefix: 'opencode' | 'hermes'
+  title: string
+  serviceName: string
+  providersSummary: string
+  specs: readonly SettingSpec[]
+  catalogAtom: typeof opencodeCatalog
+  catalogRpc: 'rotator.opencodeCatalog' | 'rotator.hermesCatalog'
+  refreshCatalog: (force?: boolean) => void
+  noteAt: string
+}
+
+const OPENCODE_UI: LocalRecoveryUiSpec = {
+  prefix: 'opencode',
+  title: 'OpenCode local recovery',
+  serviceName: 'OpenCode',
+  providersSummary: 'Ollama, LM Studio, vLLM, llama.cpp, or custom local providers',
+  specs: OPENCODE_SETTINGS,
+  catalogAtom: opencodeCatalog,
+  catalogRpc: 'rotator.opencodeCatalog',
+  refreshCatalog: askOpenCodeCatalog,
+  noteAt: 'opencode-settings'
+}
+
+const HERMES_UI: LocalRecoveryUiSpec = {
+  prefix: 'hermes',
+  title: 'Hermes local recovery',
+  serviceName: 'Hermes',
+  providersSummary: 'LM Studio, Ollama, vLLM, llama.cpp, or custom local providers',
+  specs: HERMES_SETTINGS,
+  catalogAtom: hermesCatalog,
+  catalogRpc: 'rotator.hermesCatalog',
+  refreshCatalog: askHermesCatalog,
+  noteAt: 'hermes-settings'
+}
+
+function saveLocalRecoveryKey(ui: LocalRecoveryUiSpec, key: string, value: string | number | boolean, note?: string): void {
   void act(
     `setting:${key}`,
     async () => {
       set(settings, await plugin.request('rotator.settings', { key, value }))
       dropDraft(key)
-      askOpenCodeCatalog(true)
+      ui.refreshCatalog(true)
       return note
     },
     undefined,
-    'opencode-settings'
+    ui.noteAt
   )
 }
 
-function OpenCodeSettingsSection({ values }: { values: SettingValues }) {
-  const catalog = read(opencodeCatalog)
-  const specOf = (key: string) => OPENCODE_SETTINGS.find((s) => s.key === key)!
-  const selected = parseListSetting(values.opencode_selected_models)
-  const excluded = parseListSetting(values.opencode_excluded_models)
-  const customProviders = parseListSetting(values.opencode_custom_local_providers)
-  const allDetected = values.opencode_all_detected === true
-  const overrides = parseWorkspaceOverrides(values.opencode_workspace_overrides)
+function LocalRecoverySettingsSection({ ui, values }: { ui: LocalRecoveryUiSpec; values: SettingValues }) {
+  const catalog = read(ui.catalogAtom)
+  const k = (suffix: string) => `${ui.prefix}_${suffix}`
+  const specOf = (key: string) => ui.specs.find((s) => s.key === key)!
+  const selected = parseListSetting(values[k('selected_models')])
+  const excluded = parseListSetting(values[k('excluded_models')])
+  const customProviders = parseListSetting(values[k('custom_local_providers')])
+  const allDetected = values[k('all_detected')] === true
+  const overrides = parseWorkspaceOverrides(values[k('workspace_overrides')])
   const wsKey = catalog?.workspaceKey
   const hasWsOverride = !!(wsKey && overrides[wsKey])
 
@@ -968,12 +1034,12 @@ function OpenCodeSettingsSection({ values }: { values: SettingValues }) {
       const nextExcl = currentlyEligible
         ? [...new Set([...excluded, modelKey])]
         : excluded.filter((m) => m !== modelKey)
-      saveOpenCodeKey('opencode_excluded_models', nextExcl.join(', '), `${modelKey}: ${currentlyEligible ? 'excluded' : 'included'}`)
+      saveLocalRecoveryKey(ui, k('excluded_models'), nextExcl.join(', '), `${modelKey}: ${currentlyEligible ? 'excluded' : 'included'}`)
     } else {
       const nextSel = currentlyEligible
         ? selected.filter((m) => m !== modelKey)
         : [...new Set([...selected, modelKey])]
-      saveOpenCodeKey('opencode_selected_models', nextSel.join(', '), `${modelKey}: ${currentlyEligible ? 'removed' : 'selected'}`)
+      saveLocalRecoveryKey(ui, k('selected_models'), nextSel.join(', '), `${modelKey}: ${currentlyEligible ? 'removed' : 'selected'}`)
     }
   }
 
@@ -981,7 +1047,7 @@ function OpenCodeSettingsSection({ values }: { values: SettingValues }) {
     const next = currentlyCustom
       ? customProviders.filter((p) => p.toLowerCase() !== providerId.toLowerCase())
       : [...new Set([...customProviders, providerId])]
-    saveOpenCodeKey('opencode_custom_local_providers', next.join(', '), `${providerId}: ${currentlyCustom ? 'not local' : 'marked local'}`)
+    saveLocalRecoveryKey(ui, k('custom_local_providers'), next.join(', '), `${providerId}: ${currentlyCustom ? 'not local' : 'marked local'}`)
   }
 
   const toggleWorkspaceOverride = () => {
@@ -989,14 +1055,14 @@ function OpenCodeSettingsSection({ values }: { values: SettingValues }) {
     const next = { ...overrides }
     if (hasWsOverride) {
       delete next[wsKey]
-      saveOpenCodeKey('opencode_workspace_overrides', Object.keys(next).length ? JSON.stringify(next) : '', 'Workspace now inherits global local models')
+      saveLocalRecoveryKey(ui, k('workspace_overrides'), Object.keys(next).length ? JSON.stringify(next) : '', 'Workspace now inherits global local models')
     } else {
       next[wsKey] = {
         allDetected,
         selectedModels: catalog?.eligible.length ? catalog.eligible : selected,
         excludedModels: excluded
       }
-      saveOpenCodeKey('opencode_workspace_overrides', JSON.stringify(next), 'Saved workspace override from current eligible models')
+      saveLocalRecoveryKey(ui, k('workspace_overrides'), JSON.stringify(next), 'Saved workspace override from current eligible models')
     }
   }
 
@@ -1006,31 +1072,31 @@ function OpenCodeSettingsSection({ values }: { values: SettingValues }) {
         actions={
           <SmallAction
             label="Refresh models"
-            disabled={isBusy('opencode-catalog')}
+            disabled={isBusy(`${ui.prefix}-catalog`)}
             onPress={() =>
               act(
-                'opencode-catalog',
+                `${ui.prefix}-catalog`,
                 async () => {
-                  set(opencodeCatalog, await plugin.request('rotator.opencodeCatalog', {}))
-                  return 'OpenCode models refreshed'
+                  set(ui.catalogAtom, await plugin.request(ui.catalogRpc, {}))
+                  return `${ui.serviceName} models refreshed`
                 },
                 undefined,
-                'opencode-settings'
+                ui.noteAt
               )
             }
           />
         }
       >
-        <Heading level={2}>OpenCode local recovery</Heading>
+        <Heading level={2}>{ui.title}</Heading>
       </SplitRow>
       <Text size="xs" muted>
-        Automatically retries transient failures on local OpenCode models (Ollama, LM Studio, vLLM, or custom local providers) without switching models. Selecting models or enabling All detected local models turns recovery on.
+        {`Automatically retries transient failures on local ${ui.serviceName} models (${ui.providersSummary}) without switching models. Selecting models or enabling All detected local models turns recovery on.`}
       </Text>
-      <SettingRow spec={specOf('opencode_all_detected')} values={values} />
+      <SettingRow spec={specOf(k('all_detected'))} values={values} />
       <Columns
         items={[
-          { key: 'opencode_max_retries', node: <SettingRow spec={specOf('opencode_max_retries')} values={values} /> },
-          { key: 'opencode_continue_prompt', node: <SettingRow spec={specOf('opencode_continue_prompt')} values={values} /> }
+          { key: k('max_retries'), node: <SettingRow spec={specOf(k('max_retries'))} values={values} /> },
+          { key: k('continue_prompt'), node: <SettingRow spec={specOf(k('continue_prompt'))} values={values} /> }
         ]}
       />
       {catalog?.available ? (
@@ -1057,36 +1123,36 @@ function OpenCodeSettingsSection({ values }: { values: SettingValues }) {
                 {`Detected local models (${catalog.eligible.length} eligible)`}
               </Text>
               {catalog.localModels.map((m) => (
-                  <Box key={m.key} border radius="md" padding="xs" gap="xs">
-                    <SplitRow
-                      actions={
-                        <SmallAction
-                          label={m.eligible ? 'Exclude' : 'Include'}
-                          onPress={() => toggleModel(m.key, m.eligible)}
-                        />
-                      }
-                    >
-                      <Row gap="xs" align="center" wrap>
-                        <Text size="xs" weight="medium">
-                          {m.key}
-                        </Text>
-                        <Badge tone={m.available ? (m.eligible ? 'success' : 'neutral') : 'warning'}>
-                          {!m.available ? 'unavailable' : m.eligible ? 'on' : 'off'}
-                        </Badge>
-                      </Row>
-                    </SplitRow>
-                  </Box>
+                <Box key={m.key} border radius="md" padding="xs" gap="xs">
+                  <SplitRow
+                    actions={
+                      <SmallAction
+                        label={m.eligible ? 'Exclude' : 'Include'}
+                        onPress={() => toggleModel(m.key, m.eligible)}
+                      />
+                    }
+                  >
+                    <Row gap="xs" align="center" wrap>
+                      <Text size="xs" weight="medium">
+                        {m.key}
+                      </Text>
+                      <Badge tone={m.available ? (m.eligible ? 'success' : 'neutral') : 'warning'}>
+                        {!m.available ? 'unavailable' : m.eligible ? 'on' : 'off'}
+                      </Badge>
+                    </Row>
+                  </SplitRow>
+                </Box>
               ))}
             </Stack>
           ) : (
             <Text size="xs" muted>
-              No local models detected from Ollama, LM Studio, or vLLM yet.
+              {`No local models detected from ${ui.providersSummary} yet.`}
             </Text>
           )}
           {catalog.providers.filter((p) => !p.knownLocal).length > 0 ? (
             <Stack gap="xs">
               <Text size="xs" weight="semibold" muted>
-                Other OpenCode providers
+                {`Other ${ui.serviceName} providers`}
               </Text>
               {catalog.providers
                 .filter((p) => !p.knownLocal)
@@ -1114,18 +1180,18 @@ function OpenCodeSettingsSection({ values }: { values: SettingValues }) {
         </Stack>
       ) : catalog && !catalog.available ? (
         <Text size="xs" muted>
-          OpenCode local service was not reached; you can still edit eligible models and custom local providers below.
+          {`${ui.serviceName} local service was not reached; you can still edit eligible models and custom local providers below.`}
         </Text>
       ) : null}
       <Collapsible title="Manual lists & workspace overrides" description="Edit eligible models, exclusions, custom local providers, or per-workspace overrides directly.">
         <Stack gap="md">
-          <SettingRow spec={specOf('opencode_selected_models')} values={values} />
-          <SettingRow spec={specOf('opencode_excluded_models')} values={values} />
-          <SettingRow spec={specOf('opencode_custom_local_providers')} values={values} />
-          <SettingRow spec={specOf('opencode_workspace_overrides')} values={values} />
+          <SettingRow spec={specOf(k('selected_models'))} values={values} />
+          <SettingRow spec={specOf(k('excluded_models'))} values={values} />
+          <SettingRow spec={specOf(k('custom_local_providers'))} values={values} />
+          <SettingRow spec={specOf(k('workspace_overrides'))} values={values} />
         </Stack>
       </Collapsible>
-      <NoteLine at="opencode-settings" />
+      <NoteLine at={ui.noteAt} />
     </Stack>
   )
 }
@@ -1176,7 +1242,8 @@ function SettingsView() {
           ))}
         </Stack>
       </Collapsible>
-      <OpenCodeSettingsSection values={values} />
+      <LocalRecoverySettingsSection ui={OPENCODE_UI} values={values} />
+      <LocalRecoverySettingsSection ui={HERMES_UI} values={values} />
       <Text size="xs" muted>
         The same settings are on Orca's Settings page under Plugins → Auto Hand-off.
       </Text>
@@ -1955,14 +2022,25 @@ function UpdateView() {
   )
 }
 
-function OpenCodeRecoveries({ snap }: { snap: Snapshot }) {
+function LocalRecoveries({
+  snap,
+  title,
+  items,
+  retryRpc,
+  busyPrefix
+}: {
+  snap: Snapshot
+  title: string
+  items: OpenCodeRecoveryItem[]
+  retryRpc: 'rotator.opencodeRetry' | 'rotator.hermesRetry'
+  busyPrefix: string
+}) {
   if (snap.server) return null
-  const items: OpenCodeRecoveryItem[] = snap.opencodeRecovery ?? []
   if (items.length === 0) return null
   const hasStopped = items.some((i) => i.status === 'stopped')
   const tone: Tone = hasStopped ? 'warning' : 'neutral'
   return (
-    <Callout tone={tone} title="OpenCode local recovery">
+    <Callout tone={tone} title={title}>
       <Stack gap="xs">
         {items.map((item) => {
           const surface = item.surface === 'chat' ? 'Chat' : 'Terminal'
@@ -1977,12 +2055,12 @@ function OpenCodeRecoveries({ snap }: { snap: Snapshot }) {
                   <SmallAction
                     main
                     label="Try again"
-                    disabled={isBusy(`oc-retry:${item.sessionId}`)}
+                    disabled={isBusy(`${busyPrefix}:${item.sessionId}`)}
                     onPress={() =>
                       act(
-                        `oc-retry:${item.sessionId}`,
+                        `${busyPrefix}:${item.sessionId}`,
                         async () => {
-                          const res = await plugin.request('rotator.opencodeRetry', { sessionId: item.sessionId })
+                          const res = await plugin.request(retryRpc, { sessionId: item.sessionId })
                           return res.message
                         },
                         () => load()
@@ -2134,7 +2212,20 @@ export default function Panel() {
           </Callout>
         ) : null}
         <Waiting snap={snap} />
-        <OpenCodeRecoveries snap={snap} />
+        <LocalRecoveries
+          snap={snap}
+          title="OpenCode local recovery"
+          items={snap.opencodeRecovery ?? []}
+          retryRpc="rotator.opencodeRetry"
+          busyPrefix="oc-retry"
+        />
+        <LocalRecoveries
+          snap={snap}
+          title="Hermes local recovery"
+          items={snap.hermesRecovery ?? []}
+          retryRpc="rotator.hermesRetry"
+          busyPrefix="hm-retry"
+        />
         {current !== 'update' ? <UpdateReminder /> : null}
         <NoteLine />
 

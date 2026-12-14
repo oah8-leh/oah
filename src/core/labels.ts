@@ -15,7 +15,8 @@ export const PROVIDER_NAME: Record<Provider, string> = {
 
 export const HISTORY_PROVIDER_NAME: Record<HistoryProvider, string> = {
   ...PROVIDER_NAME,
-  opencode: 'OpenCode'
+  opencode: 'OpenCode',
+  hermes: 'Hermes'
 }
 
 /** Why hand-offs are held, as shown in the panel's callout. */
@@ -35,7 +36,7 @@ export const HELD_WORDS: Record<Held, { title: string; body: string }> = {
 }
 
 /** Why a History entry happened, in the words the panel shows (not the stored code). */
-export const REASON_WORDS: Record<SwapReason | 'api_error' | 'opencode_recovery', string> = {
+export const REASON_WORDS: Record<SwapReason | 'api_error' | 'opencode_recovery' | 'hermes_recovery', string> = {
   rate_limit: 'Limit reached',
   threshold: 'Running low',
   switch_back: 'Back to preferred',
@@ -46,6 +47,7 @@ export const REASON_WORDS: Record<SwapReason | 'api_error' | 'opencode_recovery'
   reset: 'Account free again',
   api_error: 'API error',
   opencode_recovery: 'Local recovery',
+  hermes_recovery: 'Local recovery',
   auth: 'Sign-in needed'
 }
 
@@ -221,7 +223,7 @@ export function whyMove(
  *  (`oah8-leh.oah: <title>`), so it does not repeat the product name. */
 export const NOTICE_TITLE = 'Notice'
 
-const NOTICE_SERVICES = new Set<string>([...Object.values(PROVIDER_NAME), 'OpenCode'])
+const NOTICE_SERVICES = new Set<string>([...Object.values(PROVIDER_NAME), 'OpenCode', 'Hermes'])
 
 /** A notification as it is shown: a body that starts with a service (`Claude: …`) gives the
  *  service as the title and the rest as the body; any other keeps `NOTICE_TITLE`. */

@@ -96,6 +96,14 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
     }
   }
 
+  if (snap.hermesRecovery?.length) {
+    out.push('', 'Hermes local recovery:')
+    for (const r of snap.hermesRecovery) {
+      const stop = r.stopReason ? ` · ${OPENCODE_STOP_WORDS[r.stopReason] ?? r.stopReason}` : ''
+      out.push(`  [${r.status}] ${r.currentModel} (${r.attempt}/${r.maxAttempts})${stop}`)
+    }
+  }
+
   if (snap.error) out.push('', `Cannot read accounts: ${snap.error}`)
   return out.join('\n')
 }
@@ -152,10 +160,10 @@ export const HELP_TEXT = [
   'Usage: oah <command> [options]',
   '',
   'Status & inspection:',
-  '  oah [status] [--json]               Accounts, usage, cooldowns, circuit state, waiting sessions and OpenCode recoveries',
+  '  oah [status] [--json]               Accounts, usage, cooldowns, circuit state, waiting sessions and local recoveries',
   '  oah active [service] [--json]       Active account(s) for scripts and external agents',
   '  oah refresh [--json]                Ask Orca to refresh usage, then show status',
-  '  oah history [--limit N] [--json]    Recent hand-off and OpenCode local recovery history',
+  '  oah history [--limit N] [--json]    Recent hand-off and OpenCode/Hermes local recovery history',
   '  oah debug [--json]                  Daemon health and recent status events',
   '  oah version [--json]                CLI and daemon version',
   '',
