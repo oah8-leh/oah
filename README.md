@@ -6,7 +6,7 @@ OAH uses your saved **Claude, Codex and Antigravity** accounts (including custom
 
 The name also echoes **OA̍H**, a Taigi Pe̍h-ōe-jī word meaning “alive.”
 
-Product page: <https://oah8-leh.github.io/oah/>
+Product page: <https://oah8-leh.github.io/>
 
 ## Why OAH
 

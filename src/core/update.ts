@@ -6,7 +6,7 @@
  *  Git install to, so the newest tag is the newest version an update can reach. */
 export const REPOSITORY = 'oah8-leh/oah'
 export const REPOSITORY_URL = `https://github.com/${REPOSITORY}`
-export const WEBSITE_URL = 'https://oah8-leh.github.io/oah/'
+export const WEBSITE_URL = 'https://oah8-leh.github.io/'
 export const INSTALL_COMMAND = `orca plugin install ${REPOSITORY}`
 
 export const HOUR = 3_600_000

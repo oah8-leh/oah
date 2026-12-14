@@ -116,7 +116,7 @@ test('the log: newest first, the last 20', () => {
   assert.equal(log[0]!.at, 30)
 })
 
-test('one version everywhere: package.json, orca-plugin.json (and its panel title), version.ts, README, site', async () => {
+test('one version everywhere: package.json, orca-plugin.json (and its panel title), version.ts, README', async () => {
   const { readFileSync } = await import('node:fs')
   const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url) as never, 'utf8')
   const { VERSION } = await import('./version.ts')
@@ -125,6 +125,4 @@ test('one version everywhere: package.json, orca-plugin.json (and its panel titl
   assert.equal(manifest.version, VERSION)
   assert.ok(manifest.contributes.panels.every((p: { title: string }) => p.title.endsWith(`v${VERSION}`)))
   assert.ok(read('README.md').startsWith(`# OAH (Orca Auto Hand-off) v${VERSION}\n`))
-  const site = read('site/index.html')
-  assert.equal(site.match(/v\d+\.\d+\.\d+/g)?.filter((v) => v !== `v${VERSION}`).length ?? 0, 0, 'no other version on the site')
 })
