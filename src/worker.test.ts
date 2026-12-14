@@ -10907,3 +10907,40 @@ test('Auto (smart) mode ignores Orca account order for headroom/expiring selecti
   assert.deepEqual(w.rotator.snapshot().order?.claude, ['claude:c1', 'claude:c2', 'claude:c3'])
   await worker.deactivate()
 })
+
+test('Orca 1.4.310 compatibility: Claude systemDefaultNeedsSignIn marks the system seat as sign-in and skips it in rotation', async () => {
+  const { parseAccounts } = await import('./core/accounts.ts')
+  const { isEligible } = await import('./core/selector.ts')
+
+  // Standalone system default marked expired or missing.
+  for (const status of ['expired', 'missing'] as const) {
+    const parsed = parseAccounts({
+      claude: {
+        activeAccountId: null,
+        systemDefaultHome: '/Users/test/.claude',
+        systemDefaultEmail: 'sys@example.test',
+        systemDefaultNeedsSignIn: status,
+        accounts: [{ id: 'c1', email: 'one@example.test' }]
+      }
+    })
+    const sys = parsed.seats.find((s) => s.key === 'claude:system')!
+    assert.equal(sys.active, true)
+    assert.equal(sys.usage.reason, 'sign-in')
+    assert.equal(isEligible(sys, undefined, 1_000_000), false)
+  }
+
+  // System default duplicating a managed account's email when system is active and expired.
+  const dup = parseAccounts({
+    claude: {
+      activeAccountId: null,
+      systemDefaultHome: '/Users/test/.claude',
+      systemDefaultEmail: 'one@example.test',
+      systemDefaultNeedsSignIn: 'expired',
+      accounts: [{ id: 'c1', email: 'one@example.test' }]
+    }
+  })
+  const c1 = dup.seats.find((s) => s.key === 'claude:c1')!
+  assert.equal(c1.active, true)
+  assert.equal(c1.usage.reason, 'sign-in')
+  assert.equal(isEligible(c1, undefined, 1_000_000), false)
+})

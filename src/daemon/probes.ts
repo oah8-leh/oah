@@ -174,6 +174,19 @@ export function parseAntigravityQuota(payload: Json, now: number): SeatUsage {
 
 type QuotaBackoff = { get(seatKey: string): number; record(seatKey: string, retryAt: number): void }
 
+/** Orca 1.4.310 / agy 1.5.30+ stores unified Google logins under `gemini:antigravity-unified`
+ *  when `~/.gemini/antigravity-unified-session` exists and `AGY_UNIFIED_LOGIN` is not turned off. */
+export function antigravityKeychainAccount(
+  env: Record<string, string | undefined> = process.env,
+  userHome: string = homedir()
+): 'antigravity-unified' | 'antigravity' {
+  const raw = (env.AGY_UNIFIED_LOGIN ?? '').trim().toLowerCase()
+  const unifiedAllowed = raw === '' || raw === '1' || raw === 'true' || raw === 'on'
+  return unifiedAllowed && existsSync(join(userHome, '.gemini', 'antigravity-unified-session'))
+    ? 'antigravity-unified'
+    : 'antigravity'
+}
+
 /** The native agy sign-in can differ from Orca's selected profile. Bind using Google's subject. */
 function antigravityNativeQuota(now: () => number, backoff: QuotaBackoff) {
   const nextCheck = new Map<string, number>()
@@ -219,7 +232,7 @@ function antigravityNativeQuota(now: () => number, backoff: QuotaBackoff) {
     if (now() >= Math.max(blockedUntil, nextCheck.get(seat.key) ?? 0)) {
       nextCheck.set(seat.key, now() + PROFILE_QUOTA_MAX_AGE)
       try {
-        const secret = await readKeychainSecret('gemini', 'antigravity')
+        const secret = await readKeychainSecret('gemini', antigravityKeychainAccount())
         const prefix = 'go-keyring-base64:'
         const raw = secret.startsWith(prefix) ? Buffer.from(secret.slice(prefix.length), 'base64').toString('utf8') : secret
         const accessToken = JSON.parse(raw).token?.access_token

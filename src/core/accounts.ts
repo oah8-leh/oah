@@ -131,6 +131,14 @@ export function parseAccounts(result: Json): AccountView {
       if (provider === 'codex' && typeof a.home === 'string' && a.home.trim()) seat.codexHome = a.home.trim()
       seats.push(seat)
     }
+    const systemNeedsSignIn =
+      provider === 'claude' && (block.systemDefaultNeedsSignIn === 'expired' || block.systemDefaultNeedsSignIn === 'missing')
+    const signInUsage = (): SeatUsage => ({
+      known: false,
+      source: 'unknown',
+      reason: 'sign-in',
+      detail: 'Sign in again in Orca Settings → AI Provider Accounts'
+    })
     // The system login is a seat of its own unless it is the same person as a managed account.
     const duplicate = systemEmail && accounts.some((a) => lower(a.email) === systemEmail)
     if (hasSystem && !duplicate) {
@@ -140,7 +148,11 @@ export function parseAccounts(result: Json): AccountView {
         accountId: 'system',
         label: systemEmail ? `system (${systemEmail})` : 'system',
         active: activeId === null,
-        usage: activeId === null ? usageFrom(rl[provider], undefined, 'system') : { known: false, source: 'unknown', reason: 'not-reported' },
+        usage: systemNeedsSignIn
+          ? signInUsage()
+          : activeId === null
+            ? usageFrom(rl[provider], undefined, 'system')
+            : { known: false, source: 'unknown', reason: 'not-reported' },
         ...(provider === 'claude' ? { liveKeys: ['system'] } : {})
       })
     }
@@ -157,7 +169,9 @@ export function parseAccounts(result: Json): AccountView {
       const seat = seats.find((s) => s.key === `${provider}:${twin?.id}`)
       if (seat) {
         seat.active = true
-        seat.usage = usageFrom(rl[provider], undefined, twin?.id)
+        if (seat.usage.reason !== 'sign-in') {
+          seat.usage = systemNeedsSignIn ? signInUsage() : usageFrom(rl[provider], undefined, twin?.id)
+        }
         active[provider] = seat.key
       }
     }

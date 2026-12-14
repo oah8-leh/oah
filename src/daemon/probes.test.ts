@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import type { Seat } from '../core/types.ts'
-import { directQuotaUnavailable, managedProfileQuota, parseCodexUsage, probeClaudeUsage, parseAntigravityQuota, parseClaudeOAuthQuota, parseClaudeUsageJson } from './probes.ts'
+import { antigravityKeychainAccount, directQuotaUnavailable, managedProfileQuota, parseCodexUsage, probeClaudeUsage, parseAntigravityQuota, parseClaudeOAuthQuota, parseClaudeUsageJson } from './probes.ts'
 
 test('a saved quota retry blocks a manual check in a fresh quota reader', async () => {
   const home = mkdtempSync(join(tmpdir(), 'oah-quota-retry-'))
@@ -227,4 +227,26 @@ test('every model bucket is kept, each under its own name: the usage API\'s, and
   const usage = parseClaudeUsageJson(stdout, 1_790_000_000_000)
   assert.deepEqual(usage.models?.map((b) => [b.name, b.usedPercent]), [['opus', 12], ['fable', 98]])
   assert.equal(usage.model?.name, 'fable')
+})
+
+test('Orca 1.4.310 / agy 1.5.30+: antigravityKeychainAccount picks unified slot when marker exists and AGY_UNIFIED_LOGIN allows it', () => {
+  const home = mkdtempSync(join(tmpdir(), 'oah-agy-slot-'))
+  try {
+    // No marker file: always legacy slot.
+    assert.equal(antigravityKeychainAccount({}, home), 'antigravity')
+    assert.equal(antigravityKeychainAccount({ AGY_UNIFIED_LOGIN: '1' }, home), 'antigravity')
+
+    // Marker file present: unified slot unless AGY_UNIFIED_LOGIN turns it off.
+    mkdirSync(join(home, '.gemini'), { recursive: true })
+    writeFileSync(join(home, '.gemini', 'antigravity-unified-session'), '')
+    for (const val of [undefined, '', '1', 'true', 'TRUE', 'on', ' On ']) {
+      const env = val === undefined ? {} : { AGY_UNIFIED_LOGIN: val }
+      assert.equal(antigravityKeychainAccount(env, home), 'antigravity-unified', `AGY_UNIFIED_LOGIN=${String(val)}`)
+    }
+    for (const val of ['0', 'false', 'off', 'no']) {
+      assert.equal(antigravityKeychainAccount({ AGY_UNIFIED_LOGIN: val }, home), 'antigravity', `AGY_UNIFIED_LOGIN=${val}`)
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
 })
