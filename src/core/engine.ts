@@ -766,6 +766,7 @@ export class Rotator {
     this.usage = loadedUsageCache(await this.deps.loadUsage().catch(() => null))
     this.samples = loadedUsageSamples(await this.deps.loadSamples().catch(() => null))
     await this.refreshServices(false)
+    if (this.deps.cli.orcaSwitchesChatsAtLimit) await this.orcaSetupReady(this.server)
   }
 
   /** Stops background follow-up reads (worker deactivation). */

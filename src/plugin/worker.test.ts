@@ -181,3 +181,63 @@ test('thin worker: launch wrapper requires Orca setup and the OAH wrapper settin
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('thin worker: held snapshot and settings.set echo never disable service_* in oahd', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oah-thin-held-sync-'))
+  let setupReady = false
+  const cli = { ...fakeCli(), orcaSwitchesChatsAtLimit: async () => setupReady }
+  const daemon = new OahDaemon({ home: dir, cli, files: memoryFiles('/home/test'), background: false })
+  const stored: Record<string, unknown> = {
+    service_claude: true,
+    service_codex: true,
+    service_antigravity: true
+  }
+  const listeners: ((change: { key: string }) => void)[] = []
+  const mock = makeMockOrca(async (method: string) => (method === 'agents.list' ? { agents: [] } : method === 'workspace.list' ? { workspaces: [] } : {}))
+  ;(mock.api as any).settings = {
+    get: async (key?: string) => (key === undefined ? { ...stored } : stored[key]),
+    set: async (key: string, value: unknown) => {
+      stored[key] = value
+      // Orca can emit onDidChange before settings.set resolves.
+      for (const fn of listeners) fn({ key })
+    },
+    onDidChange: (fn: (change: { key: string }) => void) => {
+      listeners.push(fn)
+      return { dispose: () => undefined }
+    }
+  }
+  let bridge: { stop(): void } | undefined
+  try {
+    await daemon.start()
+    bridge = await activateThin(mock.api, { home: dir, sockPath: daemon.sockPath, autoStart: false })
+    await new Promise((r) => setTimeout(r, 80))
+
+    // While Orca setup is not ready, snapshot reports held + services all false for UI display,
+    // but stored settings in Orca and oahd must stay enabled.
+    const heldSnap = await mock.request('rotator.snapshot', {})
+    assert.equal(heldSnap.held, 'orca-account-switching')
+    assert.deepEqual(heldSnap.services, { claude: false, codex: false, antigravity: false })
+    assert.equal(stored.service_claude, true)
+    assert.equal(stored.service_codex, true)
+    assert.equal(stored.service_antigravity, true)
+
+    // Once Orca setup becomes ready, all services are immediately back on.
+    setupReady = true
+    await daemon.rotator.accounts(true)
+    await new Promise((r) => setTimeout(r, 60))
+    const readySnap = await mock.request('rotator.snapshot', {})
+    assert.equal(readySnap.held, undefined)
+    assert.deepEqual(readySnap.services, { claude: true, codex: true, antigravity: true })
+
+    // A genuine user toggle from Orca Settings still propagates to oahd.
+    stored.service_codex = false
+    for (const fn of listeners) fn({ key: 'service_codex' })
+    await new Promise((r) => setTimeout(r, 60))
+    const afterToggle = await mock.request('rotator.snapshot', {})
+    assert.deepEqual(afterToggle.services, { claude: true, codex: false, antigravity: true })
+  } finally {
+    bridge?.stop()
+    await daemon.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

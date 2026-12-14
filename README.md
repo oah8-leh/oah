@@ -1,4 +1,4 @@
-# OAH (Orca Auto Hand-off) v0.19.0
+# OAH (Orca Auto Hand-off) v0.19.1
 
 **Terminal hand-offs, early account switching, and OpenCode local-model recovery for Orca.**
 
@@ -95,7 +95,7 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 
 ### Quiet 4-Tab Orca Panel
 - **Fits any sidebar width:** In a narrow sidebar, usage bars keep a readable track and their readings, account actions and waiting-session buttons wrap to the next line instead of squeezing, and only the tab strip scrolls sideways. In a wide sidebar, services and the main settings sit side by side in columns, and the panel stops at a readable width (960 px).
-- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.19.0`), with current state, reading age, and refresh icon directly below.
+- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.19.1`), with current state, reading age, and refresh icon directly below.
 - **Accounts:** Monochrome, hairline-divided rows follow Orca's account order and show Orca-paused accounts. Actions include **Early hand off** and **End cooldown**. **Early hand off** moves the on-screen session and keeps automatic hand-off ON. The focused service follows tab switches within ~1 second. Active or stopped OpenCode local-model recoveries appear in a status callout above the tabs with active model, retry count, stop reason, and **Try again**.
 - **History:** Entries grouped by day (failed hand-offs highlighted in danger tone), including OpenCode local-model retries, model switches, recoveries, and stop reasons.
 - **Settings:** 6 core settings up front, grouped **Advanced** fine-tuning below, a dedicated **OpenCode local recovery** section (with live local provider/model discovery, reordering, custom local provider toggles, and workspace overrides), and explicit **Save / Undo** buttons for typed values.

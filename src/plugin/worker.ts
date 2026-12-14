@@ -40,16 +40,25 @@ function setupSettingsSync(
 
   const lastPushed = new Map<string, unknown>()
   let stopped = false
+  let synced = false
 
   const pushOne = async (key: string, value: unknown): Promise<void> => {
     if (stopped || value === undefined || value === null) return
     if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return
     if (lastPushed.get(key) === value) return
+    const hadPrev = lastPushed.has(key)
+    const prev = lastPushed.get(key)
+    // Record before awaiting `orca.settings.set` so an `onDidChange` fired during the write is
+    // recognized as our own push and never echoed back to `oahd`.
+    lastPushed.set(key, value)
     try {
       await orca.settings.set(key, value)
-      lastPushed.set(key, value)
     } catch {
-      // Leave lastPushed unchanged so a future retry can push this value.
+      // Restore previous value if no newer push overwrote it, so a future retry can push this value.
+      if (lastPushed.get(key) === value) {
+        if (hadPrev) lastPushed.set(key, prev)
+        else lastPushed.delete(key)
+      }
     }
   }
 
@@ -122,6 +131,7 @@ function setupSettingsSync(
           await orca.storage?.set?.('migrated-manual', true).catch(() => undefined)
         }
       }
+      if (!stopped) synced = true
     } catch (err) {
       orca.log(`settings sync init failed: ${String((err as Error)?.message ?? err)}`)
     }
@@ -154,13 +164,16 @@ function setupSettingsSync(
 
   return {
     onDaemonSettings(values: Record<string, unknown>) {
-      if (!values || typeof values !== 'object') return
+      if (!synced || !values || typeof values !== 'object') return
       for (const spec of ALL_SETTINGS) {
         if (values[spec.key] !== undefined) void pushOne(spec.key, values[spec.key])
       }
     },
     onDaemonSnapshot(snap: Snapshot) {
-      if (!snap?.services) return
+      // When `snap.held` is set (e.g. Orca's automatic switching is off or not checked yet),
+      // `snap.services` is masked to all-false for display only — never push that back into
+      // Orca's stored `service_*` settings.
+      if (!synced || !snap?.services || snap.held) return
       for (const p of PROVIDERS) {
         if (typeof snap.services[p] === 'boolean') void pushOne(`service_${p}`, snap.services[p])
       }
