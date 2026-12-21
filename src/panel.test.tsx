@@ -140,7 +140,7 @@ test('worker pushes keep the panel current; waiting sessions are called out', as
   await view.press({ text: 'Cancel' })
   assert.deepEqual(cancelled, ['t1'])
   await view.post('rotator.changed', snapshot({ paused: true }))
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.22.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.23.0' }), false)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -265,8 +265,11 @@ test('the Settings tab: the basic choices first, the rest folded away under Adva
   await view.unmount()
 })
 
-test("Orca's order: the accounts follow the order in the snapshot, without OAH reorder controls", async () => {
-  const snap = snapshot({ mode: 'my-order', order: { claude: ['claude:c1', 'claude:c2'] } })
+test("Orca's order: the active account first, the others in the order in the snapshot, without OAH reorder controls", async () => {
+  const base = snapshot()
+  const third = { ...base.seats[1]!, key: 'claude:c3', accountId: 'c3', label: 'three@example.test', active: false }
+  // c2 is the active account; Orca lists it second.
+  const snap = snapshot({ mode: 'my-order', seats: [...base.seats, third], order: { claude: ['claude:c3', 'claude:c2', 'claude:c1'] } })
   const host = mockHost({
     requests: {
       'rotator.snapshot': () => snap,
@@ -274,10 +277,13 @@ test("Orca's order: the accounts follow the order in the snapshot, without OAH r
     }
   })
   const view = await mount(panel, { host })
-  const names = view.findAll({ text: /^(one|two)@example\.test$/ }).map((n) => n.text)
-  assert.deepEqual(names, ['one@example.test', 'two@example.test'])
-  assert.deepEqual(formatStatus(snap, 'test', NOW).match(/(?:one|two)@example\.test/g), names)
-  assert.deepEqual([...renderStatusFile(snap, '', NOW).matchAll(/^seat\tclaude\t([^\t]+)/gm)].map((m) => m[1]), ['c1', 'c2'])
+  const names = view.findAll({ text: /^(one|two|three)@example\.test$/ }).map((n) => n.text)
+  assert.deepEqual(names, ['two@example.test', 'three@example.test', 'one@example.test'])
+  assert.deepEqual(formatStatus(snap, 'test', NOW).match(/(?:one|two|three)@example\.test/g), names)
+  assert.deepEqual([...renderStatusFile(snap, '', NOW).matchAll(/^seat\tclaude\t([^\t]+)/gm)].map((m) => m[1]), ['c2', 'c3', 'c1'])
+  // The session on screen runs on another account than new sessions start on: that one leads.
+  const moved = { ...snap, seats: snap.seats.map((s) => (s.key === 'claude:c1' ? { ...s, inUse: true } : s)) }
+  assert.deepEqual([...renderStatusFile(moved, '', NOW).matchAll(/^seat\tclaude\t([^\t]+)/gm)].map((m) => m[1]), ['c1', 'c2', 'c3'])
   assert.equal(view.findAll({ label: /Move up/ }).length, 0)
   await view.unmount()
 })
@@ -288,7 +294,7 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   const state = () => view.find({ text: /^(Early hand-offs on|Early once you step away|At limit only|Paused)$/ })
   assert.equal(state()?.text, 'Early hand-offs on')
   assert.equal(state()?.props.tone, 'success')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.22.0' }), true)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.23.0' }), true)
   await view.post('rotator.changed', snapshot({ mode: 'smart', userHere: true }))
   assert.equal(state()?.text, 'Early once you step away')
   assert.equal(state()?.props.tone, 'success')
@@ -298,9 +304,9 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   await view.post('rotator.changed', snapshot({ mode: 'smart', paused: true }))
   assert.equal(state()?.text, 'Paused')
   assert.equal(state()?.props.tone, 'warning')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.22.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.23.0' }), false)
   // The first line is named as the panel is in Orca's sidebar; refresh beside the state.
-  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.22.0' }))
+  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.23.0' }))
   assert.ok(view.find({ label: 'Refresh usage' }))
   await view.unmount()
 })

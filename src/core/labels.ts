@@ -133,7 +133,8 @@ export function seatOrder(now: number) {
   }
 }
 
-/** The display order shared by the panel, CLI and Claude status line. */
+/** The display order shared by the panel, CLI and Claude status line: the active account first,
+ *  the others in Orca's order when the snapshot has one, else by headroom (`seatOrder`). */
 export function accountGroups(snapshot: Snapshot, now: number): { provider: Provider; seats: SeatRow[] }[] {
   const providers = PROVIDERS.filter((provider) => snapshot.seats?.some((seat) => seat.provider === provider))
   providers.sort((a, b) => Number(b === snapshot.focused) - Number(a === snapshot.focused))
@@ -142,8 +143,11 @@ export function accountGroups(snapshot: Snapshot, now: number): { provider: Prov
     const seats = snapshot.seats.filter((seat) => seat.provider === provider)
     const order = snapshot.order?.[provider]
     if (order) {
+      // Orca's order, but as in `seatOrder` the account the session on screen runs on comes
+      // first, then the one new sessions start on.
       const positions = new Map(order.map((key, index) => [key, index]))
-      seats.sort((a, b) => (positions.get(a.key) ?? order.length) - (positions.get(b.key) ?? order.length))
+      const top = (seat: SeatRow) => (seat.inUse ? 0 : seat.active ? 1 : 2)
+      seats.sort((a, b) => top(a) - top(b) || (positions.get(a.key) ?? order.length) - (positions.get(b.key) ?? order.length))
     } else {
       seats.sort(seatOrder(now))
     }

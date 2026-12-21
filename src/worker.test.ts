@@ -3,7 +3,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Rotator, restartNote, type ChatInfo, type Cli, type Deps } from './core/engine.ts'
 import { classify, draftOf } from './core/adapters.ts'
-import { focusedTabIn, movedAccountOrder, orcaAutoSwitchEnabled, orcaPausedSeatKeys } from './core/cli.ts'
+import { focusedTabIn, movedAccountOrder, orcaAutoSwitchEnabled, orcaPaneSeatsIn, orcaPausedSeatKeys } from './core/cli.ts'
 import * as fx from './fixtures'
 import { likeOrca, type SettingsFaults } from './fixtures'
 import { activateWith, configFrom, nextTickMs, ticker } from './worker'
@@ -111,6 +111,8 @@ function world(options: {
   orcaVersion?: string
   /** Orca's `codexShareHistoryAcrossAccounts`, as the CLI last read it. */
   orcaCodexSharesHistory?: boolean
+  /** Orca 1.4.313+'s own record of each terminal's account (`Cli.orcaPaneSeats`), read on every look. */
+  orcaPaneSeats?: () => Record<string, string>
   /** Orca's Settings → AI Provider Accounts pause list. */
   pausedAccounts?: string[]
   /** Orca's saved per-provider account order. Legacy `settings.chain` strings below can seed it. */
@@ -254,6 +256,7 @@ function world(options: {
     } : {}),
     ...(options.orcaVersion ? { orcaVersion: async () => options.orcaVersion } : {}),
     ...(options.orcaCodexSharesHistory !== undefined ? { orcaCodexSharesHistory: () => options.orcaCodexSharesHistory } : {}),
+    ...(options.orcaPaneSeats ? { orcaPaneSeats: async () => options.orcaPaneSeats!() } : {}),
     ...(options.terminalAgents ? { terminalAgents: async () => options.terminalAgents!() } : {}),
     ...(options.claudeTerminals ? {
       claudeTerminals: async () => options.claudeTerminals!.map((terminalId) => ({ terminalId, workspaceId: 'w1' })),
@@ -10781,6 +10784,125 @@ test('Orca 1.4.302: a pane the user closes while OAH waits for Orca is not taken
   await worker.deactivate()
 })
 
+/** A Claude banner Orca 1.4.313 leaves alone (`session or weekly limit`), not the pooled proxy's. */
+const SESSION_OR_WEEKLY = ['⏺ Done.', '', '  ⎿  Session or weekly limit reached ∙ resets 3pm']
+
+test('Orca 1.4.313 leaves a "session or weekly limit" Claude banner alone, so OAH hands it off at once; 1.4.312 still gets the first go', async () => {
+  for (const [version, expected] of [['1.4.313', ['select claude c2']], ['1.4.312', []]] as const) {
+    const w = limitedClaude({ orcaVersion: version, orcaSwitchesChatsAtLimit: async () => true, tails: { t1: [...SESSION_OR_WEEKLY] } })
+    const worker = await w.mount()
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.deepEqual(selects(w), [...expected], version)
+    await worker.deactivate()
+  }
+})
+
+test('Orca 1.4.313 records the account each terminal runs on: OAH takes that before its own guess', async () => {
+  // OAH never saw t1 start; Orca restarted it on c3 earlier while c1 stayed selected.
+  const w = limitedClaude({ orcaPaneSeats: () => ({ t1: 'claude:c3' }) })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  const handoff = stored(w).history.find((h) => h.reason === 'rate_limit')
+  assert.equal(handoff?.from, 'claude:c3', 'the limit is c3\'s, not the selected c1\'s')
+  assert.ok(stored(w).health['claude:c3']?.cooldownUntil, 'c3 cools down')
+  assert.ok(!stored(w).health['claude:c1']?.cooldownUntil, 'c1 is left alone')
+  await worker.deactivate()
+})
+
+test('Orca\'s terminal record for another service, or an account OAH does not list, is not taken', async () => {
+  for (const seats of [{ t1: 'codex:x1' }, { t1: 'claude:gone' }]) {
+    const w = limitedClaude({ orcaPaneSeats: () => seats })
+    const worker = await w.mount()
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.equal(stored(w).history.find((h) => h.reason === 'rate_limit')?.from, 'claude:c1', JSON.stringify(seats))
+    await worker.deactivate()
+  }
+})
+
+test('orcaPaneSeatsIn: Orca\'s snapshot plus its journal, matched to terminals by PTY id and incarnation', () => {
+  const snapshot = JSON.stringify({
+    version: 1,
+    generation: 'g1',
+    panes: {
+      p1: { provider: 'claude', paneKey: 'a:1', incarnationId: 'i1', accountId: 'c2' },
+      p2: { provider: 'codex', paneKey: 'a:2', incarnationId: 'i2', accountId: null },
+      p3: { provider: 'antigravity', paneKey: 'a:3', incarnationId: 'old', accountId: 'g1' },
+      p4: { provider: 'claude', paneKey: 'a:4', incarnationId: 'i4', accountId: 'c1' }
+    }
+  })
+  const journal = [
+    '',
+    JSON.stringify(['g1', [['p4', null], ['p5', { provider: 'claude', paneKey: 'a:5', incarnationId: 'i5', accountId: 'c3' }]]]),
+    JSON.stringify(['g0', [['p1', null]]]),
+    '{torn'
+  ].join('\n')
+  const terminals = [
+    { handle: 't1', ptyId: 'p1', incarnationId: 'i1' },
+    { handle: 't2', ptyId: 'p2', incarnationId: 'i2' },
+    { handle: 't3', ptyId: 'p3', incarnationId: 'new' },
+    { handle: 't4', ptyId: 'p4', incarnationId: 'i4' },
+    { handle: 't5', ptyId: 'p5', incarnationId: 'i5' },
+    { handle: 't6' }
+  ]
+  assert.deepEqual(orcaPaneSeatsIn(snapshot, journal, terminals), { t1: 'claude:c2', t2: 'codex:system', t5: 'claude:c3' })
+  assert.deepEqual(orcaPaneSeatsIn('{half', journal, terminals), {})
+  assert.deepEqual(orcaPaneSeatsIn('', '', terminals), {})
+})
+
+test('orcaPaneSeatsIn: a journal Orca wrote before its first snapshot is read (Orca names that generation by the hash of no text)', () => {
+  const none = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+  const journal = `\n${JSON.stringify([none, [['p5', { provider: 'claude', paneKey: 'a:5', incarnationId: 'i5', accountId: 'c3' }]]])}`
+  assert.deepEqual(orcaPaneSeatsIn('', journal, [{ handle: 't5', ptyId: 'p5', incarnationId: 'i5' }]), { t5: 'claude:c3' })
+})
+
+test('orcaPaneSeatsIn: Orca\'s older Codex record places a Codex terminal the newer file has nothing on', () => {
+  const snapshot = JSON.stringify({ version: 1, generation: 'g1', panes: { p1: { provider: 'codex', paneKey: 'a:1', incarnationId: 'i1', accountId: 'x2' }, p4: { provider: 'codex', paneKey: 'a:4', incarnationId: 'old', accountId: 'x2' } } })
+  const codex = JSON.stringify({
+    version: 2,
+    panes: {
+      p1: { selectionKey: 'host', accountId: 'x1', homeRoute: 'account-home' },
+      p2: { selectionKey: 'host', accountId: 'x3', homeRoute: 'account-home' },
+      p3: { selectionKey: 'wsl:Ubuntu', accountId: 'x4' },
+      p4: { selectionKey: 'host', accountId: 'x1' },
+      p5: { selectionKey: 'host', accountId: null }
+    }
+  })
+  const terminals = ['1', '2', '3', '4', '5'].map((n) => ({ handle: `t${n}`, ptyId: `p${n}`, incarnationId: `i${n}` }))
+  // p1: the newer record wins. p3: a WSL distro's account. p4: a newer record of another process in the pane.
+  assert.deepEqual(orcaPaneSeatsIn(snapshot, '', terminals, codex), { t1: 'codex:x2', t2: 'codex:x3', t5: 'codex:system' })
+  assert.deepEqual(orcaPaneSeatsIn('', '', terminals, '{half'), {})
+})
+
+test('Orca 1.4.313: a banner a narrow pane wrapped is still read as a "session or weekly limit" one', async () => {
+  const wrapped = ['⏺ Done.', '', '  ⎿  Session or weekly', '     limit reached ∙ resets 3pm']
+  const w = limitedClaude({ orcaVersion: '1.4.313', orcaSwitchesChatsAtLimit: async () => true, tails: { t1: wrapped } })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), ['select claude c2'])
+  await worker.deactivate()
+})
+
+test('Orca\'s terminal record that can no longer be read is believed for a minute, not longer', async () => {
+  for (const [later, from] of [[30_000, 'claude:c3'], [90_000, 'claude:c1']] as const) {
+    let fails = false
+    const w = limitedClaude({
+      tails: { t1: ['⏺ Working.'] },
+      orcaPaneSeats: () => {
+        if (fails) throw new Error('terminal.list failed')
+        return { t1: 'claude:c3' }
+      }
+    })
+    const worker = await w.mount()
+    await w.rotator.tick()
+    fails = true
+    w.advance(later)
+    w.tails.t1 = [...fx.CLAUDE_SESSION_LIMIT]
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.equal(stored(w).history.find((h) => h.reason === 'rate_limit')?.from, from, String(later))
+    await worker.deactivate()
+  }
+})
+
 const limitedCodex = (extra: Partial<Parameters<typeof world>[0]> = {}) =>
   world({
     panes: [{ terminalId: 't1', agent: 'codex', state: 'done', sessionId: 'x-s1' }],
@@ -10809,6 +10931,30 @@ test('Orca 1.4.304: a Codex terminal limit is left to Orca; once Orca has switch
   assert.equal(moved.length, 1)
   assert.deepEqual(moved[0], { ...moved[0], provider: 'codex', from: 'codex:x1', to: 'codex:x2' })
   assert.match(lastNote(w), /Codex: Orca moved the session to .* at its limit\./)
+  await worker.deactivate()
+})
+
+test('Orca 1.4.313: Orca restarts just the limited Codex terminal on another account and leaves the selection: OAH notes the move from Orca\'s record', async () => {
+  const seats: Record<string, string> = { t1: 'codex:x1' }
+  const w = limitedCodex({ orcaVersion: '1.4.314', orcaPaneSeats: () => ({ ...seats }) })
+  const worker = await w.mount()
+  await worker.emit('agent.status.changed', statusEvent('t1'))
+  assert.deepEqual(selects(w), [], 'Orca gets the first go')
+  // Orca restarts t1 in place on x2; x1 stays selected.
+  seats.t1 = 'codex:x2'
+  w.advance(5_000)
+  await w.rotator.tick()
+  w.advance(60_000)
+  await w.rotator.tick()
+  assert.deepEqual(selects(w), [])
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  const moved = movedByOrca(w)
+  assert.equal(moved.length, 1)
+  assert.deepEqual(moved[0], { ...moved[0], provider: 'codex', from: 'codex:x1', to: 'codex:x2' })
+  assert.ok(stored(w).health['codex:x1']?.cooldownUntil, 'the account it hit cools down')
+  assert.ok(!stored(w).health['codex:x2']?.cooldownUntil, 'the one it runs on now does not')
+  assert.equal(stored(w).paneSeat.t1, 'codex:x2')
   await worker.deactivate()
 })
 

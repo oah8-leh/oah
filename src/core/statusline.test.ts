@@ -1125,7 +1125,8 @@ test("Orca's data folder: ORCA_USER_DATA, then the ORCA_USER_DATA_PATH Orca sets
     assert.equal(defaultOrcaUserData('/home/u'), '/from-orca')
     // A value that is not an absolute path is not used.
     set('ORCA_USER_DATA_PATH', 'relative')
-    assert.equal(defaultOrcaUserData('/home/u'), process.platform === 'darwin' ? '/home/u/Library/Application Support/Orca' : undefined)
+    if (process.platform === 'darwin') assert.equal(defaultOrcaUserData('/home/u'), '/home/u/Library/Application Support/orca')
+    else assert.ok(defaultOrcaUserData('/home/u')?.endsWith('orca'), 'every system has a default')
   } finally {
     set('ORCA_USER_DATA', saved.own)
     set('ORCA_USER_DATA_PATH', saved.orca)

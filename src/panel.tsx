@@ -478,8 +478,9 @@ type SeatRow = Snapshot['seats'][number]
 type Window = NonNullable<SeatRow['usage']['session']>
 
 /** One light and one word, as the worktree sidebar shows an agent's state. The account in use
- *  is a bright filled green dot, as the worktree sidebar marks a running agent; a healthy standby is
- *  a dimmer hollow green ring, so the two never read alike. Trouble is always a filled dot in warning or danger. */
+ *  is a filled green dot, as the worktree sidebar marks a running agent; a healthy standby is a
+ *  hollow ring in the plain text colour, so green is kept for the account in use (and, hollow,
+ *  the one new sessions start on). Trouble is always a filled dot in warning or danger. */
 type SeatStatus = { tone: Tone; word: string; filled: boolean; dim?: boolean }
 /** `elsewhere`: the session on screen is known to run on another account of this service, so the
  *  account new sessions start on is not the one in use, and says so. */
@@ -493,7 +494,7 @@ function seatStatus(seat: SeatRow, now: number, elsewhere = false): SeatStatus {
   // Orca-paused and not in use: not a standby, whatever its numbers.
   if (seat.heldOut) return { tone: 'neutral', word: 'paused in Orca', filled: false, dim: true }
   if (!seat.usage.known) return { tone: 'neutral', word: 'no data', filled: false, dim: true }
-  return { tone: 'success', word: 'ready', filled: false }
+  return { tone: 'neutral', word: 'ready', filled: false }
 }
 
 /** The status light: a filled circle for the account in use, the same circle hollow for a
@@ -1341,7 +1342,7 @@ function ServiceSection({ provider, seats, snap, now }: { provider: Provider; se
           To add another Antigravity account, save each sign-in in Orca Settings → AI Provider Accounts, then refresh.
         </Text>
       ) : null}
-      {/* Account rows follow Orca's saved order. */}
+      {/* The active account first, the others in Orca's saved order. */}
       {displaySeats.map((s) => (
         <Stack key={s.key} gap="none">
           <Separator />

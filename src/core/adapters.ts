@@ -94,7 +94,13 @@ const ANTIGRAVITY: Adapter = {
   banner: ERROR_MARK,
   rules: [
     { kind: 'auth', re: /(sign in again|not signed in|unauthenticated)/i },
-    { kind: 'rate_limit', re: /(quota reached|quota exceeded|RESOURCE_EXHAUSTED|rate limit (reached|exceeded))/i },
+    // Orca's own list of agy's limit notices (`antigravity-quota-words.ts`), so OAH and Orca agree
+    // on what a limit is: account and model quota, the 5-hour and weekly limits, and an empty
+    // prepaid balance or AI credits balance (a limit to Orca since 1.4.315; neither names a reset).
+    {
+      kind: 'rate_limit',
+      re: /(quota reached|quota exceeded|exceeded your current quota|RESOURCE_EXHAUSTED|rate limit (reached|exceeded)|exhausted your (?:quota|capacity) on this model|(?:(?:5-hour|weekly) (?:third-party )?|(?:usage|quota) )limit reached|prepaid balance is insufficient|AI credits balance is too low to continue)/i
+    },
     { kind: 'api_error', re: /(\bUNAVAILABLE\b|\bINTERNAL\b|503 Service Unavailable|[Ss]tream (closed|disconnected))/ }
   ]
 }
@@ -155,6 +161,7 @@ export function classify(provider: Provider, lines: readonly string[], now: numb
         linesAfter: tail.length - 1 - i,
         occurrences: countCopies(lines, line)
       }
+      if (matchText !== line) signal.text = normalise(matchText)
       const resetsAt = parseReset(context, now)
       if (resetsAt !== undefined) signal.resetsAt = resetsAt
       const model = rule.model?.(m)

@@ -107,6 +107,9 @@ export type Cli = {
    *  false) from its last `settings.get` read; undefined before one. Off, Orca does not switch
    *  Codex terminals at a limit. */
   orcaCodexSharesHistory?(server?: string): boolean | undefined
+  /** Which account each terminal runs on, as Orca 1.4.313+ records it per terminal: terminal
+   *  id -> seat key. Empty where Orca keeps no such record (older Orca, a paired server). */
+  orcaPaneSeats?(server?: string): Promise<Record<string, string>>
   /** Changes the account Orca has selected. `keepRunningSessions` asks Orca to leave the running
    *  terminal sessions where they are (the caller moves them itself); the answer says whether
    *  Orca was asked that. Without it, Orca restarts them on the new account unless its own
@@ -240,6 +243,18 @@ const ORCA_TERMINAL_WAIT_MAX_MS = 10 * 60_000
 const ORCA_VERSION_CACHE_MS = 10 * 60_000
 /** A pooled-accounts proxy's 429: Orca leaves it alone (`claudePooledUsageLimit`), so OAH does too. */
 const POOLED_LIMIT = /all available accounts have exhausted a shared session or weekly usage limit/i
+/** From this version Orca leaves every Claude terminal limit whose text names a "session or weekly
+ *  limit" alone, not only the pooled proxy's (`detectClaudeTerminalUsageLimit`), so OAH does not
+ *  wait for Orca on one. It also records each terminal's account (`Cli.orcaPaneSeats`). */
+export const ORCA_PER_TERMINAL = '1.4.313'
+const ORCA_SKIPS_CLAUDE_LIMIT = /session or weekly (?:usage )?limit/i
+/** How long a read of Orca's per-terminal account record is used before it is read again (a
+ *  read that failed is tried again as late). */
+const ORCA_PANE_SEATS_MS = 5_000
+/** How long a look at the accounts waits for that read; a slower one finishes behind it. */
+const ORCA_PANE_SEATS_WAIT_MS = 2_000
+/** A record that could not be read again for this long is no longer believed. */
+const ORCA_PANE_SEATS_MAX_AGE_MS = 60_000
 const ORCA_SETUP_CACHE_MS = 5_000
 const ORCA_SETUP = HELD_WORDS['orca-account-switching']
 /** With the selected account used up, a chat that last changed within this time may be one that
@@ -704,6 +719,13 @@ export class Rotator {
    *  made is one OAH did not make since a wait began. */
   private readonly ownSelectAt = new Map<string, number>()
   private readonly orcaVersions = new Map<string, { at: number; version: string | undefined }>()
+  /** Orca's own record of which account each terminal runs on (Orca 1.4.313+), by server, read
+   *  with the accounts (`refreshOrcaPaneSeats`); `locate` takes it before OAH's own notes. */
+  private readonly orcaPaneSeats = new Map<string, { at: number; tried: number; seats: Record<string, string> }>()
+  private readonly paneSeatReads = new Map<string, Promise<void>>()
+  /** When OAH last noted a pane's account itself (`notePaneSeat`): a note made since Orca's
+   *  record was read is the newer of the two. */
+  private readonly ownSeatAt = new Map<string, number>()
   /** The chats the panel shows (`lookAtChats`); undefined until they were listed once. */
   private chatRows: { server: string | undefined; rows: ChatRow[] } | undefined
   /** The account a service's chats were last said to wait for, by server and service. */
@@ -1459,6 +1481,7 @@ export class Rotator {
   }
 
   private async accountsFor(server: string | undefined, force = false, refreshUsage = false, directQuota = false): Promise<AccountView> {
+    await this.refreshOrcaPaneSeats(server)
     const config = await this.config()
     const key = server ?? 'local'
     const quotaLinks = server ? '' : JSON.stringify(config.quotaLinks)
@@ -1486,6 +1509,65 @@ export class Rotator {
     const promise = this.readAccountsFor(server, key, current, config, refreshUsage, directQuota).finally(() => this.listings.delete(key))
     this.listings.set(key, { promise, refreshUsage, directQuota, quotaLinks })
     return promise
+  }
+
+  /** Reads Orca's per-terminal account record again when the last try is older than
+   *  `ORCA_PANE_SEATS_MS` (`force`: now), and waits for the read at most
+   *  `ORCA_PANE_SEATS_WAIT_MS`. A failed read keeps the last record, which keeps its own age. */
+  private async refreshOrcaPaneSeats(server: string | undefined, force = false): Promise<void> {
+    const read = this.deps.cli.orcaPaneSeats
+    if (!read) return
+    const key = server ?? 'local'
+    const started = this.deps.now()
+    const cached = this.orcaPaneSeats.get(key)
+    if (!force && cached && started >= cached.tried && started - cached.tried < ORCA_PANE_SEATS_MS) return
+    let pending = this.paneSeatReads.get(key)
+    if (!pending) {
+      pending = Promise.resolve()
+        .then(() => read.call(this.deps.cli, server))
+        .then((seats) => {
+          this.orcaPaneSeats.set(key, { at: started, tried: this.deps.now(), seats: seats ?? {} })
+        })
+        .catch(() => {
+          const last = this.orcaPaneSeats.get(key)
+          this.orcaPaneSeats.set(key, { at: last?.at ?? started, tried: this.deps.now(), seats: last?.seats ?? {} })
+        })
+        .finally(() => this.paneSeatReads.delete(key))
+      this.paneSeatReads.set(key, pending)
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([pending, new Promise<void>((done) => {
+      timer = setTimeout(done, ORCA_PANE_SEATS_WAIT_MS)
+      ;(timer as unknown as { unref?: () => void }).unref?.()
+    })])
+    if (timer) clearTimeout(timer)
+  }
+
+  /** The account Orca's record gives a terminal, as a seat key: none when the record is too old
+   *  to believe, or OAH noted the pane's account itself after the record was read. */
+  private orcaSeatKey(server: string | undefined, terminalId: string): string | undefined {
+    const record = this.orcaPaneSeats.get(server ?? 'local')
+    if (!record) return undefined
+    const now = this.deps.now()
+    if (now < record.at || now - record.at >= ORCA_PANE_SEATS_MAX_AGE_MS) return undefined
+    if ((this.ownSeatAt.get(terminalId) ?? -Infinity) >= record.at) return undefined
+    return Object.hasOwn(record.seats, terminalId) ? record.seats[terminalId] : undefined
+  }
+
+  /** The account a pane is known to run on: Orca's record of the terminal when it names an
+   *  account of this service that OAH lists, else OAH's own note (launch hook, own moves). */
+  private knownSeatKey(terminalId: string, provider: Provider, view: AccountView | null | undefined, server: string | undefined): string | undefined {
+    const orcaKey = this.orcaSeatKey(server, terminalId)
+    if (orcaKey?.startsWith(`${provider}:`) && view?.seats.some((s) => s.key === orcaKey)) return orcaKey
+    return this.state.paneSeat[terminalId]
+  }
+
+  /** OAH's own note of the account a pane runs on. */
+  private notePaneSeat(terminalId: string, key: string): void {
+    this.state.paneSeat[terminalId] = key
+    this.ownSeatAt.delete(terminalId)
+    this.ownSeatAt.set(terminalId, this.deps.now())
+    for (const id of [...this.ownSeatAt.keys()].slice(0, Math.max(0, this.ownSeatAt.size - PANE_MAP_CAP))) this.ownSeatAt.delete(id)
   }
 
   private async readAccountsFor(
@@ -1876,7 +1958,12 @@ export class Rotator {
   /** Which seat a pane runs on, and whether the plugin actually knows (launch hook, own swap,
    *  recent swap) or only assumes it is the provider's active seat. */
   private locate(terminalId: string, provider: Provider, view: AccountView): { seat: Seat | undefined; known: boolean } {
-    let key: string | undefined = this.state.paneSeat[terminalId]
+    // Orca 1.4.313+ records the account of each terminal it starts or restarts on another account
+    // (it moves one terminal at a time, and the others stay where they are): that record is newer
+    // than a note of OAH's, which only knows the launch and its own moves.
+    // (A note OAH made after that record was read is newer still: `orcaSeatKey`.)
+    const ownServer = view.seats.find((s) => s.provider === provider)?.server ?? view.seats[0]?.server
+    let key = this.knownSeatKey(terminalId, provider, view, ownServer)
     let known = !!key
     if (!key) {
       // Unknown pane (started before the plugin). If the plugin just moved this provider off a
@@ -1991,7 +2078,7 @@ export class Rotator {
           : undefined
     const key = view?.active[provider]
     if (key) {
-      this.state.paneSeat[terminalId] = key
+      this.notePaneSeat(terminalId, key)
       // The hook does not wait for the save; a storage failure must not go unhandled.
       void this.save().catch((error) => this.deps.log(`could not save the account of ${terminalId}: ${String((error as Error)?.message ?? error)}`))
     } else if (hostServer) {
@@ -2009,7 +2096,7 @@ export class Rotator {
           }
           const resolvedView = this.views.get(place.server ?? 'local')?.view
           const resolvedKey = resolvedView?.active[provider]
-          if (resolvedKey && !this.state.paneSeat[terminalId]) this.state.paneSeat[terminalId] = resolvedKey
+          if (resolvedKey && !this.state.paneSeat[terminalId]) this.notePaneSeat(terminalId, resolvedKey)
           if (place.server || resolvedKey) return this.save()
         })
         .catch(() => undefined)
@@ -2079,7 +2166,7 @@ export class Rotator {
         seat.provider === 'claude' && (seat.accountId === 'system' ? seat.label.toLowerCase() === `system (${email})` : seat.label.toLowerCase() === email))
       return matches?.length === 1 ? matches[0]?.key : undefined
     }
-    const key = this.state.paneSeat[pane.terminalId]
+    const key = this.knownSeatKey(pane.terminalId, pane.provider, view, this.server)
     if (!key || !key.startsWith(`${pane.provider}:`)) return undefined
     return view?.seats.some((s) => s.key === key) ? key : undefined
   }
@@ -2605,9 +2692,16 @@ export class Rotator {
    *  session on another account and leaves the limit alone. Unknown (an older transport, a failed
    *  read) is no: OAH then acts as before. */
   private async orcaMovesTerminals(provider: Provider, how: 'switch' | 'stale', server: string | undefined): Promise<boolean> {
-    const read = this.deps.cli.orcaVersion
-    if (!read || !this.orcaSetup.get(server)?.ready) return false
+    if (!this.deps.cli.orcaVersion || !this.orcaSetup.get(server)?.ready) return false
     if (provider === 'codex' && this.deps.cli.orcaCodexSharesHistory?.(server) === false) return false
+    return this.orcaAtLeast(ORCA_MOVES_FROM[provider][how], server)
+  }
+
+  /** Whether the Orca on this host is this version or newer; unknown (an older transport, a
+   *  failed read) is no. The version read is cached (`ORCA_VERSION_CACHE_MS`). */
+  private async orcaAtLeast(version: string, server: string | undefined): Promise<boolean> {
+    const read = this.deps.cli.orcaVersion
+    if (!read) return false
     const scope = server ?? 'local'
     const now = this.deps.now()
     let cached = this.orcaVersions.get(scope)
@@ -2618,7 +2712,7 @@ export class Rotator {
     }
     // (A pre-release such as 1.4.303-rc.1 counts as its release.)
     const core = cached.version && /^v?\d+\.\d+\.\d+/.exec(cached.version.trim())?.[0]
-    return !!core && compareVersions(core, ORCA_MOVES_FROM[provider][how]) >= 0
+    return !!core && compareVersions(core, version) >= 0
   }
 
   /** A terminal limit of this service on this host is being left to Orca's switch right now. */
@@ -2649,13 +2743,18 @@ export class Rotator {
     if (!existing) {
       if (pane.sshHost || !pane.sessionId) return false
       if (signal.kind !== 'rate_limit' && signal.kind !== 'model_cap') return false
-      if (POOLED_LIMIT.test(signal.line)) return false
+      // (A narrow pane wraps the banner: its whole text is read, as Orca reads the whole message.)
+      const banner = signal.text ?? signal.line
+      if (POOLED_LIMIT.test(banner)) return false
+      if (pane.agent === 'claude' && ORCA_SKIPS_CLAUDE_LIMIT.test(banner) && (await this.orcaAtLeast(ORCA_PER_TERMINAL, pane.server))) return false
       const view = await this.accountsFor(pane.server)
       const at = this.locate(pane.terminalId, pane.agent, view)
       const selected = view.active[pane.agent]
       if (!at.seat || !selected) return false
       // Orca switches the selection away from the account a pane ran on; a pane on an account no
-      // longer selected its turn-end mover may restart on the selected one.
+      // longer selected its turn-end mover may restart on the selected one (from 1.4.313 Orca
+      // moves just that pane, at its own limit, and leaves the selection as it is: `orcaMovedTo`
+      // sees that move).
       const how = at.seat.key === selected ? 'switch' : 'stale'
       if (!(await this.orcaMovesTerminals(pane.agent, how, pane.server))) return false
       const turn = await this.paneTurn(pane)
@@ -2699,10 +2798,13 @@ export class Rotator {
    *  off (`oah`): Orca did not move it in time, or OAH changed the selection itself meanwhile.
    *  Moved, for `switch`: the selection moved off the account the pane ran on, and the pane was
    *  restarted or is gone. For `stale` (the selection stays): the pane is gone and its session
-   *  runs in another terminal, since a pane the user closed is not Orca's doing. */
+   *  runs in another terminal, since a pane the user closed is not Orca's doing. For both, from
+   *  Orca 1.4.313: Orca's own record puts the session's terminal on another account
+   *  (`orcaMovedTo`), which is how a move that leaves the selection alone shows. */
   private async orcaTerminalTurn(w: OrcaTerminalWait): Promise<'wait' | 'moved' | 'oah'> {
     const now = this.deps.now()
     if (w.how === 'stale') {
+      if (await this.orcaMovedTo(w)) return 'moved'
       const moved = await this.sessionRestarted(w)
       if (moved === undefined) return now - w.since < ORCA_TERMINAL_WAIT_MAX_MS ? 'wait' : 'oah'
       if (moved) return 'moved'
@@ -2710,12 +2812,35 @@ export class Rotator {
     }
     if ((this.ownSelectAt.get(scopedKey(w.server, w.provider)) ?? -Infinity) > w.since) return 'oah'
     const view = await this.accountsFor(w.server, true)
+    if (await this.orcaMovedTo(w)) return 'moved'
     if (view.active[w.provider] !== w.seatKey) {
       const turn = await this.paneTurn(w)
       if (turn === undefined) return now - w.since < ORCA_TERMINAL_WAIT_MAX_MS ? 'wait' : 'oah'
       if (turn === null || turn.at !== w.turnAt) return 'moved'
     }
     return now - w.since < ORCA_TERMINAL_GRACE_MS ? 'wait' : 'oah'
+  }
+
+  /** The account Orca's per-terminal record (1.4.313+) now gives the wait's session, when that is
+   *  another one of the same service than the one it hit its limit on: Orca restarted it there.
+   *  The record is read again first. The session's terminal is the wait's own, or the one that
+   *  runs its session now (Orca can restart a pane as a new terminal). */
+  private async orcaMovedTo(w: OrcaTerminalWait, readAgain = true): Promise<string | undefined> {
+    await this.refreshOrcaPaneSeats(w.server, readAgain)
+    if (!Object.keys(this.orcaPaneSeats.get(w.server ?? 'local')?.seats ?? {}).length) return undefined
+    const elsewhere = (terminalId: string): string | undefined => {
+      const key = this.orcaSeatKey(w.server, terminalId)
+      return key && key !== w.seatKey && key.startsWith(`${w.provider}:`) ? key : undefined
+    }
+    const own = elsewhere(w.terminalId)
+    if (own || !w.sessionId) return own
+    const listed = await this.deps.host.call('agents.list', { workspaceId: w.workspaceId }).catch(() => undefined)
+    for (const a of Array.isArray(listed?.agents) ? listed.agents : []) {
+      if (typeof a?.terminalId !== 'string' || a.terminalId === w.terminalId || a.sessionId !== w.sessionId) continue
+      const key = elsewhere(a.terminalId)
+      if (key) return key
+    }
+    return undefined
   }
 
   /** Whether the wait's pane is gone and its session runs in another terminal of the workspace
@@ -2763,7 +2888,9 @@ export class Rotator {
     const view = await this.accountsFor(w.server)
     const config = await this.config()
     const from = view.seats.find((s) => s.key === w.seatKey)
-    const to = view.seats.find((s) => s.key === view.active[w.provider])
+    // Where it went: Orca's own record of the terminal when it keeps one, else the selection.
+    const toKey = (await this.orcaMovedTo(w, false)) ?? view.active[w.provider]
+    const to = view.seats.find((s) => s.key === toKey)
     const reason: SwapReason = w.signal.kind === 'model_cap' ? 'model_cap' : 'rate_limit'
     this.remember(w.key, w.signal.fingerprint, w.signal.occurrences, w.signal.line)
     this.unplaced.delete(w.terminalId)
@@ -2772,10 +2899,10 @@ export class Rotator {
       else await this.coolDown(from, w.signal, config, reason, w.server, ORCA_DEFAULT_COOLDOWN_MS)
     }
     if (to) {
-      this.state.paneSeat[w.terminalId] = to.key
+      this.notePaneSeat(w.terminalId, to.key)
       // The terminal Orca restarted the session in runs on the new account.
       const listed = w.sessionId ? await this.deps.host.call('agents.list', { workspaceId: w.workspaceId }).catch(() => undefined) : undefined
-      for (const a of Array.isArray(listed?.agents) ? listed.agents : []) if (a.terminalId && a.sessionId === w.sessionId) this.state.paneSeat[a.terminalId] = to.key
+      for (const a of Array.isArray(listed?.agents) ? listed.agents : []) if (a.terminalId && a.sessionId === w.sessionId) this.notePaneSeat(a.terminalId, to.key)
     }
     this.record({
       provider: w.provider,
@@ -4176,7 +4303,7 @@ export class Rotator {
             // The user was told to answer the choice in the new session. The old pane's wait ends
             // here: left due, every tick would wake it and launch yet another blocked session.
             this.state.waiting = this.state.waiting.filter((w) => w.terminalId !== pane.terminalId)
-            this.state.paneSeat[newTerminal] = target.key
+            this.notePaneSeat(newTerminal, target.key)
             if (pane.server) this.remotePanes.add(newTerminal)
             if (ended) {
               this.forget(pane.terminalId)
@@ -4220,7 +4347,7 @@ export class Rotator {
               // user is not left with neither pane, and record the hand-off/resume id.
               this.state.waiting = this.state.waiting.filter((w) => w.terminalId !== pane.terminalId)
               this.forget(pane.terminalId)
-              this.state.paneSeat[newTerminal] = target.key
+              this.notePaneSeat(newTerminal, target.key)
               if (pane.server) this.remotePanes.add(newTerminal)
               const exitCmd = exact.sessionId ? ADAPTERS[pane.agent].exit?.command(exact.sessionId) : undefined
               this.record({
@@ -4269,7 +4396,7 @@ export class Rotator {
       const carried = this.state.seen[pane.terminalId]
       this.forget(pane.terminalId)
       if (carried && canResume && !pane.sessionId) this.state.seen[newTerminal] = { ...carried }
-      this.state.paneSeat[newTerminal] = target.key
+      this.notePaneSeat(newTerminal, target.key)
       this.absentSince.delete(newTerminal)
       if (pane.server) this.remotePanes.add(newTerminal)
       this.state.waiting = this.state.waiting.filter((w) => w.terminalId !== pane.terminalId)
@@ -4764,6 +4891,7 @@ export class Rotator {
 
   private forget(terminalId: string): void {
     delete this.state.paneSeat[terminalId]
+    this.ownSeatAt.delete(terminalId)
     if (this.state.paneServer) delete this.state.paneServer[terminalId]
     this.remotePanes.delete(terminalId)
     delete this.state.seen[terminalId]
@@ -6289,7 +6417,7 @@ export class Rotator {
     const targetView = lowServer === this.server ? view : this.views.get(lowServer ?? 'local')?.view
     if (!targetView) return false
     const seat = targetView.seats.find((s) => s.key === low.from)
-    const at = this.state.paneSeat[low.terminalId]
+    const at = seat ? this.knownSeatKey(low.terminalId, seat.provider, targetView, lowServer) : undefined
     if (seat && (!at || at === low.from) && this.leaving(seat, lowServer, chosen, now, this.lowModel).leave) return false
     this.lowOnScreen = undefined
     return true

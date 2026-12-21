@@ -4,7 +4,7 @@
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { hostFromWorkspaceIdentity, type Deps } from './engine.ts'
 import {
   DATA_DIR,
@@ -120,12 +120,19 @@ type Ctx = {
 const DIRS_EVERY_MS = 5 * 60_000
 
 /** Orca's data folder: ORCA_USER_DATA, else the ORCA_USER_DATA_PATH Orca sets for what it starts,
- *  else its macOS default. */
+ *  else where Electron puts it on this system (the folder is `orca`, in lower case). */
 export function defaultOrcaUserData(home: string): string | undefined {
   for (const configured of [process.env.ORCA_USER_DATA, process.env.ORCA_USER_DATA_PATH]) {
-    if (configured && configured.startsWith('/')) return configured
+    if (configured && isAbsolute(configured)) return configured
   }
-  return process.platform === 'darwin' ? `${home}/Library/Application Support/Orca` : undefined
+  if (!home) return undefined
+  if (process.platform === 'darwin') return `${home}/Library/Application Support/orca`
+  if (process.platform === 'win32') {
+    const roaming = process.env.APPDATA
+    return join(roaming && isAbsolute(roaming) ? roaming : join(home, 'AppData', 'Roaming'), 'orca')
+  }
+  const config = process.env.XDG_CONFIG_HOME
+  return join(config && isAbsolute(config) ? config : join(home, '.config'), 'orca')
 }
 
 /** The status file names the accounts (emails), and so do the live files beside it: the folder

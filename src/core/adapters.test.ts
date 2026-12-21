@@ -17,6 +17,31 @@ test('real Antigravity quota banner is a rate limit with a parsed reset', () => 
   assert.equal(s!.resetsAt, NOW + (135 * 3600 + 42 * 60 + 31) * 1000)
 })
 
+test('Antigravity: every notice Orca counts as a usage limit is one for OAH too (AI credits since Orca 1.4.315)', () => {
+  const banners = [
+    '⚠ Third-party quota reached. Resets in 2h30m0s.',
+    '⚠ Weekly quota reached.',
+    '⚠ 5-hour third-party usage limit reached. Resets in 1h5m0s.',
+    '⚠ 5-hour limit reached.',
+    '⚠ Weekly usage limit reached.',
+    '⚠ Usage limit reached.',
+    '⚠ Quota limit reached.',
+    '⚠ You have exhausted your quota on this model.',
+    '⚠ You have exhausted your capacity on this model.',
+    "⚠ Your organization's prepaid balance is insufficient.",
+    '⚠ Your AI credits balance is too low to continue.'
+  ]
+  for (const banner of banners) {
+    const s = classify('antigravity', ['● Ran 1 command', banner, 'Error ID: 00000000-0000-4000-8000-000000000001-5'], NOW)
+    assert.equal(s?.kind, 'rate_limit', banner)
+  }
+  // A balance notice names no reset; a timed one is still read.
+  assert.equal(classify('antigravity', [banners[10]!], NOW)!.resetsAt, undefined)
+  assert.equal(classify('antigravity', [banners[2]!], NOW)!.resetsAt, NOW + (3600 + 5 * 60) * 1000)
+  // The model writing about credits is not agy's notice: no warning mark, no limit.
+  assert.equal(classify('antigravity', ['Your AI credits balance is too low to continue, the docs say.'], NOW), null)
+})
+
 test('Claude 5-hour banner resets at the next 3pm', () => {
   const s = classify('claude', fx.CLAUDE_SESSION_LIMIT, NOW)
   assert.equal(s?.kind, 'rate_limit')

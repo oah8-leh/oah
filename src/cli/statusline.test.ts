@@ -9,7 +9,7 @@ const uri = 'ui://oah-statusline/footer'
 type FooterNode = string | { type: string; props?: { color?: string; weight?: string }; children: FooterNode[] }
 const content = (node: FooterNode): string => typeof node === 'string' ? node : node.children.map(content).join('')
 
-test("both terminal footers use Claude-style account rows in Orca's order", () => {
+test("both terminal footers use Claude-style account rows, the active account first", () => {
   const now = 1_800_000_000_000
   const seats: Snapshot['seats'] = []
   for (const provider of ['codex', 'antigravity'] as const) {
@@ -26,9 +26,10 @@ test("both terminal footers use Claude-style account rows in Orca's order", () =
     services: { claude: true, codex: true, antigravity: true },
     order: { codex: ['codex:b', 'codex:a'], antigravity: ['antigravity:b', 'antigravity:a'] }
   }, '', now, 4)
+  // The active account leads, though Orca lists it second.
   const expected = [
-    '· First            5h █░░░   1%  7d ██░░  50%  gemini ░░░░   0%',
-    '▶ Active account…  5h ····  n/a  7d ····  n/a  model  ····  n/a'
+    '▶ Active account…  5h ····  n/a  7d ····  n/a  model  ····  n/a',
+    '· First            5h █░░░   1%  7d ██░░  50%  gemini ░░░░   0%'
   ].join('\n')
   const agy = antigravityFooter(source)
   assert.equal(agy.replace(/\x1b\[[\d;]+m/g, ''), expected)

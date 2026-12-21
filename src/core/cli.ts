@@ -4,7 +4,8 @@
 // `orca account select` on this computer when that client is unavailable. A project on a paired
 // Orca server always uses the RuntimeClient (`orca account` subcommands refuse `--environment`).
 import { execFile } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createRequire } from 'node:module'
@@ -12,6 +13,7 @@ import { createRequire } from 'node:module'
 // (Without it every runtime call below fell back to starting the `orca` CLI.)
 const require = createRequire(import.meta.url)
 import type { ChatInfo, Cli, Conversation, FocusedTab } from './engine.ts'
+import { defaultOrcaUserData } from './statusline-files.ts'
 import { assertNever, type Provider } from './types.ts'
 
 const MAC_APP_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca'
@@ -368,6 +370,74 @@ export function orcaAutoSwitchEnabled(settings: Record<string, any> | null | und
   return settings.experimentalAccountSwitching === true && Number.isSafeInteger(acceptedAt) && acceptedAt > 0
 }
 
+const PANE_ACCOUNT_PROVIDERS: ReadonlySet<string> = new Set(['claude', 'codex', 'antigravity'])
+/** How many panes Orca keeps a record of (its `MAX_PANES`), so how many terminals are asked for. */
+const ORCA_PANE_RECORDS = 2000
+
+/** Which account each terminal runs on, as Orca 1.4.313+ records it (`terminal-pane-accounts.json`
+ *  and its `.jsonl` journal, keyed by PTY id): terminal handle -> OAH seat key
+ *  (`<provider>:<account id>`, `<provider>:system` for the system login). A record counts only
+ *  for the PTY incarnation the terminal runs now, so one left from an earlier process in the same
+ *  pane (Orca reuses PTY ids) is not taken for it. Orca writes these when it starts a Codex or
+ *  Antigravity terminal and when it restarts any terminal on another account at a limit.
+ *
+ *  `codex` is Orca's older record of Codex terminals alone (`codex-pane-accounts.json`, by PTY id,
+ *  without an incarnation; Orca removes an entry when its PTY ends). It places a Codex terminal
+ *  the newer file has nothing on, such as one started before Orca was updated. */
+export function orcaPaneSeatsIn(snapshot: string, journal: string, terminals: unknown, codex = ''): Record<string, string> {
+  const records = new Map<string, { provider: string; incarnationId: string; accountId: string | null }>()
+  const take = (id: unknown, raw: any) => {
+    if (typeof id !== 'string') return
+    if (raw === null) {
+      records.delete(id)
+      return
+    }
+    if (!raw || typeof raw !== 'object' || !PANE_ACCOUNT_PROVIDERS.has(raw.provider)) return
+    if (typeof raw.incarnationId !== 'string' || !raw.incarnationId) return
+    if (raw.accountId !== null && (typeof raw.accountId !== 'string' || !raw.accountId)) return
+    records.set(id, { provider: raw.provider, incarnationId: raw.incarnationId, accountId: raw.accountId })
+  }
+  const parsed = (text: string): any => {
+    try {
+      return text ? JSON.parse(text) : null
+    } catch {
+      return null
+    }
+  }
+  const base = parsed(snapshot)
+  if (base && typeof base === 'object' && base.panes && typeof base.panes === 'object') {
+    for (const [id, raw] of Object.entries(base.panes)) take(id, raw)
+  }
+  // Journal batches apply only to the snapshot generation they were written against. Like Orca,
+  // a snapshot that names none (not written yet, or unreadable) is known by its text's hash.
+  const generation = base && typeof base === 'object' && typeof base.generation === 'string'
+    ? base.generation
+    : createHash('sha256').update(snapshot).digest('hex')
+  for (const line of journal.split('\n')) {
+    if (!line) continue
+    const batch = parsed(line)
+    if (!Array.isArray(batch) || batch[0] !== generation || !Array.isArray(batch[1])) continue
+    for (const change of batch[1]) if (Array.isArray(change)) take(change[0], change[1])
+  }
+  const older = parsed(codex)
+  const codexPanes: Record<string, any> = older && typeof older === 'object' && older.version === 2 && older.panes && typeof older.panes === 'object' ? older.panes : {}
+  const out: Record<string, string> = {}
+  for (const t of Array.isArray(terminals) ? terminals : []) {
+    if (typeof t?.handle !== 'string' || typeof t?.ptyId !== 'string') continue
+    const record = records.get(t.ptyId)
+    if (record) {
+      if (typeof t.incarnationId === 'string' && record.incarnationId === t.incarnationId) out[t.handle] = `${record.provider}:${record.accountId ?? 'system'}`
+      continue
+    }
+    const own = Object.hasOwn(codexPanes, t.ptyId) ? codexPanes[t.ptyId] : undefined
+    // (`selectionKey: host` is this computer's accounts; a WSL distro's are not OAH's.)
+    if (!own || typeof own !== 'object' || own.selectionKey !== 'host') continue
+    if (own.accountId !== null && (typeof own.accountId !== 'string' || !own.accountId)) continue
+    out[t.handle] = `codex:${own.accountId ?? 'system'}`
+  }
+  return out
+}
+
 /** Extracts Orca's native `pausedAccounts` (`{ claude?: string[], codex?: string[], antigravity?: string[] }`)
  *  as OAH `heldOutKey` entries (`<provider>:<id>` locally, `<server>|<provider>:<id>` remotely). */
 export function orcaPausedSeatKeys(settings: Record<string, any> | null | undefined, server?: string): string[] {
@@ -511,6 +581,37 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
     },
     orcaCodexSharesHistory(server) {
       return codexSharesByServer.get(server ?? 'local')
+    },
+    async orcaPaneSeats(server) {
+      // The registry is a file on the host that runs the terminals: only this computer's is read.
+      const dir = server ? undefined : defaultOrcaUserData(homedir())
+      if (!dir) return {}
+      // (Small files: Orca keeps at most 2000 panes and checkpoints its journal.)
+      const optional = (name: string) => {
+        try {
+          return readFileSync(join(dir, name), 'utf8')
+        } catch {
+          return ''
+        }
+      }
+      // Orca checkpoints by writing a new snapshot and then removing the journal. The journal is
+      // read between two reads of the snapshot, and the three are read again when the snapshot
+      // changed meanwhile, so the journal is never matched to another snapshot than its own.
+      let snapshot = optional('terminal-pane-accounts.json')
+      let journal = ''
+      for (let round = 0; round < 3; round++) {
+        journal = optional('terminal-pane-accounts.jsonl')
+        const again = optional('terminal-pane-accounts.json')
+        if (again === snapshot) break
+        snapshot = again
+      }
+      const codex = optional('codex-pane-accounts.json')
+      // Orca before 1.4.313 keeps only the Codex file, and none before it started a terminal.
+      if (!snapshot && !journal && !codex) return {}
+      const cli = resolveOrcaCli(await getPath())
+      const limit = ORCA_PANE_RECORDS
+      const listed = await terminalRequest(cli, undefined, 'terminal.list', { limit }, ['terminal', 'list', '--limit', String(limit)])
+      return orcaPaneSeatsIn(snapshot, journal, listed?.terminals, codex)
     },
     async select(provider: Provider, accountId: string, server?: string, options?: { keepRunningSessions?: boolean }) {
       const cli = resolveOrcaCli(await getPath())

@@ -98,6 +98,8 @@ export type Signal = {
   kind: SignalKind
   /** The line that matched, trimmed. */
   line: string
+  /** The whole banner on one line, when a narrow pane wrapped it over several. */
+  text?: string
   /** Epoch ms when the limit lifts, if the message said. */
   resetsAt?: number
   /** For model_cap: which model family hit its cap. */
