@@ -5,6 +5,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, st
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveNodeRuntime } from '../cli/client.ts'
 import { nodeCli, resolveOrcaCli, runRaw } from '../core/cli.ts'
 import { Updater, type ExecLike, type FetchLike } from './updater.ts'
 import { directQuotaUnavailable, managedProfileQuota } from './probes.ts'
@@ -566,8 +567,9 @@ export class OahDaemon {
       mkdirSync(binDir, { recursive: true, mode: 0o700 })
       const shimPath = join(binDir, 'oah')
       const quote = (s: string) => `'${s.split("'").join("'\\''")}'`
-      const envPrefix = process.versions.electron ? 'ELECTRON_RUN_AS_NODE=1 ' : ''
-      const content = `#!/bin/sh\n${envPrefix}exec ${quote(process.execPath)} ${quote(CLI_ENTRY)} "$@"\n`
+      const runtime = resolveNodeRuntime()
+      const envPrefix = runtime.electronRunAsNode ? 'ELECTRON_RUN_AS_NODE=1 ' : ''
+      const content = `#!/bin/sh\n${envPrefix}exec ${quote(runtime.execPath)} ${quote(CLI_ENTRY)} "$@"\n`
       const current = existsSync(shimPath) ? readFileSync(shimPath, 'utf8') : null
       if (current !== content) {
         writeFileSync(shimPath, content, { mode: 0o755, encoding: 'utf8' })

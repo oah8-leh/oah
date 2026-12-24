@@ -8,7 +8,7 @@ import type { Cli, HostLike } from '../core/engine.ts'
 import { memoryFiles } from '../core/statusline-files.ts'
 import { VERSION } from '../core/version.ts'
 import { OahDaemon } from '../daemon/server.ts'
-import { OahClient } from './client.ts'
+import { OahClient, resolveNodeRuntime } from './client.ts'
 import { runCli } from './commands.ts'
 import { formatStatus } from './format.ts'
 
@@ -251,4 +251,39 @@ test('CLI flag validation: rejects unknown flags, missing values, invalid --limi
     await daemon.stop()
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('resolveNodeRuntime handles Orca 1.4.321+ Bun AOT plugin host (orca-runtime), Electron, headless orcad, and plain Node', () => {
+  // Plain Node stays as-is.
+  assert.deepEqual(
+    resolveNodeRuntime({ execPath: '/usr/local/bin/node', versions: { node: '24.0.0' }, platform: 'darwin' }),
+    { execPath: '/usr/local/bin/node', electronRunAsNode: false }
+  )
+  // Electron uses ELECTRON_RUN_AS_NODE=1.
+  assert.deepEqual(
+    resolveNodeRuntime({ execPath: '/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper', versions: { electron: '45.6.1' }, platform: 'darwin' }),
+    { execPath: '/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper', electronRunAsNode: true }
+  )
+  // macOS Bun AOT `orca-runtime` resolves sibling Orca Helper first.
+  const helper = '/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper'
+  assert.deepEqual(
+    resolveNodeRuntime({
+      execPath: '/Applications/Orca.app/Contents/Resources/runtime/bun-aot/orca-runtime',
+      versions: { bun: '1.5.0' },
+      platform: 'darwin',
+      exists: (p) => p === helper
+    }),
+    { execPath: helper, electronRunAsNode: true }
+  )
+  // Headless `orcad` with no Electron app falls back to `node` on PATH.
+  assert.deepEqual(
+    resolveNodeRuntime({
+      execPath: '/usr/local/bin/orcad',
+      versions: { bun: '1.5.0' },
+      platform: 'linux',
+      envPath: '/opt/bin:/usr/bin',
+      exists: (p) => p === '/usr/bin/node'
+    }),
+    { execPath: '/usr/bin/node', electronRunAsNode: false }
+  )
 })

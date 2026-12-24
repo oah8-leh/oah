@@ -35,7 +35,8 @@ function isTrustedOrcaOutDir(dir: string): boolean {
     const execDir = dirname(process.execPath)
     if (
       dir === join(dirname(execDir), 'Resources', 'app.asar.unpacked', 'out') ||
-      dir === join(execDir, 'resources', 'app.asar.unpacked', 'out')
+      dir === join(execDir, 'resources', 'app.asar.unpacked', 'out') ||
+      dir === join(dirname(dirname(execDir)), 'app.asar.unpacked', 'out')
     ) {
       return true
     }
@@ -56,7 +57,8 @@ function resolveUnpackedOut(cliPath: string): string | null {
     const execDir = dirname(process.execPath)
     candidates.push(
       join(dirname(execDir), 'Resources', 'app.asar.unpacked', 'out'),
-      join(execDir, 'resources', 'app.asar.unpacked', 'out')
+      join(execDir, 'resources', 'app.asar.unpacked', 'out'),
+      join(dirname(dirname(execDir)), 'app.asar.unpacked', 'out')
     )
   }
   candidates.push(MAC_UNPACKED_OUT)

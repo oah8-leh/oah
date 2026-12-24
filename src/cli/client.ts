@@ -3,11 +3,94 @@ import { spawn } from 'node:child_process'
 import { existsSync, openSync, closeSync, readFileSync, mkdirSync } from 'node:fs'
 import { createConnection, type Socket } from 'node:net'
 import { homedir } from 'node:os'
-import { dirname, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { VERSION } from '../core/version.ts'
 import { createLineParser, encodeMessage, type WireMessage } from '../daemon/ipc.ts'
 import { logPathFor, pidPathFor, resolveOahHome, rotateLogIfNeeded, socketPathFor } from '../daemon/store.ts'
+
+export type NodeRuntime = { execPath: string; electronRunAsNode: boolean }
+
+function pathBase(p: string): string {
+  const parts = p.split(/[\\/]/)
+  return parts[parts.length - 1] ?? ''
+}
+
+function findOnPath(
+  name: string,
+  envPath: string | undefined,
+  platform: string,
+  exists: (p: string) => boolean
+): string | undefined {
+  const dirs = (envPath ?? '').split(platform === 'win32' ? ';' : ':').filter(Boolean)
+  const names = platform === 'win32' && !name.endsWith('.exe') ? [`${name}.exe`, name] : [name]
+  for (const dir of dirs) {
+    for (const candidate of names) {
+      const full = join(dir, candidate)
+      if (exists(full)) return full
+    }
+  }
+  return undefined
+}
+
+/** Resolves a JS/TS runtime executable that can run OAH's daemon/CLI scripts.
+ *  - Under Electron (`Orca Helper`), `process.execPath` runs scripts with `ELECTRON_RUN_AS_NODE=1`.
+ *  - Under Orca 1.4.321+'s compiled Bun AOT plugin host (`orca-runtime` / `orcad`), `process.execPath`
+ *    is a compiled CLI binary that rejects script paths (`Unknown command: …`), so we resolve Orca's
+ *    sibling `Orca Helper` / Electron binary first, then `node` (or `bun`) on PATH. */
+export function resolveNodeRuntime(opts?: {
+  execPath?: string
+  versions?: Record<string, string | undefined>
+  platform?: string
+  envPath?: string
+  exists?: (p: string) => boolean
+}): NodeRuntime {
+  const execPath = opts?.execPath ?? process.execPath
+  const versions = opts?.versions ?? (process.versions as Record<string, string | undefined>)
+  const platform = opts?.platform ?? process.platform
+  const envPath = opts?.envPath ?? process.env.PATH
+  const exists = opts?.exists ?? existsSync
+
+  if (versions.electron) return { execPath, electronRunAsNode: true }
+
+  const base = pathBase(execPath).toLowerCase()
+  const isCompiledOrcaRuntime =
+    base === 'orca-runtime' ||
+    base === 'orca-runtime.exe' ||
+    base === 'orcad' ||
+    base === 'orcad.exe' ||
+    (!!versions.bun && base !== 'bun' && base !== 'bun.exe')
+
+  if (!isCompiledOrcaRuntime) return { execPath, electronRunAsNode: false }
+
+  if (platform === 'darwin') {
+    const marker = '/Contents/'
+    const idx = execPath.indexOf(marker)
+    const candidates = [
+      ...(idx > 0 ? [join(execPath.slice(0, idx), 'Contents', 'Frameworks', 'Orca Helper.app', 'Contents', 'MacOS', 'Orca Helper')] : []),
+      '/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper'
+    ]
+    for (const helper of candidates) {
+      if (exists(helper)) return { execPath: helper, electronRunAsNode: true }
+    }
+  } else {
+    const resourcesMarker = platform === 'win32' ? '\\resources\\' : '/resources/'
+    const idx = execPath.toLowerCase().indexOf(resourcesMarker)
+    if (idx > 0) {
+      const appDir = execPath.slice(0, idx)
+      for (const name of platform === 'win32' ? ['Orca.exe', 'orca.exe'] : ['orca', 'orca-ide']) {
+        const helper = join(appDir, name)
+        if (exists(helper)) return { execPath: helper, electronRunAsNode: true }
+      }
+    }
+  }
+
+  for (const bin of ['node', 'bun']) {
+    const found = findOnPath(bin, envPath, platform, exists)
+    if (found) return { execPath: found, electronRunAsNode: false }
+  }
+  return { execPath: 'node', electronRunAsNode: false }
+}
 
 export type DaemonPing = {
   version: string
@@ -113,15 +196,16 @@ export class OahClient {
     rotateLogIfNeeded(logPath)
     const logFd = openSync(logPath, 'a', 0o600)
     let spawnError: Error | null = null
+    const runtime = resolveNodeRuntime()
     try {
-      const child = spawn(process.execPath, [entry], {
+      const child = spawn(runtime.execPath, [entry], {
         cwd: homedir(),
         detached: true,
         stdio: ['ignore', logFd, logFd],
         env: {
           ...process.env,
           OAH_HOME: this.home,
-          ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {})
+          ...(runtime.electronRunAsNode ? { ELECTRON_RUN_AS_NODE: '1' } : {})
         }
       })
       child.once('error', (err) => {

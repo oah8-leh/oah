@@ -3,7 +3,7 @@
   "id": "oah",
   "publisher": "oah8-leh",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.25.0",
+  "version": "0.25.1",
   "description": "Quota-aware terminal hand-offs for Claude, Codex and Antigravity, plus resilient local-model auto-continue recovery for OpenCode and Hermes. OAH reads Orca's account order and paused accounts, and handles early moves, fallback, reset waits and terminal cases Orca cannot move. Its name also echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’. Requires Orca's automatic account switching setting.",
   "author": {
     "name": "ngoohebi",
@@ -21,7 +21,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.25.0",
+        "title": "OAH (Orca Auto Hand-off) v0.25.1",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
