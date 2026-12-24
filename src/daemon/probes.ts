@@ -388,6 +388,8 @@ function profileTarget(accounts: Json, seat: Seat): ProfileTarget | { why: strin
   const profiles = accounts?.[seat.provider]?.accounts
   const profile = Array.isArray(profiles) ? profiles.find((row: Json | null) => row?.id === seat.accountId) : undefined
   if (!profile) return { why: 'not saved in Orca' }
+  if (profile.needsSignIn === true || !!profile.mismatchedLogin) return { why: 'needs sign-in in Orca' }
+  if (claude && profile.runsOnSystemDefault === true) return { why: 'uses System default login' }
   if ((claude ? profile.managedAuthRuntime : profile.managedHomeRuntime) !== 'host') return { why: 'its sign-in is not kept on this computer' }
   if (claude && (typeof profile.email !== 'string' || !profile.email)) return { why: 'Orca has no email for it' }
   const expectedId = claude ? profile.organizationUuid : profile.workspaceAccountId || profile.providerAccountId

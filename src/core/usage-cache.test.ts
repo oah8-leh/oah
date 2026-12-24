@@ -307,3 +307,95 @@ test('observe never lets an older timestamped Orca reading overwrite a newer Orc
   assert.equal(cache.seats['claude:c2']?.session?.usedPercent, 100)
   assert.equal(cache.seats['claude:c2']?.asOf, T0 + HOUR)
 })
+
+test('Orca 1.4.315–1.4.322 account parsing: antigravityAccounts, inactiveAntigravityReads, 3p buckets, mismatchedLogin, runsOnSystemDefault, and failureKinds', () => {
+  const raw = accountList({ claudeActive: 'c1' })
+  raw.claude.accounts[1].mismatchedLogin = { email: 'other@example.com', organizationUuid: 'org-2', organizationName: 'Other' }
+  raw.claude.accounts[2].runsOnSystemDefault = true
+  raw.rateLimits.inactiveClaudeAccounts = [
+    { accountId: 'c3', rateLimits: { provider: 'claude', status: 'error', error: 'token needs refresh', usageMetadata: { failureKind: 'refreshable-credentials-without-token' } } }
+  ]
+  raw.rateLimits.inactiveCodexAccounts = [
+    { accountId: 'x2', rateLimits: { provider: 'codex', status: 'error', error: 'scope missing', usageMetadata: { failureKind: 'missing-scope' } } }
+  ]
+  raw.antigravity = {
+    activeAccountId: 'a1',
+    selectedAccountId: 'a1',
+    accounts: [
+      { id: 'a1', email: 'one@example.com' },
+      { id: 'a2', email: 'two@example.com' },
+      { id: 'a3', email: 'three@example.com' },
+      { id: 'a4', email: 'four@example.com' }
+    ]
+  }
+  raw.rateLimits.antigravity = {
+    provider: 'antigravity',
+    status: 'ok',
+    session: { usedPercent: 12, resetsAt: T0 + HOUR },
+    weekly: { usedPercent: 30, resetsAt: T0 + 3 * 24 * HOUR },
+    buckets: [
+      { id: 'gemini-5h', usedPercent: 12, resetsAt: T0 + HOUR },
+      { id: 'gemini-weekly', usedPercent: 30, resetsAt: T0 + 3 * 24 * HOUR },
+      { id: '3p-5h', usedPercent: 85, resetsAt: T0 + HOUR },
+      { id: '3p-weekly', usedPercent: 40, resetsAt: T0 + 3 * 24 * HOUR }
+    ],
+    updatedAt: T0,
+    usageMetadata: { account: { id: 'a1', email: 'one@example.com' } }
+  }
+  raw.rateLimits.antigravityAccounts = [
+    {
+      accountId: 'a2',
+      email: 'two@example.com',
+      active: false,
+      rateLimits: {
+        provider: 'antigravity',
+        status: 'ok',
+        session: { usedPercent: 26, resetsAt: T0 + HOUR },
+        weekly: { usedPercent: 95, resetsAt: T0 + 2 * 24 * HOUR },
+        updatedAt: T0
+      }
+    }
+  ]
+  raw.rateLimits.inactiveAntigravityReads = [
+    { accountId: 'a3', status: 'reading' },
+    { accountId: 'a4', status: 'sign-in-hold' }
+  ]
+
+  const view = parseAccounts(raw)
+  const c2 = view.seats.find((s) => s.key === 'claude:c2')!
+  assert.equal(c2.usage.reason, 'sign-in')
+  assert.match(c2.usage.detail ?? '', /other@example\.com/)
+
+  const c3 = view.seats.find((s) => s.key === 'claude:c3')!
+  assert.ok(c3.liveKeys?.includes('system'))
+  assert.equal(c3.usage.reason, 'stale-token')
+
+  const x2 = view.seats.find((s) => s.key === 'codex:x2')!
+  assert.equal(x2.usage.reason, 'sign-in')
+
+  const a1 = view.seats.find((s) => s.key === 'antigravity:a1')!
+  assert.equal(a1.usage.known, true)
+  assert.equal(a1.usage.session?.usedPercent, 12)
+  assert.equal(a1.usage.model?.name, 'Claude and GPT 5h')
+  assert.equal(a1.usage.model?.usedPercent, 85)
+
+  const a2 = view.seats.find((s) => s.key === 'antigravity:a2')!
+  assert.equal(a2.usage.known, true)
+  assert.equal(a2.usage.weekly?.usedPercent, 95)
+
+  assert.equal(view.seats.find((s) => s.key === 'antigravity:a3')!.usage.reason, 'fetching')
+  assert.equal(view.seats.find((s) => s.key === 'antigravity:a4')!.usage.reason, 'sign-in')
+
+  // Guard active Antigravity reading when Orca still reports outgoing account's id after a switch.
+  raw.antigravity.activeAccountId = 'a2'
+  raw.antigravity.selectedAccountId = 'a2'
+  const switched = parseAccounts(raw)
+  assert.equal(switched.seats.find((s) => s.key === 'antigravity:a2')!.usage.reason, 'fetching')
+
+  // Stale live reading whose windows have reset since updatedAt projects past reset cleanly (#77788).
+  const cache = emptyUsageCache()
+  const aged = resolve(a2, cache, T0 + 3 * 24 * HOUR, WEEK, {})
+  assert.equal(aged.source, 'projected')
+  assert.equal(aged.session, undefined) // 5h window expired > 5h ago
+  assert.deepEqual(aged.weekly, { usedPercent: 0, resetsAt: null, reset: true })
+})

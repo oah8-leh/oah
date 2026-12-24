@@ -234,9 +234,70 @@ export function resolve(
     cachedEntry.asOf > (current.updatedAt ?? 0) &&
     (!!cachedPane || (maxAgeMs > 0 && entryAge <= maxAgeMs))
   if (orcaLive && !newerCachedReading) {
-    const live: SeatUsage = { ...current, known: true, source: 'live' }
-    if (current.updatedAt !== undefined) live.asOf = current.updatedAt
-    return live
+    const asOf = current.updatedAt
+    const rawBuckets = modelBuckets(current)
+    const hasResetSince =
+      typeof asOf === 'number' &&
+      [current.session, current.weekly, current.monthly, ...rawBuckets].some(
+        (w) => w && typeof w.resetsAt === 'number' && w.resetsAt > asOf && w.resetsAt <= now
+      )
+    if (!hasResetSince) {
+      const live: SeatUsage = { ...current, known: true, source: 'live' }
+      if (current.updatedAt !== undefined) live.asOf = current.updatedAt
+      return live
+    }
+    // Orca 1.4.320+ (#77788) and cached inactive readings (e.g. `rateLimits.antigravityAccounts`)
+    // can carry windows whose `resetsAt` has already passed. Project them past reset just like
+    // cached entries so stale 100 % bars never linger or pollute pace history.
+    const session = project(current.session, asOf, WINDOW_MS.session, now)
+    const weekly = project(current.weekly, asOf, WINDOW_MS.weekly, now)
+    const monthly = project(current.monthly, asOf, WINDOW_MS.monthly, now)
+    const buckets: ModelWindow[] = []
+    for (const b of rawBuckets) {
+      const w = project(b, asOf, WINDOW_MS.model, now)
+      if (w) buckets.push({ ...w, name: b.name })
+    }
+    const modelWin = fullest(buckets)
+    const blockedWindow =
+      current.rateLimitReachedType === 'weekly'
+        ? current.weekly
+        : current.rateLimitReachedType === 'session'
+          ? current.session
+          : current.rateLimitReachedType === 'monthly'
+            ? current.monthly
+            : current.rateLimitReachedType === 'model'
+              ? current.model
+              : undefined
+    const allKnownReset =
+      !blockedWindow &&
+      [current.session, current.weekly, current.monthly, current.model].some((w) => w?.resetsAt != null) &&
+      [current.session, current.weekly, current.monthly, current.model].every((w) => w?.resetsAt == null || w.resetsAt <= now)
+    const knownBlocked =
+      current.ordinaryUsageAllowed === false &&
+      !allKnownReset &&
+      (blockedWindow?.resetsAt == null || blockedWindow.resetsAt > now)
+    const known = !!(session || weekly || monthly || modelWin || knownBlocked)
+    const projected: SeatUsage = {
+      known,
+      source: known ? 'projected' : 'unknown',
+      ...(current.updatedAt !== undefined ? { asOf: current.updatedAt, updatedAt: current.updatedAt } : {}),
+      ...(current.origin ? { origin: current.origin } : {}),
+      ...(current.reason ? { reason: current.reason } : {}),
+      ...(current.detail ? { detail: current.detail } : {}),
+      ...(current.retryAt ? { retryAt: current.retryAt } : {})
+    }
+    if (knownBlocked) {
+      projected.ordinaryUsageAllowed = false
+      if (current.rateLimitReachedType) projected.rateLimitReachedType = current.rateLimitReachedType
+    }
+    if (session) projected.session = session
+    if (weekly) projected.weekly = weekly
+    if (monthly) projected.monthly = monthly
+    if (modelWin) {
+      projected.model = modelWin
+      projected.models = buckets
+    }
+    return projected
   }
   const keep: Partial<SeatUsage> = {}
   if (current.reason) keep.reason = current.reason

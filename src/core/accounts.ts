@@ -16,7 +16,12 @@ function win(value: unknown): UsageWindow | undefined {
 function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsage {
   if (!rl || typeof rl !== 'object') return { known: false, source: 'unknown', reason: 'not-reported' }
   const r = rl as Json
-  const readingId = typeof r.usageMetadata?.readingAccount?.accountId === 'string' ? r.usageMetadata.readingAccount.accountId : undefined
+  const readingId =
+    typeof r.usageMetadata?.readingAccount?.accountId === 'string'
+      ? r.usageMetadata.readingAccount.accountId
+      : typeof r.usageMetadata?.account?.id === 'string'
+        ? r.usageMetadata.account.id
+        : undefined
   if (expectedAccountId && readingId && readingId !== expectedAccountId) {
     // Orca's active slot still carries the previous account's numbers right after a switch.
     return { known: false, source: 'unknown', reason: 'fetching' }
@@ -42,6 +47,23 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsa
     const w = m ? win(v) : undefined
     if (m && w) buckets.push({ ...w, name: m[1]! })
   }
+  // Antigravity: Orca reports the separate third-party (Claude/GPT) pool in `r.buckets` (`3p-5h`,
+  // `3p-weekly`). Keep the fuller 3P bucket as a model window (matching probes.ts) so a full
+  // Claude/GPT pool stays visible without marking the Gemini account itself exhausted.
+  if (r.provider === 'antigravity' && Array.isArray(r.buckets)) {
+    const byId = new Map<string, UsageWindow>()
+    for (const b of r.buckets) {
+      if (!b || typeof b !== 'object' || typeof b.id !== 'string') continue
+      const w = win(b)
+      if (w) byId.set(b.id, w)
+    }
+    const paid5h = byId.get('3p-5h')
+    const paidWeekly = byId.get('3p-weekly')
+    const fullerPaid = paidWeekly && paid5h ? (paid5h.usedPercent > paidWeekly.usedPercent ? paid5h : paidWeekly) : (paidWeekly ?? paid5h)
+    if (fullerPaid && (!weekly || fullerPaid.usedPercent !== weekly.usedPercent || fullerPaid.resetsAt !== weekly.resetsAt)) {
+      buckets.push({ ...fullerPaid, name: fullerPaid === paid5h ? 'Claude and GPT 5h' : 'Claude and GPT weekly' })
+    }
+  }
   Object.assign(usage, withBuckets(buckets))
   if (!known) {
     // Why Orca has nothing: its own failure kind decides. The message is read only when Orca
@@ -54,15 +76,17 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsa
     usage.reason =
       row?.isFetching || r.status === 'fetching'
         ? 'fetching'
-        : kind === 'stale-token' || kind === 'delegated-refresh-required'
+        : kind === 'stale-token' || kind === 'delegated-refresh-required' || kind === 'refreshable-credentials-without-token'
           ? 'stale-token'
           : kind === 'rate-limited'
             ? 'rate-limited'
-            : kind === 'missing-credentials' || signedOut || looksAuth
+            : kind === 'missing-credentials' || kind === 'missing-scope' || signedOut || looksAuth
               ? 'sign-in'
-              : r.status === 'error'
-                ? 'error'
-                : 'not-reported'
+              : kind === 'deferred-by-live-session'
+                ? 'not-reported'
+                : r.status === 'error'
+                  ? 'error'
+                  : 'not-reported'
     if (typeof r.error === 'string' && r.error.trim()) usage.detail = r.error.replace(/\s+/g, ' ').trim().slice(0, 120)
     const retryAt = r.retryAtMs ?? r.usageMetadata?.retryAtMs
     if (typeof retryAt === 'number') usage.retryAt = retryAt
@@ -88,6 +112,20 @@ function inactiveUsage(list: unknown, accountId: string, lastAuthenticatedAt?: n
     return { known: false, source: 'unknown', reason: 'not-reported' }
   }
   return usageFrom(rl, row)
+}
+
+function inactiveAntigravityUsage(rl: Json, account: Json): SeatUsage {
+  const fromList = inactiveUsage(rl.antigravityAccounts, account.id, typeof account.lastAuthenticatedAt === 'number' ? account.lastAuthenticatedAt : undefined)
+  if (fromList.known || (fromList.reason && fromList.reason !== 'not-reported')) return fromList
+  if (account.usage && typeof account.usage === 'object') return usageFrom(account.usage, account)
+  const reads = rl.inactiveAntigravityReads
+  const status = Array.isArray(reads)
+    ? reads.find((r: Json) => r && typeof r === 'object' && r.accountId === account.id)?.status
+    : undefined
+  if (status === 'reading') return { known: false, source: 'unknown', reason: 'fetching' }
+  if (status === 'sign-in-hold') return { known: false, source: 'unknown', reason: 'sign-in', detail: 'Sign in again in Orca Settings → AI Provider Accounts' }
+  if (status === 'failed') return { known: false, source: 'unknown', reason: 'error' }
+  return { known: false, source: 'unknown', reason: 'not-reported' }
 }
 
 const lower = (s: unknown) => (typeof s === 'string' ? s.toLowerCase() : undefined)
@@ -127,9 +165,17 @@ export function parseAccounts(result: Json): AccountView {
 
     for (const a of accounts) {
       const isActive = activeId === a.id
+      const mismatchEmail = typeof a.mismatchedLogin?.email === 'string' && a.mismatchedLogin.email.trim() ? a.mismatchedLogin.email.trim() : undefined
       const usage: SeatUsage =
-        a.needsSignIn === true
-          ? { known: false, source: 'unknown', reason: 'sign-in', detail: 'Sign in again in Orca Settings → AI Provider Accounts' }
+        a.needsSignIn === true || !!a.mismatchedLogin
+          ? {
+              known: false,
+              source: 'unknown',
+              reason: 'sign-in',
+              detail: mismatchEmail
+                ? `Folder is signed in as ${mismatchEmail}; sign in again in Orca Settings → AI Provider Accounts`
+                : 'Sign in again in Orca Settings → AI Provider Accounts'
+            }
           : isActive
             ? usageFrom(rl[provider], undefined, a.id)
             : inactiveUsage(inactive, a.id, typeof a.lastAuthenticatedAt === 'number' ? a.lastAuthenticatedAt : undefined)
@@ -144,7 +190,8 @@ export function parseAccounts(result: Json): AccountView {
       // Claude panes report their own usage per profile (live-usage.ts). Only the profile id is
       // taken from the account's home; the path stays out of seats, snapshots and storage.
       const liveKey = provider === 'claude' ? liveKeyOfHome(a.home) : undefined
-      if (liveKey) seat.liveKeys = [liveKey]
+      const liveKeys = provider === 'claude' ? [...new Set([...(liveKey ? [liveKey] : []), ...(a.runsOnSystemDefault === true ? ['system'] : [])])] : []
+      if (liveKeys.length) seat.liveKeys = liveKeys
       if (provider === 'codex' && typeof a.home === 'string' && a.home.trim()) seat.codexHome = a.home.trim()
       seats.push(seat)
     }
@@ -176,7 +223,7 @@ export function parseAccounts(result: Json): AccountView {
     // A managed account that is the system login runs under both: its profile and Claude's own.
     if (provider === 'claude' && hasSystem && duplicate) {
       const twin = seats.find((s) => s.key === `claude:${accounts.find((a) => lower(a.email) === systemEmail)?.id}`)
-      if (twin) twin.liveKeys = [...(twin.liveKeys ?? []), 'system']
+      if (twin) twin.liveKeys = [...new Set([...(twin.liveKeys ?? []), 'system'])]
     }
     if (activeId) active[provider] = `${provider}:${activeId}`
     else if (hasSystem && !duplicate) active[provider] = `${provider}:system`
@@ -208,14 +255,15 @@ export function parseAccounts(result: Json): AccountView {
         accountId: a.id,
         label: name(a.displayName) ?? name(a.email) ?? name(a.label) ?? a.id,
         active: isActive,
-        // Orca includes a last reading per saved Antigravity account. Keep it as fallback for
-        // inactive profiles; OAH's direct check still verifies the native agy identity separately.
+        // Orca publishes saved Antigravity readings in `rateLimits.antigravityAccounts` (and read
+        // states in `inactiveAntigravityReads`; older fixtures may carry `a.usage`). For the active
+        // account, guard against stale outgoing-account readings via `expectedAccountId`.
         usage:
           a.needsSignIn === true
             ? { known: false, source: 'unknown', reason: 'sign-in', detail: 'Sign in again in Orca Settings → AI Provider Accounts' }
             : isActive
-              ? usageFrom(rl.antigravity)
-              : usageFrom(a.usage, a)
+              ? usageFrom(rl.antigravity, undefined, a.id)
+              : inactiveAntigravityUsage(rl, a)
       })
       if (isActive) active.antigravity = `antigravity:${a.id}`
     }

@@ -5,9 +5,15 @@ import { modelBuckets } from '../core/models.ts'
 import type { HistoryEntry, Snapshot } from '../core/types.ts'
 import type { DaemonPing } from './client.ts'
 
-function pct(w?: { usedPercent: number }): string {
+function pct(w?: { usedPercent: number; resetsAt?: number | null; reset?: boolean }, now?: number): string {
   if (!w || typeof w.usedPercent !== 'number' || !Number.isFinite(w.usedPercent)) return '-'
+  if (w.reset || (now !== undefined && typeof w.resetsAt === 'number' && w.resetsAt <= now)) return '100% left'
   return `${Math.max(0, Math.min(100, Math.floor(100 - w.usedPercent)))}% left`
+}
+
+function resetTag(w?: { resetsAt?: number | null; reset?: boolean }, now = Date.now()): string {
+  if (!w || w.reset || typeof w.resetsAt !== 'number' || w.resetsAt <= now) return ''
+  return ` (${span(w.resetsAt - now)})`
 }
 
 export function span(ms: number): string {
@@ -50,11 +56,11 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
       const inUse = s.inUse || (s.active && !elsewhere)
       // Each model's own weekly window after the account's: one of them used up is that model
       // used up on the account, not the account.
-      const models = s.usage?.known ? modelBuckets(s.usage).map((b) => ` · ${b.name} ${pct(b)}`).join('') : ''
-      const monthly = s.usage?.known && s.usage.monthly ? ` · month ${pct(s.usage.monthly)}${s.usage.monthly.resetsAt ? ` (${span(s.usage.monthly.resetsAt - now)})` : ''}` : ''
+      const models = s.usage?.known ? modelBuckets(s.usage).map((b) => ` · ${b.name} ${pct(b, now)}`).join('') : ''
+      const monthly = s.usage?.known && s.usage.monthly ? ` · month ${pct(s.usage.monthly, now)}${resetTag(s.usage.monthly, now)}` : ''
       const spent = (s.modelOut ?? []).filter((m) => m.until > now).map((m) => `  ${m.name} used up here (${span(m.until - now)})`).join('')
       const usage = s.usage?.known
-        ? `5h ${pct(s.usage.session)}${s.usage.session?.resetsAt ? ` (${span(s.usage.session.resetsAt - now)})` : ''} · week ${pct(s.usage.weekly)}${s.usage.weekly?.resetsAt ? ` (${span(s.usage.weekly.resetsAt - now)})` : ''}${monthly}${models}`
+        ? `5h ${pct(s.usage.session, now)}${resetTag(s.usage.session, now)} · week ${pct(s.usage.weekly, now)}${resetTag(s.usage.weekly, now)}${monthly}${models}`
         : 'no usage yet'
       // As the panel: a window with 10 % or less left is "drained", 20 % or less "low", ahead of
       // in use; an account used up by its reading alone is not on cooldown, and is not "ready".

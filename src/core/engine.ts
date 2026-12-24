@@ -712,6 +712,10 @@ export class Rotator {
   private readonly chatLists = new Map<string, { at: number; chats: ChatInfo[]; failed?: true }>()
   private readonly orcaSetup = new Map<string | undefined, { checkedAt: number; ready: boolean }>()
   private readonly setupReads = new Map<string | undefined, Promise<boolean>>()
+  /** When a cooldown was recorded in this worker (`coolDown`), by scoped seat key, so a newer
+   *  polled reading confirming quota returned can release it early (Orca 1.4.322+ #80822) without
+   *  changing persisted `SeatHealth` keys. */
+  private readonly cooldownRecordedAt = new Map<string, number>()
   private readonly nativeChatWait = new Map<string, { seatKey: string; since: number }>()
   /** Claude terminal limits left to Orca for now (`orcaTerminalTurn`), by seen key. */
   private readonly orcaTerminalWait = new Map<string, OrcaTerminalWait>()
@@ -1231,9 +1235,9 @@ export class Rotator {
   }
 
   /** A model's own limit was hit on an account: that model is used up there until its banner's
-   *  reset time, else its bucket's, else for the default cooldown. The account is not cooled:
-   *  sessions on other models go on using it, and may be handed off to it. */
-  private async markModelOut(seat: Seat, signal: Signal, config: Config, pane: Pick<PaneInfo, 'server' | 'sessionId'>): Promise<void> {
+   *  reset time, else its bucket's, else for `fallbackMs` (or the default cooldown). The account
+   *  is not cooled: sessions on other models go on using it, and may be handed off to it. */
+  private async markModelOut(seat: Seat, signal: Signal, config: Config, pane: Pick<PaneInfo, 'server' | 'sessionId'>, fallbackMs?: number): Promise<void> {
     const model = signal.model?.toLowerCase()
     if (!model) return
     const now = this.deps.now()
@@ -1242,7 +1246,7 @@ export class Rotator {
     const realReset = signal.resetsAt ?? bucketReset
     const key = scopedKey(pane.server, seat.key)
     const before = this.state.modelOut?.[key]?.[model]
-    const until = Math.max(realReset ?? now + config.defaultCooldownMinutes * 60_000, before && before.until > now ? before.until : 0)
+    const until = Math.max(realReset ?? now + (fallbackMs ?? config.defaultCooldownMinutes * 60_000), before && before.until > now ? before.until : 0)
     const sessions = before && before.until > now && Array.isArray(before.sessionIds) ? before.sessionIds : []
     const sessionIds = pane.sessionId ? [...sessions.filter((id) => id !== pane.sessionId), pane.sessionId].slice(-PANE_MAP_CAP) : sessions
     this.state.modelOut = {
@@ -1633,15 +1637,17 @@ export class Rotator {
           this.deps.log(`direct quota: automatic linking failed: ${String((error as Error)?.message ?? error)}`)
         }
       }
-      // Snapshot prior peaks BEFORE starting direct checks so a fast direct probe refill is still
-      // detected as dropping from >= 90% to <= 20%.
-      const prevPeak = new Map<string, { session: number; weekly: number }>()
+      // Snapshot prior peaks BEFORE starting direct checks so a fast direct probe refill or plan
+      // upgrade is detected as dropping from spent (>= 90 % or ordinaryUsageAllowed === false).
+      const prevPeak = new Map<string, { session: number; weekly: number; monthly: number; blocked: boolean; asOf: number }>()
       for (const seat of parsed.seats) {
         const cached = this.usage.seats[server ? `${server}|${seat.key}` : seat.key]
         if (!cached) continue
         const s = cached.session?.usedPercent ?? 0
         const w = cached.weekly?.usedPercent ?? 0
-        if (Math.max(s, w) >= 90) prevPeak.set(seat.key, { session: s, weekly: w })
+        const mo = cached.monthly?.usedPercent ?? 0
+        const blocked = cached.ordinaryUsageAllowed === false
+        if (Math.max(s, w, mo) >= 90 || blocked) prevPeak.set(seat.key, { session: s, weekly: w, monthly: mo, blocked, asOf: cached.asOf })
       }
       if (direct && links.length) {
         // Only the gaps: an account whose reading from Orca is missing or older than its check
@@ -1688,7 +1694,8 @@ export class Rotator {
             const waited = this.nativeChatWait.delete(scopedKey(server, provider))
             const previous = current.view.seats.find((s) => s.key === prevKey)
             if (waited || (
-              (provider === 'claude' || provider === 'codex') && this.orcaSetup.get(server)?.ready &&
+              (provider === 'claude' || provider === 'codex' || await this.orcaAtLeast(ORCA_MOVES_ALL_TERMINALS, server)) &&
+              this.orcaSetup.get(server)?.ready &&
               previous && exhausted(previous, now)
             )) {
               this.noteSelectionChange(provider, now, server)
@@ -1834,29 +1841,57 @@ export class Rotator {
     return changed
   }
 
-  /** Clears an active `rate_limit` cooldown when a live reading drops from >= 90% to <= 20%
-   *  (e.g. after triggering Orca's "Use reset" refill on Claude). A 5-hour refill clears even when
-   *  weekly usage is above 20% as long as the seat is no longer exhausted. */
-  private clearCooldownOnRefill(seats: readonly Seat[], prevPeak: ReadonlyMap<string, { session: number; weekly: number }>, now: number, server?: string): boolean {
+  /** Clears an active `rate_limit` cooldown when a polled live reading confirms previously-spent
+   *  quota returned early: either a sharp refill drop from >= 90 % to <= 20 % (e.g. Orca's "Use
+   *  reset" credit on 5h while weekly stays > 20 %), or a newer polled reading after the spent
+   *  observation and cooldown start where every active window is <= 50 % (e.g. a plan upgrade
+   *  before the reset date, Orca 1.4.322+ #80822). An expired window (`resetsAt <= now`) alone
+   *  never unlocks an active cooldown (Orca 1.4.320 #77788). Model-specific caps (`modelOut`, e.g.
+   *  Claude Opus/Sonnet/Fable) are never cleared here (#80203). */
+  private clearCooldownOnRefill(seats: readonly Seat[], prevPeak: ReadonlyMap<string, { session: number; weekly: number; monthly: number; blocked: boolean; asOf: number }>, now: number, server?: string): boolean {
     let changed = false
+    const livePct = (w: { usedPercent: number; resetsAt?: number | null; reset?: boolean } | undefined): number | undefined => {
+      if (!w || w.reset) return undefined
+      if (typeof w.resetsAt === 'number' && w.resetsAt <= now) return undefined
+      return w.usedPercent
+    }
     for (const seat of seats) {
       const prev = prevPeak.get(seat.key)
       if (!prev) continue
       const u = seat.usage
       if (!u.known || u.source !== 'live' || u.origin === 'pane' || exhausted(seat, now)) continue
-      const sNow = u.session?.usedPercent ?? 0
-      const wNow = u.weekly?.usedPercent ?? 0
-      const sessionRefilled = prev.session >= 90 && sNow <= 20
-      const weeklyRefilled = prev.weekly >= 90 && wNow <= 20
-      if (!sessionRefilled && !weeklyRefilled) continue
-      if (prev.session >= 90 && sNow > 20) continue
-      if (prev.weekly >= 90 && wNow > 20) continue
       const key = scopedKey(server, seat.key)
       const h = this.state.health[key]
       if (!h?.cooldownUntil || h.cooldownUntil <= now) continue
       if (h.reason && !h.reason.startsWith('rate_limit')) continue
+      const sLive = livePct(u.session)
+      const wLive = livePct(u.weekly)
+      const moLive = livePct(u.monthly)
+      const sharpRefill =
+        ((prev.session >= 90 && sLive !== undefined && sLive <= 20) ||
+          (prev.weekly >= 90 && wLive !== undefined && wLive <= 20) ||
+          (prev.monthly >= 90 && moLive !== undefined && moLive <= 20)) &&
+        !(prev.session >= 90 && (sLive === undefined || sLive > 20)) &&
+        !(prev.weekly >= 90 && (wLive === undefined || wLive > 20)) &&
+        !(prev.monthly >= 90 && (moLive === undefined || moLive > 20))
+      const readingAt = u.updatedAt ?? u.asOf ?? 0
+      const recordedAt = this.cooldownRecordedAt.get(key) ?? 0
+      const hasCurrentWindow = sLive !== undefined || wLive !== undefined || moLive !== undefined
+      const spentConfirmedLow =
+        (!prev.session || prev.session < 90 || (sLive !== undefined && sLive <= 50)) &&
+        (!prev.weekly || prev.weekly < 90 || (wLive !== undefined && wLive <= 50)) &&
+        (!prev.monthly || prev.monthly < 90 || (moLive !== undefined && moLive <= 50))
+      const upgradedRefill =
+        hasCurrentWindow &&
+        spentConfirmedLow &&
+        readingAt > Math.max(prev.asOf, recordedAt) &&
+        (sLive ?? 0) <= 50 &&
+        (wLive ?? 0) <= 50 &&
+        (moLive ?? 0) <= 50
+      if (!sharpRefill && !upgradedRefill) continue
       delete h.cooldownUntil
       delete h.reason
+      this.cooldownRecordedAt.delete(key)
       h.freedAt = now
       if (Object.keys(h).length === 0) delete this.state.health[key]
       changed = true
@@ -2006,7 +2041,7 @@ export class Rotator {
     const check = read.call(this.deps.cli, server).catch(() => false).then((ready) => {
       this.orcaSetup.set(server, { checkedAt: this.deps.now(), ready })
       if (cached?.ready && !ready) {
-        for (const provider of ['claude', 'codex']) this.nativeChatWait.delete(scopedKey(server, provider))
+        for (const provider of PROVIDERS) this.nativeChatWait.delete(scopedKey(server, provider))
       }
       if (cached?.ready !== ready && server === this.server) this.publishNow()
       return ready
@@ -2957,7 +2992,7 @@ export class Rotator {
     this.remember(w.key, w.signal.fingerprint, w.signal.occurrences, w.signal.line)
     this.unplaced.delete(w.terminalId)
     if (from) {
-      if (reason === 'model_cap') await this.markModelOut(from, w.signal, config, { server: w.server, ...(w.sessionId ? { sessionId: w.sessionId } : {}) })
+      if (reason === 'model_cap') await this.markModelOut(from, w.signal, config, { server: w.server, ...(w.sessionId ? { sessionId: w.sessionId } : {}) }, ORCA_DEFAULT_COOLDOWN_MS)
       else await this.coolDown(from, w.signal, config, reason, w.server, ORCA_DEFAULT_COOLDOWN_MS)
     }
     if (to) {
@@ -3129,6 +3164,7 @@ export class Rotator {
       const again = cooled(prev, now, Math.max(prev!.cooldownUntil!, realReset ?? 0), text)
       if (prev!.resetKnown || realReset !== undefined) again.resetKnown = true
       this.state.health[stored] = again
+      this.cooldownRecordedAt.set(stored, now)
       await this.save()
       return
     }
@@ -3142,6 +3178,7 @@ export class Rotator {
     }
     if (realReset !== undefined || (stillCooling && prev?.resetKnown)) next.resetKnown = true
     this.state.health[stored] = next
+    this.cooldownRecordedAt.set(stored, now)
     await this.save()
   }
 
@@ -5735,7 +5772,10 @@ export class Rotator {
     // While Orca is moving a terminal at its limit, a change of the selection by OAH would stop it
     // (Orca switches only away from the account the terminal ran on).
     if (this.orcaWaitOn(provider, server, now)) return null
-    if (selected && assessment?.over && outChats && (provider === 'claude' || provider === 'codex') && this.orcaSetup.get(server)?.ready) {
+    const orcaHandlesChat =
+      this.orcaSetup.get(server)?.ready &&
+      (provider === 'claude' || provider === 'codex' || (await this.orcaAtLeast(ORCA_MOVES_ALL_TERMINALS, server)))
+    if (selected && assessment?.over && outChats && orcaHandlesChat) {
       const prior = this.nativeChatWait.get(waitKey)
       const since = prior?.seatKey === selected.key && prior.since <= now ? prior.since : now
       this.nativeChatWait.set(waitKey, { seatKey: selected.key, since })
@@ -6305,9 +6345,10 @@ export class Rotator {
       ? `${PROVIDER_NAME[provider]}: new sessions start on ${seat.label}`
       : await this.selectSeatOn(server, seat.key, chosen)
     const pane = await this.currentPane(provider)
-    // Orca 1.4.320+ (#74405): selecting the host account can immediately restart and continue a
-    // usage-limited local terminal onto the chosen account before OAH hands it off.
-    if (!alreadySelected && ahead && !ahead.sshHost && ahead.server === server && aheadSeat && aheadSeat !== seat.key && (!pane || pane.state !== 'waiting' && pane.state !== 'done')) {
+    // Orca 1.4.320+ (#74405, #77771, #80330): selecting the host account can immediately restart
+    // and continue (or restart in place) a usage-limited local terminal onto the chosen account
+    // before OAH hands it off — whether the restarted pane is mid-turn or already idle again.
+    if (!alreadySelected && ahead && !ahead.sshHost && ahead.server === server && aheadSeat && aheadSeat !== seat.key) {
       const movedByOrca = await this.orcaPaneMovedFrom(
         { provider, server, terminalId: ahead.terminalId, workspaceId: ahead.workspaceId, sessionId: ahead.sessionId },
         aheadSeat
@@ -6716,9 +6757,11 @@ export class Rotator {
   /** The panel's *Clear*: `seatKey` is an account of `targetServer` (or the project in focus). */
   async clearCooldown(target: SeatTarget): Promise<void> {
     const server = target.server !== undefined ? (target.server || undefined) : await this.currentServer()
-    delete this.state.health[scopedKey(server, target.seatKey)]
+    const key = scopedKey(server, target.seatKey)
+    delete this.state.health[key]
+    this.cooldownRecordedAt.delete(key)
     // A model's own limit noted on it too: the account counts as free again, for every model.
-    if (this.state.modelOut) delete this.state.modelOut[scopedKey(server, target.seatKey)]
+    if (this.state.modelOut) delete this.state.modelOut[key]
     await this.save()
     this.publishNow()
   }

@@ -292,3 +292,27 @@ test('Orca 1.4.320 compatibility: parseCodexUsage distinguishes short weeks from
   assert.equal(aliased.model?.name, 'fable')
   assert.equal(aliased.model?.usedPercent, 64)
 })
+
+test('Orca 1.4.315+ (#72685): directQuotaUnavailable skips profiles marked needsSignIn, mismatchedLogin, or runsOnSystemDefault', () => {
+  const root = mkdtempSync(join(tmpdir(), 'oah-quota-mismatch-'))
+  try {
+    mkdirSync(join(root, 'h1'), { recursive: true })
+    mkdirSync(join(root, 'h2'), { recursive: true })
+    mkdirSync(join(root, 'h3'), { recursive: true })
+    const seat = (id: string): Seat => ({ key: `claude:${id}`, provider: 'claude', accountId: id, label: id, active: false, usage: { known: false } })
+    const accounts = {
+      claude: {
+        accounts: [
+          { id: 'c1', email: 'a@example.com', organizationUuid: 'org-1', managedAuthRuntime: 'host', home: join(root, 'h1'), needsSignIn: true },
+          { id: 'c2', email: 'b@example.com', organizationUuid: 'org-1', managedAuthRuntime: 'host', home: join(root, 'h2'), mismatchedLogin: { email: 'wrong@example.com', organizationUuid: 'org-2', organizationName: 'Other' } },
+          { id: 'c3', email: 'c@example.com', organizationUuid: 'org-1', managedAuthRuntime: 'host', home: join(root, 'h3'), runsOnSystemDefault: true }
+        ]
+      }
+    }
+    assert.equal(directQuotaUnavailable(accounts, seat('c1')), 'needs sign-in in Orca')
+    assert.equal(directQuotaUnavailable(accounts, seat('c2')), 'needs sign-in in Orca')
+    assert.equal(directQuotaUnavailable(accounts, seat('c3')), 'uses System default login')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

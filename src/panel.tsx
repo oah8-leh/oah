@@ -575,10 +575,12 @@ function SplitRow({ children, actions, min = SENTENCE_MIN }: { children: OrcaNod
 /** One usage window on one line: its name, the bar, then headroom and reset. The bar is drawn
  *  as Orca's account switcher draws it: a thin rounded track, filled with what is left, green
  *  while healthy, yellow from 80 % used and red from 90 % used. */
-function UsageBar({ name, window }: { name: string; window: Window | undefined }) {
-  const left = percentLeft(window?.usedPercent)
+function UsageBar({ name, window, now }: { name: string; window: Window | undefined; now?: number }) {
+  const expired = !!window && (window.reset === true || (now !== undefined && typeof window.resetsAt === 'number' && window.resetsAt <= now))
+  const left = expired ? 100 : percentLeft(window?.usedPercent)
   const tone = headroomTone(left)
   const reading = left === undefined ? '–' : `${left}% left`
+  const resetsAt = !expired && typeof window?.resetsAt === 'number' ? window.resetsAt : null
   // Orca paints the fill solid. Components only tint a background but paint a border solid, so
   // the fill is two 2 px strips that are all border: one solid 4 px bar in the tone.
   const fill: Tone = tone === 'neutral' ? 'success' : tone
@@ -603,9 +605,9 @@ function UsageBar({ name, window }: { name: string; window: Window | undefined }
         <Text size="xs" tone={tone} muted={tone === 'neutral'}>
           {reading}
         </Text>
-        {window?.resetsAt ? (
+        {resetsAt ? (
           <Text size="xs" muted>
-            · <RelativeTime at={window.resetsAt} format="duration" muted />
+            · <RelativeTime at={resetsAt} format="duration" muted />
           </Text>
         ) : null}
       </Box>
@@ -738,12 +740,12 @@ function SeatCard({ seat, now, switchable, elsewhere }: { seat: SeatRow; now: nu
       </Box>
       {seat.usage.known ? (
         <Stack gap="xs">
-          <UsageBar name="5h" window={seat.usage.session} />
-          <UsageBar name="Week" window={seat.usage.weekly} />
-          {seat.usage.monthly ? <UsageBar name="Month" window={seat.usage.monthly} /> : null}
+          <UsageBar name="5h" window={seat.usage.session} now={now} />
+          <UsageBar name="Week" window={seat.usage.weekly} now={now} />
+          {seat.usage.monthly ? <UsageBar name="Month" window={seat.usage.monthly} now={now} /> : null}
           {/* Each model's own weekly window: one model used up is not the account used up. */}
           {modelBuckets(seat.usage).map((bucket) => (
-            <UsageBar key={bucket.name} name={capital(bucket.name)} window={bucket} />
+            <UsageBar key={bucket.name} name={capital(bucket.name)} window={bucket} now={now} />
           ))}
           {/* The pace of use, when the last readings show one; half an hour or less takes a colour. */}
           {seat.runwayMs !== undefined ? (

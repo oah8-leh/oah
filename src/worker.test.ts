@@ -11326,3 +11326,135 @@ test('Orca 1.4.320 compatibility: wake settles a waiting terminal already moved 
     await worker.deactivate()
   }
 })
+
+test('Orca 1.4.304+ compatibility: Antigravity chat limit gives Orca a 30 s grace window before OAH switches', async () => {
+  let orcaSwitched = false
+  const w = calm({ session: 15, weekly: 40 }, {
+    panes: [],
+    tails: {},
+    state: {},
+    orcaVersion: '1.4.321',
+    chats: [{ sessionId: 'chat-a', agent: 'antigravity', state: 'done', updatedAt: 1_000_000 }],
+    accounts: (list) => ({
+      ...list,
+      antigravity: antigravityAccounts(orcaSwitched ? 'agy-2' : 'agy-1').antigravity,
+      rateLimits: {
+        ...list.rateLimits,
+        antigravity: orcaSwitched
+          ? { status: 'ok', session: { usedPercent: 5, resetsAt: 2_000_000 }, usageMetadata: { account: { id: 'agy-2' } } }
+          : { status: 'ok', session: { usedPercent: 100, resetsAt: 2_000_000 }, usageMetadata: { account: { id: 'agy-1' } } }
+      }
+    }),
+    orcaSwitchesChatsAtLimit: async () => true
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.tick()
+    assert.deepEqual(selects(w), [], 'waits for Orca 1.4.304+ native Antigravity chat switch')
+    orcaSwitched = true
+    w.advance(10_000)
+    await w.rotator.accounts(true)
+    await w.rotator.tick()
+    assert.deepEqual(selects(w), [])
+    assert.equal(stored(w).lastAutoSwitchAt?.antigravity, 1_010_000)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Orca 1.4.322+ (#80822 & #80203): plan-upgrade reading <= 50 % clears rate_limit cooldown; Orca model_cap move holds 5 h without reset and ignores general weekly', async () => {
+  let c1Usage = { session: 20, weekly: 100, resetsAt: 1_000_000 + 5 * 86_400_000, updatedAt: 1_000_000 }
+  const c1Reading = () => ({
+    provider: 'claude',
+    status: 'ok',
+    session: { usedPercent: c1Usage.session, resetsAt: 1_000_000 + 3_600_000 },
+    weekly: { usedPercent: c1Usage.weekly, resetsAt: c1Usage.resetsAt },
+    updatedAt: c1Usage.updatedAt,
+    usageMetadata: { readingAccount: { accountId: 'c1' } }
+  })
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: ["  ⎿  You've hit your weekly limit · resets Thu 6pm"] },
+    accounts: (list) => ({
+      ...list,
+      rateLimits: {
+        ...list.rateLimits,
+        claude: list.claude.activeAccountId === 'c1' ? c1Reading() : list.rateLimits.claude,
+        inactiveClaudeAccounts: list.claude.activeAccountId === 'c1' ? [] : [{ accountId: 'c1', rateLimits: c1Reading() }]
+      }
+    })
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.ok((stored(w).health['claude:c1']?.cooldownUntil ?? 0) > 1_000_000)
+
+    // Plan upgrade: weekly drops from 100 % to 35 % before the reset date with a newer reading.
+    w.advance(60_000)
+    c1Usage = { session: 10, weekly: 35, resetsAt: 1_000_000 + 5 * 86_400_000, updatedAt: 1_060_000 }
+    await w.rotator.accounts(true)
+    assert.equal(stored(w).health['claude:c1']?.cooldownUntil, undefined)
+  } finally {
+    await worker.deactivate()
+  }
+
+  // Orca moves a Claude terminal at an Opus weekly limit without a reset time: OAH holds Opus
+  // for Orca's 5 h fallback (#80203) and does not clear it on a general weekly reading.
+  const seats: Record<string, string> = { t1: 'claude:c1' }
+  const w2 = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: ["  ⎿  You've hit your Opus limit"] },
+    orcaVersion: '1.4.321',
+    orcaPaneSeats: () => ({ ...seats }),
+    orcaSwitchesChatsAtLimit: async () => true,
+    claudeUsage: { session: 10, weekly: 20 }
+  })
+  const worker2 = await w2.mount()
+  try {
+    // First look on an account with room defers once to confirm; second look confirms and leaves to Orca.
+    await worker2.emit('agent.status.changed', statusEvent('t1'))
+    w2.advance(5_000)
+    await w2.rotator.tick()
+    seats.t1 = 'claude:c2'
+    w2.advance(5_000)
+    await w2.rotator.tick()
+    const opusOut = stored(w2).modelOut?.['claude:c1']?.opus
+    assert.ok(opusOut, 'Opus modelOut recorded')
+    assert.equal(opusOut!.until, 1_010_000 + 5 * 3_600_000, 'uses Orca 5 h fallback cooldown')
+    // General weekly reading with room does not clear Opus modelOut (#80203).
+    w2.advance(60_000)
+    await w2.rotator.accounts(true)
+    assert.ok(stored(w2).modelOut?.['claude:c1']?.opus, 'general weekly reading leaves Opus hold intact')
+  } finally {
+    await worker2.deactivate()
+  }
+})
+
+test('Orca 1.4.320+ (#74405 / #80330): manual forceTo settles as moved by Orca even when Orca restarted the pane back to idle', async () => {
+  const seats: Record<string, string> = { t1: 'claude:c1' }
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: ['⏺ Ready.', '❯'] },
+    activeTerminals: ['t1'],
+    focusedTerminals: ['t1'],
+    orcaVersion: '1.4.321',
+    orcaPaneSeats: () => ({ ...seats }),
+    orcaSwitchesChatsAtLimit: async () => true,
+    onSelect: (provider, accountId) => {
+      // Simulate Orca restarting t1 in place onto the newly selected account and settling idle.
+      seats.t1 = `${provider}:${accountId}`
+    }
+  })
+  const worker = await w.mount()
+  try {
+    const res = await w.rotator.forceTo({ seatKey: 'claude:c2' })
+    assert.equal(res.switched, true)
+    assert.match(res.message, /Orca moved this session/)
+    assert.equal(w.host.callsOf('terminal.close').length, 0)
+    assert.equal(w.host.callsOf('agent.resume').length, 0)
+    assert.equal(movedByOrca(w).length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})

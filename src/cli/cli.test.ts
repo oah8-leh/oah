@@ -208,19 +208,21 @@ test('legacy hold commands direct users to Orca Pause', async () => {
 })
 
 test('status: an account used up by its reading alone reads "drained", not "ready"', () => {
-  const seat = (id: string, session: number, weekly: number) => ({
+  const seat = (id: string, session: number, weekly: number, sessionResetsAt?: number | null) => ({
     key: `claude:${id}`,
     provider: 'claude',
     accountId: id,
     label: id,
     active: false,
-    usage: { known: true, session: { usedPercent: session }, weekly: { usedPercent: weekly } }
+    usage: { known: true, session: { usedPercent: session, ...(sessionResetsAt !== undefined ? { resetsAt: sessionResetsAt } : {}) }, weekly: { usedPercent: weekly } }
   })
-  const snap = { seats: [seat('full', 10, 100), seat('nearly', 85, 20), seat('roomy', 10, 20)], waiting: [] } as unknown as Parameters<typeof formatStatus>[0]
-  const out = formatStatus(snap, '0.0.0', 0)
+  const now = 10_000_000
+  const snap = { seats: [seat('full', 10, 100), seat('nearly', 85, 20), seat('roomy', 10, 20), seat('resetwin', 100, 10, now - 60_000)], waiting: [] } as unknown as Parameters<typeof formatStatus>[0]
+  const out = formatStatus(snap, '0.0.0', now)
   assert.match(out, /full {2}drained/)
   assert.match(out, /nearly {2}low/)
   assert.match(out, /roomy {2}ready/)
+  assert.match(out, /resetwin {2}ready {2}5h 100% left · week 90% left/)
 })
 
 test('CLI flag validation: rejects unknown flags, missing values, invalid --limit, and missing import files', async () => {

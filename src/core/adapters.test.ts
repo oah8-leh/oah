@@ -338,3 +338,24 @@ test('wrapped multi-clause error banners still classify as rate_limit and parseR
   assert.equal(new Date(feb29!).getMonth(), 1)
   assert.equal(new Date(feb29!).getDate(), 29)
 })
+
+test('parseReset handles explicit-year Codex and Claude reset formats across year boundaries', () => {
+  const dec25 = new Date(2026, 11, 25, 2, 30, 0).getTime()
+  const codexNext = parseReset("You've hit your usage limit. Try again at Jan 2nd, 2027 3:05 PM.", dec25)
+  assert.ok(codexNext && codexNext > dec25)
+  assert.equal(new Date(codexNext!).getFullYear(), 2027)
+  assert.equal(new Date(codexNext!).getMonth(), 0)
+  assert.equal(new Date(codexNext!).getDate(), 2)
+  assert.equal(new Date(codexNext!).getHours(), 15)
+  assert.equal(new Date(codexNext!).getMinutes(), 5)
+
+  const claudeNext = parseReset('You’ve hit your weekly limit · resets Nov 20, 2027, 3pm (America/New_York)', dec25)
+  assert.ok(claudeNext && claudeNext > dec25)
+  assert.equal(new Date(claudeNext!).getFullYear(), 2027)
+  assert.equal(new Date(claudeNext!).getMonth(), 10)
+  assert.equal(new Date(claudeNext!).getDate(), 20)
+  assert.equal(new Date(claudeNext!).getHours(), 15)
+
+  // Explicit past year is a stale banner, never pushed into the future.
+  assert.equal(parseReset('Try again at Jan 2nd, 2025 3:05 PM.', dec25), undefined)
+})

@@ -315,20 +315,23 @@ export function parseReset(text: string, now: number): number | undefined {
     if (total > 0) return now + total
   }
 
-  // "resets Dec 3 at 4pm" / "resets Nov 25, 9:30 AM": calendar month + day + clock time.
+  // "resets Dec 3 at 4pm" / "resets Nov 25, 9:30 AM" / "try again at Jan 2nd, 2027 3:05 PM." /
+  // "resets Nov 20, 2027, 3pm": calendar month + day + optional year + clock time.
   const monthDay = text.match(
-    /(?:resets?(?:\s+on)?|try again(?:\s+on)?|available again(?:\s+on)?)\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,|\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i
+    /(?:resets?(?:\s+(?:on|at))?|try again(?:\s+(?:on|at))?|available again(?:\s+(?:on|at))?)\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?(?:\s*,|\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i
   )
   if (monthDay) {
     const monthIdx = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(monthDay[1]!.toLowerCase())
     const dayNum = Number(monthDay[2])
-    const hm = parseClock(monthDay[3]!, monthDay[4], monthDay[5])
+    const explicitYear = monthDay[3] ? Number(monthDay[3]) : undefined
+    const hm = parseClock(monthDay[4]!, monthDay[5], monthDay[6])
     if (hm && monthIdx >= 0 && dayNum >= 1 && dayNum <= 31) {
       const at = new Date(now)
       at.setHours(hm.hour, hm.minute, 0, 0)
-      const year = at.getFullYear()
+      const year = explicitYear ?? at.getFullYear()
       at.setFullYear(year, monthIdx, dayNum)
       if (at.getTime() <= now) {
+        if (explicitYear !== undefined) return undefined
         // A date already past is a banner read after its reset (a stale screen): it says nothing
         // about the future. Only one far behind is next year's ("resets Jan 2" read in December).
         if (now - at.getTime() < 180 * 24 * 3_600_000) return undefined
