@@ -487,8 +487,8 @@ export function orcaSeatOrder(settings: Record<string, any> | null | undefined, 
     if (Array.isArray(ids)) result[provider] = ids.filter((id: unknown): id is string => typeof id === 'string' && !!id.trim()).map((id: string) => `${provider}:${id.trim()}`)
   }
   // Orca keeps Antigravity's order in its account service rather than global settings.
-  const agyRows = accounts?.antigravity?.accounts
-  if (Array.isArray(agyRows)) result.antigravity = agyRows.filter((row: any) => typeof row?.id === 'string').map((row: any) => `antigravity:${row.id}`)
+  const agyKeys = agySeatKeys(accounts?.antigravity?.accounts)
+  if (agyKeys) result.antigravity = agyKeys
   return result
 }
 
@@ -518,18 +518,24 @@ async function runtimeCall(cli: string, server: string | undefined, method: stri
   return response?.result
 }
 
+function agySeatKeys(rows: unknown): string[] | undefined {
+  if (!Array.isArray(rows)) return undefined
+  return rows.filter((row: any) => typeof row?.id === 'string').map((row: any) => `antigravity:${row.id}`)
+}
+
 export function nodeCli(getPath: () => Promise<string>): Cli {
   const pausedByServer = new Map<string, string[]>()
   const codexSharesByServer = new Map<string, boolean>()
   const orderByServer = new Map<string, { at: number; order: Partial<Record<Provider, string[]>> }>()
   const agyOrderByServer = new Map<string, string[]>()
   const noteAgyOrder = (cacheKey: string, accounts: Record<string, any> | null | undefined) => {
-    const agyRows = accounts?.antigravity?.accounts
-    if (Array.isArray(agyRows)) {
-      agyOrderByServer.set(
-        cacheKey,
-        agyRows.filter((row: any) => typeof row?.id === 'string').map((row: any) => `antigravity:${row.id}`)
-      )
+    const keys = agySeatKeys(accounts?.antigravity?.accounts)
+    if (keys) agyOrderByServer.set(cacheKey, keys)
+  }
+  const cacheOrcaSettings = (cacheKey: string, server: string | undefined, settings: unknown) => {
+    if (settings && typeof settings === 'object') {
+      pausedByServer.set(cacheKey, orcaPausedSeatKeys(settings as Record<string, any>, server))
+      codexSharesByServer.set(cacheKey, (settings as Record<string, any>).codexShareHistoryAcrossAccounts !== false)
     }
   }
   return {
@@ -542,19 +548,9 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
     },
     async orcaSwitchesChatsAtLimit(server) {
       const cli = resolveOrcaCli(await getPath())
-      let result: any
-      if (server) {
-        const response = await openRuntimeClient(cli, server, 5_000).call('settings.get')
-        if (response?.ok === false) throw new Error(response.error?.message ?? 'settings.get failed')
-        result = response?.result
-      } else {
-        result = await localRuntimeRequest(cli, 'settings.get')
-      }
+      const result = await runtimeCall(cli, server, 'settings.get')
       const settings = result?.settings
-      if (settings && typeof settings === 'object') {
-        pausedByServer.set(server ?? 'local', orcaPausedSeatKeys(settings, server))
-        codexSharesByServer.set(server ?? 'local', settings.codexShareHistoryAcrossAccounts !== false)
-      }
+      cacheOrcaSettings(server ?? 'local', server, settings)
       return orcaAutoSwitchEnabled(settings)
     },
     async orcaAccountOrder(server) {
@@ -562,24 +558,14 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
       const cached = orderByServer.get(cacheKey)
       if (cached && Date.now() - cached.at < 10_000) return cached.order
       const cli = resolveOrcaCli(await getPath())
-      let result: any
-      if (server) {
-        const response = await openRuntimeClient(cli, server, 5_000).call('settings.get')
-        if (response?.ok === false) throw new Error(response.error?.message ?? 'settings.get failed')
-        result = response?.result
-      } else {
-        result = await localRuntimeRequest(cli, 'settings.get')
-      }
+      const result = await runtimeCall(cli, server, 'settings.get')
       const settings = result?.settings
-      if (settings && typeof settings === 'object') {
-        pausedByServer.set(cacheKey, orcaPausedSeatKeys(settings, server))
-        codexSharesByServer.set(cacheKey, settings.codexShareHistoryAcrossAccounts !== false)
-      }
+      cacheOrcaSettings(cacheKey, server, settings)
       let agyOrder = agyOrderByServer.get(cacheKey)
       if (!agyOrder) {
         const listed = await runtimeCall(cli, server, 'accounts.antigravityList', { runtime: 'host' }).catch(() => null)
-        if (Array.isArray(listed?.accounts)) {
-          const ids = listed.accounts.filter((row: any) => typeof row?.id === 'string').map((row: any) => `antigravity:${row.id}`)
+        const ids = agySeatKeys(listed?.accounts)
+        if (ids) {
           agyOrder = ids
           agyOrderByServer.set(cacheKey, ids)
         }

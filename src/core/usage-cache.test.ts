@@ -400,8 +400,7 @@ test('Orca 1.4.315–1.4.322 account parsing: antigravityAccounts, inactiveAntig
   assert.deepEqual(aged.weekly, { usedPercent: 0, resetsAt: null, reset: true })
 })
 
-test('F-02 / F-08 / F-15: inactive system-default usage, active system-default readingId, multi-org dedup, and past-reset live windows', () => {
-  // F-02: inactive codex-system-default and active claude-system-default readings.
+test('inactive system-default usage, active system-default readingAccount, and multi-org deduplication', () => {
   const raw = accountList({ claudeActive: null, codexActive: 'x1' })
   raw.claude.systemDefaultEmail = 'shared@example.test'
   raw.claude.systemDefaultOrganizationUuid = 'org-sys'
@@ -440,14 +439,52 @@ test('F-02 / F-08 / F-15: inactive system-default usage, active system-default r
   assert.ok(codexSys)
   assert.equal(codexSys!.usage.reason, 'stale-token', 'reads inactiveCodexAccounts[codex-system-default]')
 
-  // Same email + SAME organizationUuid deduplicates into the managed seat.
+  // Same email + SAME organizationUuid deduplicates into the managed seat and still accepts
+  // `claude-system-default` as the active readingAccount when activeAccountId is null.
   raw.claude.accounts[0].organizationUuid = 'org-sys'
   const deduped = parseAccounts(raw)
   assert.equal(deduped.seats.find((s) => s.key === 'claude:system'), undefined)
-  assert.ok(deduped.seats.find((s) => s.key === 'claude:c1')?.liveKeys?.includes('system'))
+  const twin = deduped.seats.find((s) => s.key === 'claude:c1')
+  assert.ok(twin?.liveKeys?.includes('system'))
+  assert.equal(twin?.active, true)
+  assert.equal(twin?.usage.known, true, 'deduplicated active twin seat accepts claude-system-default readingAccount')
+  assert.equal(twin?.usage.session?.usedPercent, 22)
+})
 
-  // F-08: live reading where session.resetsAt <= now even when updatedAt >= resetsAt projects
-  // session to 0 % reset while preserving live weekly reading.
+test('antigravity parses gemini-5h/gemini-weekly bucket fallbacks and guards antigravity:system against stale readingAccount', () => {
+  const raw = accountList({ claudeActive: 'c1', codexActive: 'x1' })
+  raw.antigravity = {
+    selectedAccountId: null,
+    accounts: [{ id: 'ag1', email: 'other@example.test' }],
+    currentAccount: { email: 'host@example.test', authMethod: 'google-oauth' }
+  }
+  raw.rateLimits.antigravity = {
+    provider: 'antigravity',
+    status: 'ok',
+    buckets: [
+      { id: 'gemini-5h', usedPercent: 30, resetsAt: T0 + 2 * HOUR },
+      { id: 'gemini-weekly', usedPercent: 45, resetsAt: T0 + 3 * 24 * HOUR },
+      { id: '3p-5h', usedPercent: 95, resetsAt: T0 + HOUR }
+    ],
+    usageMetadata: { readingAccount: { accountId: 'antigravity-system-default' } }
+  }
+  const view = parseAccounts(raw)
+  const agSys = view.seats.find((s) => s.key === 'antigravity:system')
+  assert.ok(agSys)
+  assert.equal(agSys!.usage.known, true)
+  assert.equal(agSys!.usage.session?.usedPercent, 30)
+  assert.equal(agSys!.usage.weekly?.usedPercent, 45)
+  assert.equal(agSys!.usage.model?.usedPercent, 95)
+
+  // Stale reading belonging to a different managed account is rejected on antigravity:system.
+  raw.rateLimits.antigravity.usageMetadata = { readingAccount: { accountId: 'ag1' } }
+  const staleView = parseAccounts(raw)
+  const staleSys = staleView.seats.find((s) => s.key === 'antigravity:system')
+  assert.equal(staleSys?.usage.known, false)
+  assert.equal(staleSys?.usage.reason, 'fetching')
+})
+
+test('fresh live reading with already-past session reset projects to 0 % reset even when reset is over 5h old', () => {
   const seatWithPastSession = {
     key: 'claude:c1',
     provider: 'claude' as const,
@@ -458,7 +495,7 @@ test('F-02 / F-08 / F-15: inactive system-default usage, active system-default r
       known: true,
       source: 'live' as const,
       updatedAt: T0,
-      session: { usedPercent: 100, resetsAt: T0 - 60_000 },
+      session: { usedPercent: 100, resetsAt: T0 - 8 * HOUR },
       weekly: { usedPercent: 35, resetsAt: T0 + 24 * HOUR }
     }
   }

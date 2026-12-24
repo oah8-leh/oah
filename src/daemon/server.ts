@@ -24,7 +24,7 @@ import {
   type OpenCodeHistoryEvent
 } from '../core/opencode-recovery.ts'
 import { liveFileName } from '../core/live-usage.ts'
-import { findClaudeSession, parseSessionFile, readClaudeLoginInfo, resumeCommand, sessionFileName, shareTranscript, TERMINAL_HANDLE, within } from '../core/session-lookup.ts'
+import { findClaudeSession, parseSessionFile, readClaudeLogin, resumeCommand, sessionFileName, shareTranscript, TERMINAL_HANDLE, within } from '../core/session-lookup.ts'
 import { nodePaneJobs } from '../core/pane-jobs.ts'
 import { homedir } from 'node:os'
 import { ConsoleStatusLine, nodeFiles, type Files } from '../core/statusline-files.ts'
@@ -214,7 +214,7 @@ export class OahDaemon {
             added: this.store.autoLinkQuota(seats.filter((seat) => !directQuotaUnavailable(accounts, seat)).map((seat) => seat.key))
           }),
       readLive: async (liveKey) => this.store.readLive(liveFileName(liveKey)),
-      readClaudeLogin: opts.cli ? undefined : (terminalId) => readClaudeLoginInfo(terminalId, (path) => files.read(path)),
+      readClaudeLogin: opts.cli ? undefined : (terminalId) => readClaudeLogin(terminalId, (path) => files.read(path)),
       sessionModel: async (terminalId) => {
         if (!TERMINAL_HANDLE.test(terminalId)) return null
         const file = parseSessionFile(this.store.readLive(sessionFileName(terminalId)))

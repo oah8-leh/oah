@@ -13,7 +13,7 @@ function win(value: unknown): UsageWindow | undefined {
   return { usedPercent: v.usedPercent, resetsAt: typeof v.resetsAt === 'number' ? v.resetsAt : null }
 }
 
-function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsage {
+function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string | readonly string[]): SeatUsage {
   if (!rl || typeof rl !== 'object') return { known: false, source: 'unknown', reason: 'not-reported' }
   const r = rl as Json
   const readingId =
@@ -24,14 +24,44 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsa
         : undefined
   const readingMatches = (expected: string, reading: string): boolean =>
     reading === expected ||
-    (expected === 'system' && (reading === 'claude-system-default' || reading === 'codex-system-default'))
-  if (expectedAccountId && readingId && !readingMatches(expectedAccountId, readingId)) {
+    (expected === 'system' &&
+      (reading === 'claude-system-default' || reading === 'codex-system-default' || reading === 'antigravity-system-default'))
+  const expectedIds = typeof expectedAccountId === 'string' ? [expectedAccountId] : expectedAccountId
+  if (expectedIds?.length && readingId && !expectedIds.some((id) => readingMatches(id, readingId))) {
     // Orca's active slot still carries the previous account's numbers right after a switch.
     return { known: false, source: 'unknown', reason: 'fetching' }
   }
-  const session = win(r.session)
-  const weekly = win(r.weekly)
+  let session = win(r.session)
+  let weekly = win(r.weekly)
   const monthly = win(r.monthly)
+  // Model buckets: Claude reports e.g. `fableWeekly`, `opusWeekly`. Every one is kept, since a
+  // session is judged by its own model's; `model` is the fullest, for the places that show one.
+  const buckets: ModelWindow[] = []
+  for (const [k, v] of Object.entries(r)) {
+    const m = k.match(/^([a-z]+)Weekly$/)
+    const w = m ? win(v) : undefined
+    if (m && w) buckets.push({ ...w, name: m[1]! })
+  }
+  // Antigravity: Orca reports pool windows in `r.buckets` (`gemini-5h`, `gemini-weekly`, `3p-5h`,
+  // `3p-weekly`). Fall back to `gemini-5h` / `gemini-weekly` when top-level `session` / `weekly`
+  // are absent, and keep the fuller 3P bucket as a model window (matching probes.ts) so a full
+  // Claude/GPT pool stays visible without marking the Gemini account itself exhausted.
+  if ((r.provider === 'antigravity' || r.provider === undefined) && Array.isArray(r.buckets)) {
+    const byId = new Map<string, UsageWindow>()
+    for (const b of r.buckets) {
+      if (!b || typeof b !== 'object' || typeof b.id !== 'string') continue
+      const w = win(b)
+      if (w) byId.set(b.id, w)
+    }
+    if (!session) session = byId.get('gemini-5h')
+    if (!weekly) weekly = byId.get('gemini-weekly')
+    const paid5h = byId.get('3p-5h')
+    const paidWeekly = byId.get('3p-weekly')
+    const fullerPaid = paidWeekly && paid5h ? (paid5h.usedPercent > paidWeekly.usedPercent ? paid5h : paidWeekly) : (paidWeekly ?? paid5h)
+    if (fullerPaid && (!weekly || fullerPaid.usedPercent !== weekly.usedPercent || fullerPaid.resetsAt !== weekly.resetsAt)) {
+      buckets.push({ ...fullerPaid, name: fullerPaid === paid5h ? 'Claude and GPT 5h' : 'Claude and GPT weekly' })
+    }
+  }
   const ordinaryAllowed = typeof r.ordinaryUsageAllowed === 'boolean' ? r.ordinaryUsageAllowed : undefined
   const limitType = typeof r.rateLimitReachedType === 'string' && r.rateLimitReachedType.trim() ? r.rateLimitReachedType.trim() : undefined
   const known = r.status === 'ok' && (!!(session || weekly || monthly) || ordinaryAllowed === false)
@@ -42,31 +72,6 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsa
   if (ordinaryAllowed !== undefined) usage.ordinaryUsageAllowed = ordinaryAllowed
   if (limitType) usage.rateLimitReachedType = limitType
   if (typeof r.updatedAt === 'number') usage.updatedAt = r.updatedAt
-  // Model buckets: Claude reports e.g. `fableWeekly`, `opusWeekly`. Every one is kept, since a
-  // session is judged by its own model's; `model` is the fullest, for the places that show one.
-  const buckets: ModelWindow[] = []
-  for (const [k, v] of Object.entries(r)) {
-    const m = k.match(/^([a-z]+)Weekly$/)
-    const w = m ? win(v) : undefined
-    if (m && w) buckets.push({ ...w, name: m[1]! })
-  }
-  // Antigravity: Orca reports the separate third-party (Claude/GPT) pool in `r.buckets` (`3p-5h`,
-  // `3p-weekly`). Keep the fuller 3P bucket as a model window (matching probes.ts) so a full
-  // Claude/GPT pool stays visible without marking the Gemini account itself exhausted.
-  if (r.provider === 'antigravity' && Array.isArray(r.buckets)) {
-    const byId = new Map<string, UsageWindow>()
-    for (const b of r.buckets) {
-      if (!b || typeof b !== 'object' || typeof b.id !== 'string') continue
-      const w = win(b)
-      if (w) byId.set(b.id, w)
-    }
-    const paid5h = byId.get('3p-5h')
-    const paidWeekly = byId.get('3p-weekly')
-    const fullerPaid = paidWeekly && paid5h ? (paid5h.usedPercent > paidWeekly.usedPercent ? paid5h : paidWeekly) : (paidWeekly ?? paid5h)
-    if (fullerPaid && (!weekly || fullerPaid.usedPercent !== weekly.usedPercent || fullerPaid.resetsAt !== weekly.resetsAt)) {
-      buckets.push({ ...fullerPaid, name: fullerPaid === paid5h ? 'Claude and GPT 5h' : 'Claude and GPT weekly' })
-    }
-  }
   Object.assign(usage, withBuckets(buckets))
   if (!known) {
     // Why Orca has nothing: its own failure kind decides. The message is read only when Orca
@@ -255,7 +260,7 @@ export function parseAccounts(result: Json): AccountView {
       if (seat) {
         seat.active = true
         if (seat.usage.reason !== 'sign-in') {
-          seat.usage = systemNeedsSignIn ? signInUsage() : usageFrom(rl[provider], undefined, twinAccount.id)
+          seat.usage = systemNeedsSignIn ? signInUsage() : usageFrom(rl[provider], undefined, [twinAccount.id, 'system'])
         }
         active[provider] = seat.key
       }
@@ -299,7 +304,7 @@ export function parseAccounts(result: Json): AccountView {
         accountId: 'system',
         label: currentEmail ? `system (${currentEmail})` : 'system',
         active: true,
-        usage: usageFrom(rl.antigravity)
+        usage: usageFrom(rl.antigravity, undefined, 'system')
       })
       active.antigravity = 'antigravity:system'
     } else if (activeId === null && hostLogin && duplicate && currentEmail) {
@@ -307,7 +312,7 @@ export function parseAccounts(result: Json): AccountView {
       const match = idx >= 0 ? seats.find((s) => s.key === `antigravity:${accounts[idx]!.id}`) : undefined
       if (match) {
         match.active = true
-        if (match.usage.reason !== 'sign-in') match.usage = usageFrom(rl.antigravity, undefined, accounts[idx]!.id)
+        if (match.usage.reason !== 'sign-in') match.usage = usageFrom(rl.antigravity, undefined, [accounts[idx]!.id, 'system'])
         active.antigravity = match.key
       }
     }

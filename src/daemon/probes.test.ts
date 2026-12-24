@@ -317,7 +317,7 @@ test('Orca 1.4.315+ (#72685): directQuotaUnavailable skips profiles marked needs
   }
 })
 
-test('F-12 & F-16: Codex direct quota resolves home via ORCA_USER_DATA; parseClaudeUsageJson handles % left/remaining and reset times', () => {
+test('Codex direct quota resolves managed home via ORCA_USER_DATA', () => {
   const root = mkdtempSync(join(tmpdir(), 'oah-codex-userdata-'))
   const saved = process.env.ORCA_USER_DATA
   try {
@@ -335,7 +335,9 @@ test('F-12 & F-16: Codex direct quota resolves home via ORCA_USER_DATA; parseCla
     else process.env.ORCA_USER_DATA = saved
     rmSync(root, { recursive: true, force: true })
   }
+})
 
+test('parseClaudeUsageJson handles % left/remaining, reset times, and same-line bucket boundaries', () => {
   const now = Date.UTC(2026, 10, 18, 12, 0, 0)
   const payload = JSON.stringify({
     result: [
@@ -353,4 +355,14 @@ test('F-12 & F-16: Codex direct quota resolves home via ORCA_USER_DATA; parseCla
   assert.equal(parsed.model?.name, 'opus')
   assert.equal(parsed.model?.usedPercent, 90)
   assert.equal(parsed.model?.resetsAt, Date.UTC(2026, 10, 23, 9, 0, 0))
+
+  // Two buckets on the same line: a bucket with no reset time must not steal the next bucket's reset.
+  const sameLinePayload = JSON.stringify({
+    result: '5-hour: 40% used | 7-day: 80% used (resets Mon 9am (UTC))'
+  })
+  const sameLine = parseClaudeUsageJson(sameLinePayload, now)
+  assert.equal(sameLine.session?.usedPercent, 40)
+  assert.equal(sameLine.session?.resetsAt, null)
+  assert.equal(sameLine.weekly?.usedPercent, 80)
+  assert.equal(sameLine.weekly?.resetsAt, Date.UTC(2026, 10, 23, 9, 0, 0))
 })

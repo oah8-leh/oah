@@ -380,7 +380,7 @@ test('the order of targets counts the session\'s own model window, unless the po
   assert.deepEqual(order([candidate(fuller, {}, ignore, forFable), candidate(roomy, {}, ignore, forFable)], ignore), ['roomy', 'fuller'])
 })
 
-test('F-08: betterExpiring passes now into rank and levels() reports 0 % for expired windows', () => {
+test('betterExpiring passes now into rank and levels() reports 0 % for expired windows', () => {
   const steady = candidate(seat('steady', { s: 10, w: 10, wReset: T0 + 5 * DAY }))
   // Two expiring accounts with the same weekly reset; `expired5h` has an expired 5h=100% window
   // (really 0% used, 70% weekly headroom) while `busy5h` has active 5h=50% (50% headroom).

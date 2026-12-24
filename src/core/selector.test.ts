@@ -569,7 +569,7 @@ test('terminalAgentsOf: only the agents in terminals of `orca agent list`, with 
   assert.deepEqual(terminalAgentsOf(null), [])
 })
 
-test('F-14: paired-server pickNext uses serverChains[server] instead of local config.chain', () => {
+test('paired-server pickNext uses serverChains[server] instead of local config.chain', () => {
   const a = { ...mk('a', 40), server: 'srv-1' }
   const b = { ...mk('b', 10), server: 'srv-1' }
   const cur = { ...mk('cur', 100), server: 'srv-1' }
@@ -582,7 +582,7 @@ test('F-14: paired-server pickNext uses serverChains[server] instead of local co
   assert.equal(pickNext([cur, a, b], cur.key, {}, remoteOnlyChain, NOW)?.key, 'claude:a')
 })
 
-test('F-17: earliestReset honors Codex ordinaryUsageAllowed === false even when reported windows are < 100 %', () => {
+test('earliestReset honors Codex ordinaryUsageAllowed === false even with sub-100 % windows or a shorter cooldownUntil', () => {
   const blocked: Seat = {
     key: 'codex:x1',
     provider: 'codex',
@@ -598,6 +598,8 @@ test('F-17: earliestReset honors Codex ordinaryUsageAllowed === false even when 
     }
   }
   assert.equal(earliestReset([blocked], {}, NOW), NOW + 10 * HOUR)
+  // Even when a shorter cooldownUntil is present in health, take Math.max with the weekly reset.
+  assert.equal(earliestReset([blocked], { 'codex:x1': { cooldownUntil: NOW + HOUR } }, NOW), NOW + 10 * HOUR)
   // Without rateLimitReachedType, falls back to earliest future window reset.
   const untyped: Seat = { ...blocked, usage: { ...blocked.usage, rateLimitReachedType: undefined } }
   assert.equal(earliestReset([untyped], {}, NOW), NOW + 2 * HOUR)

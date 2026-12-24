@@ -1,7 +1,18 @@
 // Which seat comes next: the chain, eligibility, Smart or the account order, switch-back, earliest reset.
 import { bucketFor } from './models.ts'
 import { NO_CONTEXT, candidateOf, headroom, rank, type SmartContext, type Tier } from './smart.ts'
-import { BLIND_COOLDOWN_CAP_MINUTES, STRIKE_TTL_MS, type CircuitState, type Config, type Provider, type Seat, type SeatHealth, type SeatTarget } from './types.ts'
+import {
+  BLIND_COOLDOWN_CAP_MINUTES,
+  STRIKE_TTL_MS,
+  effectiveUsedPercent,
+  windowForLimitType,
+  type CircuitState,
+  type Config,
+  type Provider,
+  type Seat,
+  type SeatHealth,
+  type SeatTarget
+} from './types.ts'
 
 export type { Tier }
 
@@ -133,12 +144,10 @@ export function exhausted(seat: Seat, now: number, _config?: Config): boolean {
  *  windows whose reset time has already passed are ignored (Orca 1.4.320 #77788). */
 export function load(seat: Seat, now?: number): number {
   if (!seat.usage.known) return 50
-  const used = (w: { usedPercent: number; resetsAt: number | null; reset?: boolean } | undefined) =>
-    !w || w.reset || (now !== undefined && w.resetsAt !== null && w.resetsAt <= now) ? 0 : w.usedPercent
   return Math.max(
-    used(seat.usage.weekly),
-    used(seat.usage.monthly),
-    used(seat.usage.session) / 2
+    effectiveUsedPercent(seat.usage.weekly, now),
+    effectiveUsedPercent(seat.usage.monthly, now),
+    effectiveUsedPercent(seat.usage.session, now) / 2
   )
 }
 
@@ -155,11 +164,14 @@ export function load(seat: Seat, now?: number): number {
  */
 export function enoughGap(from: Seat | undefined, to: Seat, config: Config, low = false, /** The model the session runs, when known: its own window counts as the others do (`rotate`). */ model?: string, now?: number): boolean {
   if (!from) return true
-  const used = (w: { usedPercent: number; resetsAt: number | null; reset?: boolean } | undefined) =>
-    !w || w.reset || (now !== undefined && w.resetsAt !== null && w.resetsAt <= now) ? 0 : w.usedPercent
-  const own = model && config.modelWindowPolicy === 'rotate' ? used(bucketFor(from.usage, model)) : 0
+  const own = model && config.modelWindowPolicy === 'rotate' ? effectiveUsedPercent(bucketFor(from.usage, model), now) : 0
   const worst = from.usage.known
-    ? Math.max(used(from.usage.session), used(from.usage.weekly), used(from.usage.monthly), own)
+    ? Math.max(
+        effectiveUsedPercent(from.usage.session, now),
+        effectiveUsedPercent(from.usage.weekly, now),
+        effectiveUsedPercent(from.usage.monthly, now),
+        own
+      )
     : 0
   if (!to.usage.known) return worst >= 100
   // Only Orca's live numbers are compared: a remembered reading ("reset since", a few hours old)
@@ -310,35 +322,30 @@ export function earliestReset(
   for (const s of chain) {
     if (heldOut(s, config) && s.key !== own) continue
     if (s.usage.reason === 'sign-in' && s.key !== own) continue
-    const fullTimes = [
-      health[s.key]?.cooldownUntil,
+    const windowTimes = [
       s.usage.session && s.usage.session.usedPercent >= 100 ? s.usage.session.resetsAt : null,
       s.usage.weekly && s.usage.weekly.usedPercent >= 100 ? s.usage.weekly.resetsAt : null,
       s.usage.monthly && s.usage.monthly.usedPercent >= 100 ? s.usage.monthly.resetsAt : null
     ].filter((t): t is number => typeof t === 'number' && t > now)
     // Codex can block ordinary usage (`ordinaryUsageAllowed === false`) while reporting < 100 %
-    // on a window; honor the matching `rateLimitReachedType` window (or earliest future window).
-    if (fullTimes.length === 0 && s.usage.known && s.usage.ordinaryUsageAllowed === false) {
-      const reach = s.usage.rateLimitReachedType
-      const matched =
-        reach === 'session'
-          ? s.usage.session?.resetsAt
-          : reach === 'weekly'
-            ? s.usage.weekly?.resetsAt
-            : reach === 'monthly'
-              ? s.usage.monthly?.resetsAt
-              : reach === 'model'
-                ? s.usage.model?.resetsAt
-                : undefined
+    // on a window; honor the matching `rateLimitReachedType` window (or earliest future window)
+    // even when a shorter cooldownUntil is also present.
+    if (windowTimes.length === 0 && s.usage.known && s.usage.ordinaryUsageAllowed === false) {
+      const matched = windowForLimitType(s.usage)?.resetsAt
       if (typeof matched === 'number' && matched > now) {
-        fullTimes.push(matched)
+        windowTimes.push(matched)
       } else {
         const candidates = [s.usage.session?.resetsAt, s.usage.weekly?.resetsAt, s.usage.monthly?.resetsAt, s.usage.model?.resetsAt].filter(
           (t): t is number => typeof t === 'number' && t > now
         )
-        if (candidates.length) fullTimes.push(Math.min(...candidates))
+        if (candidates.length) windowTimes.push(Math.min(...candidates))
       }
     }
+    const cooldown = health[s.key]?.cooldownUntil
+    const fullTimes = [
+      ...(typeof cooldown === 'number' && cooldown > now ? [cooldown] : []),
+      ...windowTimes
+    ]
     const seatFree = fullTimes.length ? Math.max(...fullTimes) : null
     if (seatFree !== null && (best === null || seatFree < best)) best = seatFree
   }

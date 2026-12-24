@@ -362,19 +362,26 @@ test('parseReset handles explicit-year Codex and Claude reset formats across yea
   assert.equal(parseReset('Try again at Jan 2nd, 2025 3:05 PM.', dec25), undefined)
 })
 
-test('F-13: parseReset honors explicit IANA timezones across clock/weekday/date formats and broadens Claude limit phrases', () => {
+test('parseReset honors explicit IANA timezones across clock, weekday, and month-day formats', () => {
   // Clock time in UTC: now is 12:00 UTC -> 3pm (UTC) is 15:00 UTC same day.
   const noonUtc = Date.UTC(2026, 10, 18, 12, 0, 0)
   assert.equal(parseReset('resets 3pm (UTC)', noonUtc), Date.UTC(2026, 10, 18, 15, 0, 0))
   // Weekday in UTC: 2026-11-18 is Wednesday -> next Monday 9am UTC is 2026-11-23T09:00:00Z.
   assert.equal(parseReset('resets Mon 9am (UTC)', noonUtc), Date.UTC(2026, 10, 23, 9, 0, 0))
+  // Month-day with explicit year and timezone.
+  assert.equal(parseReset('resets Nov 20, 2026, 3pm (UTC)', noonUtc), Date.UTC(2026, 10, 20, 15, 0, 0))
   // Invalid timezone name falls back gracefully without throwing.
   const fallback = parseReset('resets 3pm (Not/A_Zone)', noonUtc)
   assert.ok(fallback && fallback > noonUtc)
+})
 
-  // Broadened Claude limit phrases (extra usage limit, 7-day limit) classify as rate_limit,
-  // while model caps still classify as model_cap first.
+test('Claude rate-limit regex matches bounded usage phrases and rejects non-quota limits', () => {
+  const noonUtc = Date.UTC(2026, 10, 18, 12, 0, 0)
   assert.equal(classify('claude', ["  ⎿  You've hit your extra usage limit · resets 3pm (UTC)"], noonUtc)?.kind, 'rate_limit')
   assert.equal(classify('claude', ["  ⎿  You've hit your 7-day limit · resets Mon 9am (UTC)"], noonUtc)?.kind, 'rate_limit')
   assert.equal(classify('claude', ["  ⎿  You've hit your Opus limit · resets Mon 9am (UTC)"], noonUtc)?.kind, 'model_cap')
+  // Non-quota limits (context/token/turn limits) must NOT classify as account rate limits.
+  assert.equal(classify('claude', ["  ⎿  You've reached your context limit. Run /compact."], noonUtc), null)
+  assert.equal(classify('claude', ["  ⎿  You've hit your token limit for this prompt."], noonUtc), null)
+  assert.equal(classify('claude', ["  ⎿  You've reached your turn limit."], noonUtc), null)
 })

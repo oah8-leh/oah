@@ -555,44 +555,49 @@ export function parseClaudeUsageJson(stdout: string, now = Date.now()): SeatUsag
     if (session || weekly) {
       return { known: true, source: 'live', asOf: now, updatedAt: now, ...(session ? { session } : {}), ...(weekly ? { weekly } : {}) }
     }
+    const NEXT_BUCKET = /(?:5[- ]?hour|7[- ]?day|weekly|session|\b(?:fable|opus|sonnet)\b|all models(?=\s*[:\d]))/i
     const parseResetNear = (fullText: string, start: number, matchLen: number): number | null => {
-      const lineEnd = fullText.indexOf('\n', start + matchLen)
-      const sameLine = fullText.slice(start, lineEnd >= 0 ? lineEnd : undefined)
+      const afterStart = start + matchLen
+      const lineEnd = fullText.indexOf('\n', afterStart)
+      const tailOfLine = fullText.slice(afterStart, lineEnd >= 0 ? lineEnd : undefined)
+      const nextBucket = tailOfLine.search(NEXT_BUCKET)
+      const boundedEnd = nextBucket >= 0 ? afterStart + nextBucket : lineEnd >= 0 ? lineEnd : fullText.length
+      const sameLine = fullText.slice(start, boundedEnd)
       const direct = parseReset(sameLine, now)
       if (direct !== undefined) return direct
-      if (lineEnd < 0) return null
+      if (nextBucket >= 0 || lineEnd < 0) return null
       const nextLineEnd = fullText.indexOf('\n', lineEnd + 1)
       const nextLine = fullText.slice(lineEnd + 1, nextLineEnd >= 0 ? nextLineEnd : undefined)
       // Only inspect the wrapped continuation line if it does not begin a different usage bucket.
-      if (/(?:5[- ]?hour|7[- ]?day|all models|weekly|session|\b(?:fable|opus|sonnet)\b)/i.test(nextLine)) return null
+      if (NEXT_BUCKET.test(nextLine)) return null
       return parseReset(nextLine, now) ?? null
     }
-    const toUsedWindow = (match: RegExpMatchArray | null, fullText: string): UsageWindow | undefined => {
-      if (!match) return undefined
-      const raw = Number(match[1])
+    const toUsedWindow = (
+      rawPct: string | undefined,
+      qualifier: string | undefined,
+      fullText: string,
+      start: number,
+      matchLen: number
+    ): UsageWindow | undefined => {
+      const raw = Number(rawPct)
       if (!Number.isFinite(raw)) return undefined
       const pct = Math.max(0, Math.min(100, raw))
-      const isLeft = typeof match[2] === 'string' && /^(?:left|remaining)$/i.test(match[2])
+      const isLeft = typeof qualifier === 'string' && /^(?:left|remaining)$/i.test(qualifier)
       const usedPercent = isLeft ? Math.max(0, Math.min(100, 100 - pct)) : pct
-      const resetsAt = parseResetNear(fullText, match.index ?? 0, match[0].length)
+      const resetsAt = parseResetNear(fullText, start, matchLen)
       return { usedPercent, resetsAt }
     }
     const fiveMatch = text.match(/(?:5[- ]?hour|session)[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%(?:\s*(left|remaining|used))?/i)
     const weekMatch = text.match(/(?:7[- ]?day|all models|weekly)[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%(?:\s*(left|remaining|used))?/i)
-    const s = toUsedWindow(fiveMatch, text)
-    const w = toUsedWindow(weekMatch, text)
+    const s = fiveMatch ? toUsedWindow(fiveMatch[1], fiveMatch[2], text, fiveMatch.index ?? 0, fiveMatch[0].length) : undefined
+    const w = weekMatch ? toUsedWindow(weekMatch[1], weekMatch[2], text, weekMatch.index ?? 0, weekMatch[0].length) : undefined
     // Every model the text gives a window for, the first number of each.
     const buckets: ModelWindow[] = []
     for (const match of text.matchAll(/\b(fable|opus|sonnet)\b[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%(?:\s*(left|remaining|used))?/gi)) {
       const name = match[1]!.toLowerCase()
       if (buckets.some((b) => b.name === name)) continue
-      const raw = Number(match[2])
-      if (!Number.isFinite(raw)) continue
-      const pct = Math.max(0, Math.min(100, raw))
-      const isLeft = typeof match[3] === 'string' && /^(?:left|remaining)$/i.test(match[3])
-      const usedPercent = isLeft ? Math.max(0, Math.min(100, 100 - pct)) : pct
-      const resetsAt = parseResetNear(text, match.index ?? 0, match[0].length)
-      buckets.push({ name, usedPercent, resetsAt })
+      const win = toUsedWindow(match[2], match[3], text, match.index ?? 0, match[0].length)
+      if (win) buckets.push({ name, ...win })
     }
     const known = !!(s || w)
     return {

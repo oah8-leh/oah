@@ -1,4 +1,4 @@
-# OAH (Orca Auto Hand-off) v0.26.0
+# OAH (Orca Auto Hand-off) v0.26.1
 
 **Terminal hand-offs, early account switching, and OpenCode / Hermes local-model recovery for Orca.**
 
@@ -96,7 +96,7 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 
 ### Quiet 4-Tab Orca Panel
 - **Fits any sidebar width:** In a narrow sidebar, usage bars keep a readable track and their readings, account actions and waiting-session buttons wrap to the next line instead of squeezing, and only the tab strip scrolls sideways. In a wide sidebar, services and the main settings sit side by side in columns, and the panel stops at a readable width (960 px).
-- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.26.0`), with current state, reading age, and refresh icon directly below.
+- **Minimal header:** The global switch sits alone on the first line (`OAH (Orca Auto Hand-off) v0.26.1`), with current state, reading age, and refresh icon directly below.
 - **Accounts:** Monochrome, hairline-divided rows list the active account first, then follow Orca's account order, and show Orca-paused accounts. Actions include **Early hand off** and **End cooldown**. **Early hand off** moves the on-screen session and keeps automatic hand-off ON. The focused service follows tab switches within ~1 second. Active or stopped OpenCode and Hermes local-model recoveries appear in status callouts above the tabs with active model, retry count, stop reason, and **Try again**.
 - **History:** Entries grouped by day (failed hand-offs highlighted in danger tone), including OpenCode and Hermes local-model retries, recoveries, and stop reasons.
 - **Settings:** 6 core settings up front, grouped **Advanced** fine-tuning below, dedicated **OpenCode local recovery** and **Hermes local recovery** sections (with live local provider/model discovery, custom local provider toggles, and workspace overrides), and explicit **Save / Undo** buttons for typed values.
@@ -115,8 +115,8 @@ Turn **Live quota** off in Settings if you prefer usage strictly from Orca.
 - **Heads-up before your next prompt:** the session on screen is never handed off early by itself (unless *Session on screen* is *Move right away* and you are away). When its turn ends on an account that is nearly used up (by the early hand-off settings, also while you are at Orca), the Accounts tab shows "*account* is nearly used up (…). Hand this session off to *next account* before your next prompt?" with **Hand off** (the same early hand-off as the account's button) and **Dismiss**, and the Claude status line marks that pane's row with `▲ low: hand off in OAH`. No notification, and nothing moves by itself. It goes away when the next turn starts, when the session is handed off, when the account is no longer low, or when dismissed (until the next turn).
 - **Move back:** for 10 minutes after a hand-off, History offers **Move back** on the newest one, which moves the session back to the account it left (unless that account is cooling, or the session is mid-turn).
 - **Unsent draft guard:** Reads the input box twice before closing; aborts if typing is in progress, restores plain text (≤4,000 chars) unsent on Claude, and parks panes with queued messages or pasted images.
-- **Global Claude status line (`console_statusline`, on by default):** One switch in Settings shows live multi-account usage bars at the bottom of Claude Code across every workspace on this computer (~40 ms), in Orca terminals only (Claude started from another terminal shows just your own status line), keeping any existing status line above OAH's rows and matching launcher config dirs (such as ClaudeBar) automatically.
-- **Instant `StopFailure` hook:** Optional zero-regex Claude limit trigger for Terminal and Chat sessions. When the hook sends only a folder, OAH acts only if exactly one Claude pane runs in that worktree.
+- **Global Claude status line (`console_statusline`, on by default):** One switch in Settings shows live multi-account usage bars at the bottom of Claude Code across every workspace on this computer (~40 ms), in Orca terminals only (Claude started from another terminal shows just your own status line), keeping any existing status line above OAH's rows and matching launcher config dirs (such as ClaudeBar) automatically. It also installs OAH's `StopFailure` hook in each workspace's `.claude/settings.local.json` for instant rate-limit detection; turning it off removes both and restores your previous settings.
+- **Instant `StopFailure` hook:** Installed automatically alongside `console_statusline` for zero-regex Claude limit detection. When the hook sends only a folder (without a `terminalId` or `sessionId`), OAH acts only if exactly one Claude pane runs in that worktree.
 - **Sessions parked at a limit** keep waiting through `/clear` or `/compact`, which give the session a new ID.
 - **Always a way back:** when a hand-off fails after the old session was closed (Claude) or ended to read its ID (Codex, Antigravity), the notification and History give the command that resumes it by hand (`claude --resume <id>`, `codex resume <id>`, `agy --conversation=<id>`), with the session ID.
 - **Banners are checked:** a limit banner with no reset time, on an account whose live reading shows plenty of room (under 90 %), is looked at again at the next tick (≤30 s) before an account is cooled or a pane closed, so text that only looks like a banner (tool output quoting a limit) moves nothing once the session goes on. A reset time, Claude's own `⚠ Usage limit reached` warning or the `StopFailure` hook confirm a limit at once.
@@ -302,7 +302,7 @@ You never need the command line for everyday use in Orca. Under the hood, OAH ru
 | `oah rpc` | `<method> [json]` | Invoke a raw daemon RPC method |
 | `oah session` / `oah daemon` | `start\|stop\|restart\|status\|logs` | Persistent NDJSON stdio session and `oahd` lifecycle control |
 
-The Orca plugin and a separately installed `oah` share one `oahd`. A running daemon of the same version is kept, whichever copy started it; it is replaced after a version change or when its files are gone.
+The Orca plugin and a separately installed `oah` share one `oahd`. A running daemon of the same or newer version is kept, whichever copy started it; an older daemon or one whose files are gone is replaced.
 
 ### Antigravity and Codex status lines
 

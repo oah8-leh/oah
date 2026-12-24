@@ -8,7 +8,7 @@ import { LIVE_FRESH_MS, type LiveReading } from './live-usage.ts'
 /** How long a direct reading (Live quota) counts as current: Claude's check interval, the longest. */
 const DIRECT_FRESH_MS = 15 * 60_000
 import { fullest, modelBuckets } from './models.ts'
-import type { ModelWindow, Provider, Seat, SeatUsage, UsageWindow } from './types.ts'
+import { windowForLimitType, type ModelWindow, type Provider, type Seat, type SeatUsage, type UsageWindow } from './types.ts'
 
 export type CachedSeat = {
   session?: UsageWindow
@@ -248,28 +248,28 @@ export function resolve(
     }
     const baseAsOf = asOf ?? now
     // Orca 1.4.320+ (#77788) and cached inactive readings (e.g. `rateLimits.antigravityAccounts`)
-    // can carry windows whose `resetsAt` has already passed. Project expired windows past reset
-    // so stale 100 % bars never linger or pollute pace history, while keeping `source: 'live'`
-    // when a fresh reading still carries other live non-reset windows.
-    const session = project(current.session, baseAsOf, WINDOW_MS.session, now)
-    const weekly = project(current.weekly, baseAsOf, WINDOW_MS.weekly, now)
-    const monthly = project(current.monthly, baseAsOf, WINDOW_MS.monthly, now)
+    // can carry windows whose `resetsAt` has already passed. When a window was already past its
+    // reset at the time the live reading was taken (e.g. an idle window whose `resetsAt` is more
+    // than one window length old), project it to `{ usedPercent: 0, resetsAt: null, reset: true }`
+    // instead of dropping it; only age out windows that reset *after* `asOf` and have since elapsed
+    // past another full window.
+    const projectLive = (w: UsageWindow | undefined, lengthMs: number): UsageWindow | undefined => {
+      if (!w) return undefined
+      if (w.resetsAt !== null && w.resetsAt <= now && (typeof asOf !== 'number' || w.resetsAt <= asOf)) {
+        return { usedPercent: 0, resetsAt: null, reset: true }
+      }
+      return project(w, baseAsOf, lengthMs, now)
+    }
+    const session = projectLive(current.session, WINDOW_MS.session)
+    const weekly = projectLive(current.weekly, WINDOW_MS.weekly)
+    const monthly = projectLive(current.monthly, WINDOW_MS.monthly)
     const buckets: ModelWindow[] = []
     for (const b of rawBuckets) {
-      const w = project(b, baseAsOf, WINDOW_MS.model, now)
+      const w = projectLive(b, WINDOW_MS.model)
       if (w) buckets.push({ ...w, name: b.name })
     }
     const modelWin = fullest(buckets)
-    const blockedWindow =
-      current.rateLimitReachedType === 'weekly'
-        ? current.weekly
-        : current.rateLimitReachedType === 'session'
-          ? current.session
-          : current.rateLimitReachedType === 'monthly'
-            ? current.monthly
-            : current.rateLimitReachedType === 'model'
-              ? current.model
-              : undefined
+    const blockedWindow = windowForLimitType(current)
     const allKnownReset =
       !blockedWindow &&
       [current.session, current.weekly, current.monthly, current.model].some((w) => w?.resetsAt != null) &&
@@ -321,16 +321,7 @@ export function resolve(
     if (w) buckets.push({ ...w, name: b.name })
   }
   const modelWin = fullest(buckets)
-  const blockedWindow =
-    cached.rateLimitReachedType === 'weekly'
-      ? cached.weekly
-      : cached.rateLimitReachedType === 'session'
-        ? cached.session
-        : cached.rateLimitReachedType === 'monthly'
-          ? cached.monthly
-          : cached.rateLimitReachedType === 'model'
-            ? cached.model
-            : undefined
+  const blockedWindow = windowForLimitType(cached)
   const allKnownReset =
     !blockedWindow &&
     [cached.session, cached.weekly, cached.monthly, cached.model].some((w) => w?.resetsAt != null) &&

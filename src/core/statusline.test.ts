@@ -1134,7 +1134,7 @@ test("Orca's data folder: ORCA_USER_DATA, then the ORCA_USER_DATA_PATH Orca sets
   }
 })
 
-test('F-04 & F-08: renderStatusFile shows expired windows as 0 % used; ConsoleStatusLine wires StopFailure hook cleanly', async () => {
+test('renderStatusFile shows expired windows as 0 % used', () => {
   const expired = snapshot(NOW)
   expired.seats[1]!.usage = {
     known: true,
@@ -1143,7 +1143,9 @@ test('F-04 & F-08: renderStatusFile shows expired windows as 0 % used; ConsoleSt
   }
   const rendered = renderStatusFile(expired, '', NOW)
   assert.ok(rendered.includes('\tbbb\tother\t0\t0\t40\t'), rendered)
+})
 
+test('ConsoleStatusLine installs and removes the StopFailure hook while preserving user hooks', async () => {
   const files = memoryFiles('/home/u')
   const host = {
     call: async (method: string) =>

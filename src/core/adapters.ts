@@ -56,7 +56,7 @@ const CLAUDE: Adapter = {
     },
     {
       kind: 'rate_limit',
-      re: /(usage limit reached|(session|weekly|5-hour|five-hour|usage) limit (reached|hit)|(hit|reached) your ((?:[\w-]+ )*)limit\b|exhausted a shared session or weekly (?:usage )?limit|out of extra usage|rate_limit_error|limit will reset at)/i
+      re: /(usage limit reached|(session|weekly|5-hour|five-hour|usage) limit (reached|hit)|(hit|reached) your (?:(?:session|weekly|5-hour|five-hour|7-day|seven-day|usage|extra usage) )?limit\b|exhausted a shared session or weekly (?:usage )?limit|out of extra usage|rate_limit_error|limit will reset at)/i
     },
     {
       kind: 'api_error',
@@ -338,6 +338,43 @@ function zonedToEpoch(year: number, monthIdx: number, day: number, hour: number,
   return guess
 }
 
+/** Optional parenthesized IANA timezone suffix, e.g. `(Europe/Berlin)` or `(UTC)`. */
+const TZ_SUFFIX = String.raw`(?:\s*\(([A-Za-z0-9_/+:-]+)\))?`
+
+const MONTH_DAY_RE = new RegExp(
+  String.raw`(?:resets?(?:\s+(?:on|at))?|try again(?:\s+(?:on|at))?|available again(?:\s+(?:on|at))?)\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?(?:\s*,|\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b${TZ_SUFFIX}`,
+  'i'
+)
+const WEEKDAY_RE = new RegExp(
+  String.raw`(?:resets?(?:\s+on)?|try again on|available again on)\s+(sun|mon|tue|wed|thu|fri|sat)[a-z]*\.?(?:\s*,|\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b${TZ_SUFFIX}`,
+  'i'
+)
+const CLOCK_RE = new RegExp(
+  String.raw`(?:resets?(?:\s+at)?|try again at|available again at|limit will reset at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b${TZ_SUFFIX}`,
+  'i'
+)
+
+type WallClock = {
+  now: { year: number; monthIdx: number; day: number; weekday: number }
+  toEpoch(year: number, monthIdx: number, day: number, hour: number, minute: number): number | undefined
+}
+
+/** Wall-clock calendar helper for an optional IANA timezone (falling back to host local time). */
+function wallClockFor(now: number, tz: string | undefined): WallClock {
+  const tzNow = tz ? zonedParts(now, tz) : undefined
+  if (tz && tzNow) {
+    return {
+      now: { year: tzNow.year, monthIdx: tzNow.month - 1, day: tzNow.day, weekday: tzNow.weekday },
+      toEpoch: (year, monthIdx, day, hour, minute) => zonedToEpoch(year, monthIdx, day, hour, minute, tz)
+    }
+  }
+  const d = new Date(now)
+  return {
+    now: { year: d.getFullYear(), monthIdx: d.getMonth(), day: d.getDate(), weekday: d.getDay() },
+    toEpoch: (year, monthIdx, day, hour, minute) => new Date(year, monthIdx, day, hour, minute, 0, 0).getTime()
+  }
+}
+
 /**
  * Reads when a limit lifts from a banner. Handles:
  * - durations: "Resets in 135h42m31s", "try again in 2 days 3 hours", "resets in 45 min"
@@ -370,89 +407,52 @@ export function parseReset(text: string, now: number): number | undefined {
 
   // "resets Dec 3 at 4pm" / "resets Nov 25, 9:30 AM" / "try again at Jan 2nd, 2027 3:05 PM." /
   // "resets Nov 20, 2027, 3pm (America/New_York)": calendar month + day + optional year + clock + optional TZ.
-  const monthDay = text.match(
-    /(?:resets?(?:\s+(?:on|at))?|try again(?:\s+(?:on|at))?|available again(?:\s+(?:on|at))?)\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?(?:\s*,|\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b(?:\s*\(([A-Za-z0-9_/+:-]+)\))?/i
-  )
+  const monthDay = text.match(MONTH_DAY_RE)
   if (monthDay) {
     const monthIdx = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(monthDay[1]!.toLowerCase())
     const dayNum = Number(monthDay[2])
     const explicitYear = monthDay[3] ? Number(monthDay[3]) : undefined
     const hm = parseClock(monthDay[4]!, monthDay[5], monthDay[6])
-    const tz = monthDay[7]
     if (hm && monthIdx >= 0 && dayNum >= 1 && dayNum <= 31) {
-      const tzNow = tz ? zonedParts(now, tz) : undefined
-      if (tz && tzNow) {
-        const year = explicitYear ?? tzNow.year
-        let ts = zonedToEpoch(year, monthIdx, dayNum, hm.hour, hm.minute, tz)
-        if (ts !== undefined) {
-          if (ts <= now) {
-            if (explicitYear !== undefined) return undefined
-            if (now - ts < 180 * 24 * 3_600_000) return undefined
-            ts = zonedToEpoch(year + 1, monthIdx, dayNum, hm.hour, hm.minute, tz)
-          }
-          if (ts !== undefined) return ts
-        }
-      }
-      const at = new Date(now)
-      at.setHours(hm.hour, hm.minute, 0, 0)
-      const year = explicitYear ?? at.getFullYear()
-      at.setFullYear(year, monthIdx, dayNum)
-      if (at.getTime() <= now) {
+      const cal = wallClockFor(now, monthDay[7])
+      const year = explicitYear ?? cal.now.year
+      let ts = cal.toEpoch(year, monthIdx, dayNum, hm.hour, hm.minute)
+      if (ts !== undefined && ts <= now) {
         if (explicitYear !== undefined) return undefined
         // A date already past is a banner read after its reset (a stale screen): it says nothing
         // about the future. Only one far behind is next year's ("resets Jan 2" read in December).
-        if (now - at.getTime() < 180 * 24 * 3_600_000) return undefined
-        at.setFullYear(year + 1, monthIdx, dayNum)
+        if (now - ts < 180 * 24 * 3_600_000) return undefined
+        ts = cal.toEpoch(year + 1, monthIdx, dayNum, hm.hour, hm.minute)
       }
-      return at.getTime()
+      if (ts !== undefined) return ts
     }
   }
 
   // "resets Mon 9am" / "resets Monday at 9am (UTC)" (weekly and model caps): the next such weekday.
-  const day = text.match(
-    /(?:resets?(?:\s+on)?|try again on|available again on)\s+(sun|mon|tue|wed|thu|fri|sat)[a-z]*\.?(?:\s*,|\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b(?:\s*\(([A-Za-z0-9_/+:-]+)\))?/i
-  )
+  const day = text.match(WEEKDAY_RE)
   if (day) {
     const want = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'].indexOf(day[1]!.toLowerCase())
     const hm = parseClock(day[2]!, day[3], day[4])
-    const tz = day[5]
     if (!hm) return undefined
-    const tzNow = tz ? zonedParts(now, tz) : undefined
-    if (tz && tzNow) {
-      let add = (want - tzNow.weekday + 7) % 7
-      let ts = zonedToEpoch(tzNow.year, tzNow.month - 1, tzNow.day + add, hm.hour, hm.minute, tz)
-      if (ts !== undefined) {
-        if (add === 0 && ts <= now) ts = zonedToEpoch(tzNow.year, tzNow.month - 1, tzNow.day + 7, hm.hour, hm.minute, tz)
-        if (ts !== undefined) return ts
-      }
+    const cal = wallClockFor(now, day[5])
+    let add = (want - cal.now.weekday + 7) % 7
+    let ts = cal.toEpoch(cal.now.year, cal.now.monthIdx, cal.now.day + add, hm.hour, hm.minute)
+    if (ts !== undefined && add === 0 && ts <= now) {
+      ts = cal.toEpoch(cal.now.year, cal.now.monthIdx, cal.now.day + 7, hm.hour, hm.minute)
     }
-    const at = new Date(now)
-    at.setHours(hm.hour, hm.minute, 0, 0)
-    let add = (want - at.getDay() + 7) % 7
-    if (add === 0 && at.getTime() <= now) add = 7
-    at.setDate(at.getDate() + add)
-    return at.getTime()
+    return ts
   }
 
-  const clock = text.match(
-    /(?:resets?(?:\s+at)?|try again at|available again at|limit will reset at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b(?:\s*\(([A-Za-z0-9_/+:-]+)\))?/i
-  )
+  const clock = text.match(CLOCK_RE)
   if (clock) {
     const hm = parseClock(clock[1]!, clock[2], clock[3])
-    const tz = clock[4]
     if (!hm) return undefined
-    const tzNow = tz ? zonedParts(now, tz) : undefined
-    if (tz && tzNow) {
-      let ts = zonedToEpoch(tzNow.year, tzNow.month - 1, tzNow.day, hm.hour, hm.minute, tz)
-      if (ts !== undefined) {
-        if (ts <= now) ts = zonedToEpoch(tzNow.year, tzNow.month - 1, tzNow.day + 1, hm.hour, hm.minute, tz)
-        if (ts !== undefined) return ts
-      }
+    const cal = wallClockFor(now, clock[4])
+    let ts = cal.toEpoch(cal.now.year, cal.now.monthIdx, cal.now.day, hm.hour, hm.minute)
+    if (ts !== undefined && ts <= now) {
+      ts = cal.toEpoch(cal.now.year, cal.now.monthIdx, cal.now.day + 1, hm.hour, hm.minute)
     }
-    const at = new Date(now)
-    at.setHours(hm.hour, hm.minute, 0, 0)
-    if (at.getTime() <= now) at.setDate(at.getDate() + 1)
-    return at.getTime()
+    return ts
   }
   return undefined
 }

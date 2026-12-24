@@ -8,7 +8,7 @@
 // - `explain`: the reason for a move, for the history and the notification.
 import { bucketFor, modelName, sameModel } from './models.ts'
 import { ACCOUNT_WINDOWS, RUNWAY_MAX_AGE_MS, rateOf, runwayOf, sampledModel, weeklyPace, type Sample, type SeatSamples, type WindowName } from './usage-history.ts'
-import type { Config, Seat, SeatHealth, UsageWindow } from './types.ts'
+import { effectiveUsedPercent, isWindowExpired, type Config, type Seat, type SeatHealth, type UsageWindow } from './types.ts'
 
 const MIN = 60_000
 const HOUR = 60 * MIN
@@ -77,8 +77,7 @@ export type SmartContext = {
 export const NO_CONTEXT: SmartContext = { samples: {}, panes: {}, avoid: new Set() }
 
 function current<W extends UsageWindow>(w: W | undefined, now: number): W | undefined {
-  if (!w || w.reset) return undefined
-  if (w.resetsAt !== null && w.resetsAt <= now) return undefined // already reset
+  if (!w || isWindowExpired(w, now)) return undefined
   return w
 }
 
@@ -271,9 +270,8 @@ function weeklyResetOf(seat: Seat): number {
  *  given, windows whose reset time has already passed are ignored (Orca 1.4.320 #77788). */
 export function headroom(seat: Pick<Seat, 'usage'>, config?: Pick<Config, 'modelWindowPolicy'>, model?: string, now?: number): number {
   if (!seat.usage.known) return 50
-  const used = (w: UsageWindow | undefined) => (!w || w.reset || (now !== undefined && w.resetsAt !== null && w.resetsAt <= now) ? 0 : w.usedPercent)
-  const m = model && config?.modelWindowPolicy !== 'ignore' ? used(bucketFor(seat.usage, model)) : 0
-  return 100 - Math.max(used(seat.usage.session), used(seat.usage.weekly), used(seat.usage.monthly), m)
+  const m = model && config?.modelWindowPolicy !== 'ignore' ? effectiveUsedPercent(bucketFor(seat.usage, model), now) : 0
+  return 100 - Math.max(effectiveUsedPercent(seat.usage.session, now), effectiveUsedPercent(seat.usage.weekly, now), effectiveUsedPercent(seat.usage.monthly, now), m)
 }
 
 /**
@@ -389,7 +387,7 @@ function duration(ms: number): string {
 export function levels(seat: Pick<Seat, 'usage'>, now: number, model?: string): string {
   const u = seat.usage
   if (!u.known) return 'no usage numbers yet'
-  const pct = (w: UsageWindow) => (w.reset || (w.resetsAt !== null && w.resetsAt <= now) ? 0 : Math.round(w.usedPercent))
+  const pct = (w: UsageWindow) => Math.round(effectiveUsedPercent(w, now))
   const parts: string[] = []
   if (u.session) parts.push(`5h ${pct(u.session)} %`)
   if (u.weekly) parts.push(`week ${pct(u.weekly)} %`)

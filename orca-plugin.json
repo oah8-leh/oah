@@ -3,7 +3,7 @@
   "id": "oah",
   "publisher": "oah8-leh",
   "name": "OAH (Orca Auto Hand-off)",
-  "version": "0.26.0",
+  "version": "0.26.1",
   "description": "Quota-aware terminal hand-offs for Claude, Codex and Antigravity, plus resilient local-model auto-continue recovery for OpenCode and Hermes. OAH reads Orca's account order and paused accounts, and handles early moves, fallback, reset waits and terminal cases Orca cannot move. Its name also echoes OA̍H, a Taigi Pe̍h-ōe-jī word meaning ‘alive’. Requires Orca's automatic account switching setting.",
   "author": {
     "name": "ngoohebi",
@@ -21,7 +21,7 @@
     "panels": [
       {
         "id": "seats",
-        "title": "OAH (Orca Auto Hand-off) v0.26.0",
+        "title": "OAH (Orca Auto Hand-off) v0.26.1",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -150,7 +150,7 @@
         "title": "Claude status line",
         "type": "boolean",
         "default": true,
-        "description": "Shows each account's usage at the bottom of Claude Code, in every workspace on this computer, in Orca terminals only (Claude started from another terminal shows just your own status line). A status line you already had keeps showing, with these rows below it. It goes in each workspace's .claude/settings.local.json; turning it off puts back what was there."
+        "description": "Shows each account's usage at the bottom of Claude Code, in every workspace on this computer, in Orca terminals only (Claude started from another terminal shows just your own status line). A status line you already had keeps showing, with these rows below it. It also installs OAH's StopFailure hook for instant rate-limit detection in each workspace's .claude/settings.local.json; turning it off removes both and puts back what was there."
       },
       {
         "key": "away_minutes",

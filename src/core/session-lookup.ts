@@ -17,6 +17,9 @@ import { execFile } from 'node:child_process'
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import type { ClaudeLogin } from './types.ts'
+
+export type { ClaudeLogin }
 
 export type FoundSession = {
   sessionId: string
@@ -137,12 +140,10 @@ function paneProcess(all: readonly ClaudeProcess[], terminalId: string): ClaudeP
   return mine.length === 1 ? mine[0]! : null
 }
 
-export type ClaudeLogin = { email: string; organizationUuid?: string }
-
 /** The login metadata (email + optional organizationUuid) for this pane's running Claude process.
  *  No token or credential file is needed. Re-read on each check because /login can replace it
  *  without replacing the pane. */
-export async function readClaudeLoginInfo(
+export async function readClaudeLogin(
   terminalId: string,
   read: (path: string) => string | null,
   sys: ProcessSystem = nodeProcessSystem()
@@ -161,15 +162,6 @@ export async function readClaudeLoginInfo(
   } catch {
     return undefined
   }
-}
-
-/** The login email for this pane's running Claude process. */
-export async function readClaudeLogin(
-  terminalId: string,
-  read: (path: string) => string | null,
-  sys: ProcessSystem = nodeProcessSystem()
-): Promise<string | undefined> {
-  return (await readClaudeLoginInfo(terminalId, read, sys))?.email
 }
 
 /** The session of the pane's `claude` process: the newest transcript in its folder written since

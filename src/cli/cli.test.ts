@@ -288,7 +288,7 @@ test('resolveNodeRuntime handles Orca 1.4.321+ Bun AOT plugin host (orca-runtime
   )
 })
 
-test('F-04 & F-09: stop-failure reads ORCA_TERMINAL_HANDLE env; ensureDaemon keeps newer running oahd without downgrading', async () => {
+test('event stop-failure reads ORCA_TERMINAL_HANDLE from the environment', async () => {
   const seen: Record<string, unknown>[] = []
   const fakeClient = {
     home: '/tmp',
@@ -311,8 +311,9 @@ test('F-04 & F-09: stop-failure reads ORCA_TERMINAL_HANDLE env; ensureDaemon kee
     if (prevHandle === undefined) delete process.env.ORCA_TERMINAL_HANDLE
     else process.env.ORCA_TERMINAL_HANDLE = prevHandle
   }
+})
 
-  // F-09: OahClient.ensureDaemon must never stop/downgrade a strictly newer running daemon.
+test('OahClient.ensureDaemon keeps a strictly newer running oahd without downgrading', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'oah-client-newer-'))
   try {
     const client = new OahClient(dir)

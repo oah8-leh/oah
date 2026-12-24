@@ -2,7 +2,7 @@
 // "94 % used" says little, "94 % used and rising 1 point a minute" says about 6 minutes are left.
 // Observe only: nothing here decides a move. Kept under its own storage key (`usage-samples`),
 // apart from the rotator's state, and holds numbers and times only.
-import type { Seat, UsageWindow } from './types.ts'
+import { isWindowExpired, type Seat, type UsageWindow } from './types.ts'
 
 /** One reading of an account, as taken (not projected). `s`, `w`, `m`: percent used of the
  *  5-hour, weekly and model windows; `null` when the reading had none, or that window has been
@@ -105,7 +105,7 @@ export function sampleOf(seat: Pick<Seat, 'usage'>, now: number): Sample | null 
   const u = seat.usage
   if (!u.known || (u.source !== undefined && u.source !== 'live')) return null
   const level = (w: UsageWindow | undefined) =>
-    w && !w.reset && (w.resetsAt === null || w.resetsAt > now) && Number.isFinite(w.usedPercent) ? w.usedPercent : null
+    w && !isWindowExpired(w, now) && Number.isFinite(w.usedPercent) ? w.usedPercent : null
   const s = level(u.session)
   const w = level(u.weekly)
   const m = level(u.model)

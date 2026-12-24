@@ -8,7 +8,7 @@
 // The worker writes `~/.orca/account-rotator/status.tsv` whenever the snapshot changes; the script
 // reads it, so the line needs no CLI call and stays under Claude's status line budget.
 import { accountGroups, displayLabels } from './labels.ts'
-import type { Snapshot } from './types.ts'
+import { effectiveUsedPercent, type Snapshot, type UsageWindow } from './types.ts'
 
 export { displayLabels }
 
@@ -51,11 +51,8 @@ const PREVIOUS_KEY = 'accountRotatorPreviousStatusLine'
  *  sequence in an account's name would be run by it). */
 const clean = (s: unknown) => String(s ?? '').replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim()
 const pct = (n: number | undefined) => (typeof n === 'number' && Number.isFinite(n) ? String(Math.round(n)) : '-')
-const winPct = (w: { usedPercent: number; resetsAt?: number | null; reset?: boolean } | undefined, now: number) => {
-  if (!w || !Number.isFinite(w.usedPercent)) return undefined
-  if (w.reset || (typeof w.resetsAt === 'number' && w.resetsAt <= now)) return 0
-  return w.usedPercent
-}
+const winPct = (w: UsageWindow | undefined, now: number) =>
+  w && Number.isFinite(w.usedPercent) ? effectiveUsedPercent(w, now) : undefined
 
 export const DEFAULT_BAR_WIDTH = 8
 

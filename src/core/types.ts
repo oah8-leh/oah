@@ -25,6 +25,40 @@ export type UsageWindow = {
   reset?: true
 }
 
+/** True when a usage window has already reset (marked `reset` or its `resetsAt` is at or before `now`). */
+export function isWindowExpired(w: Pick<UsageWindow, 'resetsAt' | 'reset'> | undefined, now?: number): boolean {
+  if (!w) return false
+  if (w.reset) return true
+  return now !== undefined && typeof w.resetsAt === 'number' && w.resetsAt <= now
+}
+
+/** Effective used percentage for a window, treating missing or expired windows as 0 %. */
+export function effectiveUsedPercent(w: Pick<UsageWindow, 'usedPercent' | 'resetsAt' | 'reset'> | undefined, now?: number): number {
+  if (!w || isWindowExpired(w, now)) return 0
+  return w.usedPercent
+}
+
+/** Returns the usage window matching `rateLimitReachedType` (`session` | `weekly` | `monthly` | `model`). */
+export function windowForLimitType(
+  usage: Pick<SeatUsage, 'rateLimitReachedType' | 'session' | 'weekly' | 'monthly' | 'model'>
+): UsageWindow | undefined {
+  switch (usage.rateLimitReachedType) {
+    case 'session':
+      return usage.session
+    case 'weekly':
+      return usage.weekly
+    case 'monthly':
+      return usage.monthly
+    case 'model':
+      return usage.model
+    default:
+      return undefined
+  }
+}
+
+/** Verified Claude login metadata for a running pane (`email` lowercase + optional `organizationUuid`). */
+export type ClaudeLogin = { email: string; organizationUuid?: string }
+
 /** One model's own usage window on an account, by the model's name (`fable`, `opus`, …). */
 export type ModelWindow = UsageWindow & { name: string }
 

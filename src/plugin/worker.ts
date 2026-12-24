@@ -367,12 +367,15 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
     }
     // Run the agent itself, not a shell function of the same name that would pick another account.
     if (!event || typeof event.command !== 'string' || typeof event.agent !== 'string') return
-    if (reply.skipShellWrappers === false) return
-    let on: unknown
-    try {
-      on = await orca.settings?.get('skip_shell_wrappers')
-    } catch {}
-    if (on === false) return
+    if (typeof reply.skipShellWrappers === 'boolean') {
+      if (!reply.skipShellWrappers) return
+    } else {
+      let on: unknown
+      try {
+        on = await orca.settings?.get('skip_shell_wrappers')
+      } catch {}
+      if (on === false) return
+    }
     const command = skipShellWrappers(event.agent, event.command, { platform: process.platform, shell: process.env.SHELL })
     if (command !== undefined) return next({ ...event, command })
   })

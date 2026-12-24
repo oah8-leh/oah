@@ -75,7 +75,7 @@ export const BASIC_SETTINGS: SettingSpec[] = [
     renamed: { careful: 'ask' }
   },
   { key: 'direct_quota', title: 'Live quota', kind: 'boolean', default: true, help: "Fills the gaps in Orca's usage readings. Orca reads only the account in use, and only while you are using Orca; when its reading of an account is missing or old, OAH asks the provider directly, with the sign-in Orca saved for it (Claude at most every 15 minutes, the others every 10), so accounts not in use and the time you are away stay current too. Off: usage comes only from Orca. Not every service can: Antigravity only for the account signed in to Antigravity on this Mac, and never for an agent's own login." },
-  { key: 'console_statusline', title: 'Claude status line', kind: 'boolean', default: true, help: "Shows each account's usage at the bottom of Claude Code, in every workspace on this computer, in Orca terminals only (Claude started from another terminal shows just your own status line). A status line you already had keeps showing, with these rows below it. It goes in each workspace's .claude/settings.local.json; turning it off puts back what was there." }
+  { key: 'console_statusline', title: 'Claude status line', kind: 'boolean', default: true, help: "Shows each account's usage at the bottom of Claude Code, in every workspace on this computer, in Orca terminals only (Claude started from another terminal shows just your own status line). A status line you already had keeps showing, with these rows below it. It also installs OAH's StopFailure hook for instant rate-limit detection in each workspace's .claude/settings.local.json; turning it off removes both and puts back what was there." }
 ]
 
 /** Fine-tuning, folded away in the panel. */
