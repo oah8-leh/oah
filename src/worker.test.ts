@@ -96,6 +96,8 @@ function world(options: {
   failFocus?: (terminalId: string) => boolean
   /** Called when `orca terminal switch` runs for a terminal id. */
   onFocus?: (terminalId: string) => Promise<void> | void
+  /** Called right after `cli.select` switches an account. */
+  onSelect?: (provider: string, accountId: string) => void
   /** Called while git is read for a hand-off summary (live: a process each, up to seconds). */
   onGit?: () => void
   /** What `orca account list` answers, given what it would have answered (read on every list, so
@@ -204,6 +206,7 @@ function world(options: {
       if (options.failSelect?.includes(accountId)) throw new Error(`account ${accountId} needs sign-in`)
       if (provider === 'claude') claudeActive = accountId === 'system' ? null : accountId
       if (provider === 'codex') codexActive = accountId === 'system' ? null : accountId
+      options.onSelect?.(provider, accountId)
       return { keptRunningSessions: !!selectOptions?.keepRunningSessions && !options.noKeepOption }
     },
     async closeTerminal(id) {
@@ -11089,4 +11092,237 @@ test('Orca 1.4.310 compatibility: Claude systemDefaultNeedsSignIn marks the syst
   assert.equal(c1.active, true)
   assert.equal(c1.usage.reason, 'sign-in')
   assert.equal(isEligible(c1, undefined, 1_000_000), false)
+})
+
+test('Orca setup re-checks on tab/session switch and focus poll on the same host, and forces refresh when switching to a held paired server', async () => {
+  let localReady = false
+  let remoteReady = false
+  let activeTab = { id: 'tab-1', kind: 'terminal' as const, terminalId: 'tl1', agent: 'claude' }
+  const w = twoServers({
+    panes: [
+      { terminalId: 'tl1', agent: 'claude', state: 'done', sessionId: 'sl1', ws: 'w-local' },
+      { terminalId: 'tl2', agent: 'codex', state: 'done', sessionId: 'sl2', ws: 'w-local' },
+      { terminalId: 'tr1', agent: 'claude', state: 'done', sessionId: 'sr1', ws: 'w-remote' }
+    ],
+    tails: {},
+    orcaSwitchesChatsAtLimit: async (server) => (server === 'remote-box' ? remoteReady : localReady)
+  })
+  w.cli.focusedTab = async () => activeTab
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    await worker.request('rotator.focus', {})
+    assert.equal(w.rotator.snapshot().held, 'orca-account-switching')
+
+    // Enable Orca account switching locally and switch tabs within the same workspace:
+    // even within the 5 s cache window, switching tabs forces a re-check and unlocks immediately.
+    localReady = true
+    activeTab = { id: 'tab-2', kind: 'terminal', terminalId: 'tl2', agent: 'codex' }
+    await worker.request('rotator.focus', {})
+    assert.equal(w.rotator.snapshot().held, undefined)
+
+    // Switch to remote-box while it is still unconfigured -> held.
+    w.focus('w-remote')
+    await worker.emit('workspace.changed', { context: { workspaceId: 'w-remote', branch: 'main', displayName: 'w-remote', terminals: [] } })
+    assert.equal(w.rotator.snapshot().server, 'remote-box')
+    assert.equal(w.rotator.snapshot().held, 'orca-account-switching')
+
+    // Switch back to local, enable remote-box, and switch back to remote-box within the 5 s cache:
+    // switching to a held server forces a fresh check instead of returning stale false.
+    w.focus('w-local')
+    await worker.emit('workspace.changed', { context: { workspaceId: 'w-local', branch: 'main', displayName: 'w-local', terminals: [] } })
+    assert.equal(w.rotator.snapshot().held, undefined)
+
+    remoteReady = true
+    w.focus('w-remote')
+    await worker.emit('workspace.changed', { context: { workspaceId: 'w-remote', branch: 'main', displayName: 'w-remote', terminals: [] } })
+    assert.equal(w.rotator.snapshot().server, 'remote-box')
+    assert.equal(w.rotator.snapshot().held, undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Orca 1.4.317–1.4.320 compatibility: monthly quota parsing, stale pre-login sign-out filtering, and signedOutAt handling', async () => {
+  const { parseAccounts } = await import('./core/accounts.ts')
+  const { isEligible } = await import('./core/selector.ts')
+  const now = 1_790_000_000_000
+  const parsed = parseAccounts({
+    claude: {
+      activeAccountId: 'ent',
+      accounts: [
+        { id: 'ent', email: 'ent@example.test' },
+        { id: 'fresh', email: 'fresh@example.test', lastAuthenticatedAt: now }
+      ]
+    },
+    codex: {
+      activeAccountId: 'k1',
+      accounts: [
+        { id: 'k1', email: 'k1@example.test' },
+        { id: 'k2', email: 'k2@example.test', lastAuthenticatedAt: now - 60_000 }
+      ]
+    },
+    rateLimits: {
+      claude: {
+        provider: 'claude',
+        status: 'ok',
+        session: null,
+        weekly: null,
+        monthly: { usedPercent: 45, resetsAt: now + 86_400_000 },
+        updatedAt: now
+      },
+      inactiveClaudeAccounts: [
+        {
+          accountId: 'fresh',
+          rateLimits: {
+            provider: 'claude',
+            status: 'unavailable',
+            updatedAt: now - 10_000,
+            usageMetadata: { failureKind: 'missing-credentials', signedOutAt: now - 10_000 }
+          }
+        }
+      ],
+      codex: {
+        provider: 'codex',
+        status: 'ok',
+        session: { usedPercent: 10, resetsAt: now + 3_600_000 },
+        updatedAt: now
+      },
+      inactiveCodexAccounts: [
+        {
+          accountId: 'k2',
+          rateLimits: {
+            provider: 'codex',
+            status: 'error',
+            error: 'Sign in required',
+            updatedAt: now,
+            usageMetadata: { failureKind: 'other', signedOutAt: now }
+          }
+        }
+      ]
+    }
+  })
+
+  const ent = parsed.seats.find((s) => s.key === 'claude:ent')!
+  assert.equal(ent.usage.known, true)
+  assert.equal(ent.usage.monthly?.usedPercent, 45)
+
+  // Stale pre-login unavailable/sign-out reading older than lastAuthenticatedAt is ignored.
+  const fresh = parsed.seats.find((s) => s.key === 'claude:fresh')!
+  assert.equal(fresh.usage.reason, 'not-reported')
+  assert.equal(isEligible(fresh, undefined, now), true)
+
+  // Confirmed signedOutAt newer than lastAuthenticatedAt marks the account sign-in.
+  const k2 = parsed.seats.find((s) => s.key === 'codex:k2')!
+  assert.equal(k2.usage.reason, 'sign-in')
+  assert.equal(isEligible(k2, undefined, now), false)
+})
+
+test('Orca 1.4.320 compatibility: handing-off terminal already moved by Orca on host account switch settles cleanly as moved by Orca', async () => {
+  const seats: Record<string, string> = { t1: 'claude:c1' }
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    activeTerminals: ['t1'],
+    orcaVersion: '1.4.320',
+    orcaPaneSeats: () => ({ ...seats }),
+    orcaSwitchesChatsAtLimit: async () => true,
+    onSelect: (provider, accountId) => {
+      // Simulate Orca 1.4.320 watchManualAccountSwitches immediately restarting t1 onto the picked account.
+      seats.t1 = `${provider}:${accountId}`
+      w.panes[0]!.state = 'working'
+    }
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    const { message } = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' } })
+    assert.match(message, /Orca moved this session to/)
+    assert.equal(w.host.callsOf('terminal.close').length, 0, 'OAH must not close a pane Orca 1.4.320 already moved')
+    assert.equal(w.host.callsOf('agent.resume').length, 0, 'OAH must not double-resume a session Orca 1.4.320 already moved')
+    const snap = w.rotator.snapshot()
+    assert.equal(snap.waiting.length, 0)
+    const moved = movedByOrca(w)
+    assert.equal(moved.length, 1)
+    assert.equal(moved[0]?.from, 'claude:c1')
+    assert.equal(moved[0]?.to, 'claude:c2')
+    assert.equal(stored(w).health['claude:c2']?.cooldownUntil, undefined, 'target account must not be cooled down')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Orca 1.4.320 compatibility: automatic wake handoff settles cleanly when selectOn causes Orca to restart the terminal before lastLook finishes', async () => {
+  const seats: Record<string, string> = { t1: 'claude:c1' }
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    orcaVersion: '1.4.320',
+    orcaPaneSeats: () => ({ ...seats }),
+    orcaSwitchesChatsAtLimit: async () => true,
+    onSelect: (provider, accountId) => {
+      seats.t1 = `${provider}:${accountId}`
+      w.panes[0]!.state = 'working'
+    }
+  })
+  const worker = await w.mount()
+  try {
+    const state = (w.rotator as any).state as RotatorState
+    state.waiting.push({
+      terminalId: 't1',
+      workspaceId: 'w1',
+      agent: 'claude',
+      sessionId: 's1',
+      fromSeat: 'claude:c1',
+      wakeAt: 1,
+      reason: 'rate_limit'
+    })
+    await w.rotator.tick()
+    assert.equal(w.host.callsOf('terminal.close').length, 0)
+    assert.equal(w.host.callsOf('agent.resume').length, 0)
+    assert.equal(w.rotator.snapshot().waiting.length, 0)
+    const moved = movedByOrca(w)
+    assert.equal(moved.length, 1)
+    assert.equal(moved[0]?.from, 'claude:c1')
+    assert.equal(moved[0]?.to, 'claude:c2')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Orca 1.4.320 compatibility: wake settles a waiting terminal already moved in place onto another account by Orca', async () => {
+  const seats: Record<string, string> = { t1: 'claude:c1' }
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: ['⏺ Continued and finished.', '❯'] },
+    orcaVersion: '1.4.320',
+    orcaPaneSeats: () => ({ ...seats }),
+    orcaSwitchesChatsAtLimit: async () => true
+  })
+  const worker = await w.mount()
+  try {
+    // Park t1 as waiting on c1, then simulate Orca 1.4.320 moving t1 in place onto c2
+    // and finishing its continued turn so it is idle (`done`) again on the same terminalId.
+    const state = (w.rotator as any).state as RotatorState
+    state.waiting.push({
+      terminalId: 't1',
+      workspaceId: 'w1',
+      agent: 'claude',
+      sessionId: 's1',
+      fromSeat: 'claude:c1',
+      wakeAt: 1,
+      reason: 'rate_limit'
+    })
+    seats.t1 = 'claude:c2'
+    await w.rotator.tick()
+    assert.equal(w.host.callsOf('terminal.close').length, 0)
+    assert.equal(w.host.callsOf('terminal.sendText').length, 0)
+    assert.equal(w.rotator.snapshot().waiting.length, 0)
+    const moved = movedByOrca(w)
+    assert.equal(moved.length, 1)
+    assert.equal(moved[0]?.from, 'claude:c1')
+    assert.equal(moved[0]?.to, 'claude:c2')
+  } finally {
+    await worker.deactivate()
+  }
 })

@@ -59,18 +59,30 @@ function readKeychainSecret(service: string, account?: string): Promise<string> 
 }
 
 export function parseClaudeOAuthQuota(payload: Json, now: number): SeatUsage {
-  const window = (value: Json | null | undefined) => parseWindow({ percent: value?.utilization, resets_at: value?.resets_at })
+  const window = (value: Json | null | undefined) =>
+    parseWindow({ percent: value?.utilization ?? value?.used_percentage ?? value?.percent, resets_at: value?.resets_at })
   const session = window(payload?.five_hour)
   const weekly = window(payload?.seven_day)
-  // Every model's own weekly bucket (`seven_day_opus`, …) is kept; `model` is the fullest.
+  // Every model's own weekly bucket (`seven_day_opus`, `fable_weekly`, `limits` weekly_scoped, …)
+  // is kept; `model` is the fullest.
   const buckets: ModelWindow[] = []
+  const addBucket = (name: string, usage: UsageWindow | undefined) => {
+    if (usage && !buckets.some((b) => b.name === name)) buckets.push({ ...usage, name })
+  }
+  for (const limit of Array.isArray(payload?.limits) ? payload.limits : []) {
+    if (limit?.kind !== 'weekly_scoped') continue
+    const modelName = typeof limit?.scope?.model?.display_name === 'string' ? limit.scope.model.display_name.trim().toLowerCase() : ''
+    if (!modelName) continue
+    addBucket(modelName, parseWindow({ percent: limit.percent, resets_at: limit.resets_at }))
+  }
+  addBucket('fable', window(payload?.fable_weekly))
+  addBucket('fable', window(payload?.fable_seven_day))
   for (const [key, raw] of Object.entries(payload ?? {})) {
     const match = key.match(/^seven_day_([a-z0-9_-]+)$/i)
     if (!match) continue
     const name = match[1]!.toLowerCase()
     if (name === 'oauth_apps') continue
-    const usage = window(raw as Json | null | undefined)
-    if (usage) buckets.push({ ...usage, name })
+    addBucket(name, window(raw as Json | null | undefined))
   }
   return {
     known: !!(session || weekly || buckets.length),
@@ -290,10 +302,13 @@ function antigravityNativeQuota(now: () => number, backoff: QuotaBackoff) {
   }
 }
 
+/** Shortest Codex billing month (28 days minus 1 h DST, Orca 1.4.320 #76714). */
+const MIN_CODEX_MONTHLY_SECONDS = (28 * 24 - 1) * 3600
+
 /** Parses ChatGPT's `GET /backend-api/wham/usage` (what Codex itself shows) into a `SeatUsage`:
  *  `rate_limit.primary_window` and `secondary_window`, each with `used_percent`, `reset_at`
- *  (epoch seconds) or `reset_after_seconds`, and `limit_window_seconds`; a window of a week or
- *  more is the weekly one, a shorter one the session. */
+ *  (epoch seconds) or `reset_after_seconds`, and `limit_window_seconds`; a window of ~28+ days
+ *  is monthly, ~7 days is weekly (allowing short weeks), and a shorter one is the session. */
 export function parseCodexUsage(payload: Json, now: number): SeatUsage {
   const usage: SeatUsage = { known: false, source: 'live', origin: 'codex-profile', updatedAt: now, asOf: now }
   const rateLimit = payload?.rate_limit
@@ -304,12 +319,13 @@ export function parseCodexUsage(payload: Json, now: number): SeatUsage {
       ? raw.reset_at * 1000
       : typeof raw.reset_after_seconds === 'number' && raw.reset_after_seconds >= 0 ? now + raw.reset_after_seconds * 1000 : null
     const window = { usedPercent: Math.min(100, Math.max(0, used)), resetsAt }
-    const weekly = typeof raw.limit_window_seconds === 'number' && raw.limit_window_seconds >= 6.5 * 86_400
-    if (weekly) usage.weekly = window
+    const seconds = typeof raw.limit_window_seconds === 'number' ? raw.limit_window_seconds : 0
+    if (seconds >= MIN_CODEX_MONTHLY_SECONDS) usage.monthly = window
+    else if (seconds >= 6.5 * 86_400) usage.weekly = window
     else usage.session = window
   }
   if (rateLimit?.allowed === false || rateLimit?.limit_reached === true) usage.ordinaryUsageAllowed = false
-  usage.known = !!(usage.session || usage.weekly) || usage.ordinaryUsageAllowed === false
+  usage.known = !!(usage.session || usage.weekly || usage.monthly) || usage.ordinaryUsageAllowed === false
   if (!usage.known) usage.reason = 'not-reported'
   return usage
 }

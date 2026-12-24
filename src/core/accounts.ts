@@ -23,12 +23,14 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsa
   }
   const session = win(r.session)
   const weekly = win(r.weekly)
+  const monthly = win(r.monthly)
   const ordinaryAllowed = typeof r.ordinaryUsageAllowed === 'boolean' ? r.ordinaryUsageAllowed : undefined
   const limitType = typeof r.rateLimitReachedType === 'string' && r.rateLimitReachedType.trim() ? r.rateLimitReachedType.trim() : undefined
-  const known = r.status === 'ok' && (!!(session || weekly) || ordinaryAllowed === false)
+  const known = r.status === 'ok' && (!!(session || weekly || monthly) || ordinaryAllowed === false)
   const usage: SeatUsage = { known, source: known ? 'live' : 'unknown' }
   if (session) usage.session = session
   if (weekly) usage.weekly = weekly
+  if (monthly) usage.monthly = monthly
   if (ordinaryAllowed !== undefined) usage.ordinaryUsageAllowed = ordinaryAllowed
   if (limitType) usage.rateLimitReachedType = limitType
   if (typeof r.updatedAt === 'number') usage.updatedAt = r.updatedAt
@@ -47,6 +49,7 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsa
     // ("Codex access token expired; usage updates the next time Codex runs").
     const kind = typeof r.usageMetadata?.failureKind === 'string' ? r.usageMetadata.failureKind : undefined
     const errText = typeof r.error === 'string' ? r.error : ''
+    const signedOut = typeof r.usageMetadata?.signedOutAt === 'number' && Number.isFinite(r.usageMetadata.signedOutAt)
     const looksAuth = !kind && /not signed in|authentication required|re-authenticate|token.*expired|invalid.*key|unauthenticated/i.test(errText)
     usage.reason =
       row?.isFetching || r.status === 'fetching'
@@ -55,7 +58,7 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsa
           ? 'stale-token'
           : kind === 'rate-limited'
             ? 'rate-limited'
-            : kind === 'missing-credentials' || looksAuth
+            : kind === 'missing-credentials' || signedOut || looksAuth
               ? 'sign-in'
               : r.status === 'error'
                 ? 'error'
@@ -67,10 +70,24 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsa
   return usage
 }
 
-function inactiveUsage(list: unknown, accountId: string): SeatUsage {
+function inactiveUsage(list: unknown, accountId: string, lastAuthenticatedAt?: number): SeatUsage {
   if (!Array.isArray(list)) return { known: false, source: 'unknown', reason: 'not-reported' }
   const row = list.find((r: Json) => r && typeof r === 'object' && r.accountId === accountId)
-  return row ? usageFrom(row.rateLimits, row) : { known: false, source: 'unknown', reason: 'not-reported' }
+  if (!row) return { known: false, source: 'unknown', reason: 'not-reported' }
+  // Orca 1.4.317 (#74830): an inactive account can keep its pre-login unavailable/sign-out result
+  // until the next usage check. Ignore stale failure/unavailable readings older than the latest login.
+  const rl = row.rateLimits
+  if (
+    rl &&
+    typeof rl === 'object' &&
+    rl.status !== 'ok' &&
+    typeof rl.updatedAt === 'number' &&
+    typeof lastAuthenticatedAt === 'number' &&
+    rl.updatedAt < lastAuthenticatedAt
+  ) {
+    return { known: false, source: 'unknown', reason: 'not-reported' }
+  }
+  return usageFrom(rl, row)
 }
 
 const lower = (s: unknown) => (typeof s === 'string' ? s.toLowerCase() : undefined)
@@ -115,7 +132,7 @@ export function parseAccounts(result: Json): AccountView {
           ? { known: false, source: 'unknown', reason: 'sign-in', detail: 'Sign in again in Orca Settings → AI Provider Accounts' }
           : isActive
             ? usageFrom(rl[provider], undefined, a.id)
-            : inactiveUsage(inactive, a.id)
+            : inactiveUsage(inactive, a.id, typeof a.lastAuthenticatedAt === 'number' ? a.lastAuthenticatedAt : undefined)
       const seat: Seat = {
         key: `${provider}:${a.id}`,
         provider,

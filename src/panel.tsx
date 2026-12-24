@@ -330,6 +330,7 @@ function NoteLine({ at }: { at?: string }) {
  *  answer. (A workspace or agent change is pushed by the worker at once anyway.) */
 const FOCUS_POLL_MS = 1_000
 const FOCUS_POLL_MAX_MS = 10_000
+const SETUP_POLL_MAX_MS = 3_000
 
 export function setup(ctx: PanelContext): void {
   opening++
@@ -363,17 +364,25 @@ export function setup(ctx: PanelContext): void {
   const poll = (wait: number): void => {
     timer = setTimeout(async () => {
       let moved = false
+      const beforeServer = read(snapshot)?.server
+      const beforeHeld = read(snapshot)?.held
       try {
         const { focused } = await plugin.request('rotator.focus', {})
         const current = read(snapshot)
-        if (!closed && current && current.focused !== focused) {
-          moved = true
-          show({ ...current, focused })
+        if (!closed && current) {
+          if (current.focused !== focused) {
+            moved = true
+            show({ ...current, focused })
+          } else if (current.server !== beforeServer || current.held !== beforeHeld) {
+            moved = true
+          }
         }
       } catch {
         // The worker may be restarting; ask again later.
       }
-      if (!closed) poll(moved ? FOCUS_POLL_MS : Math.min(wait * 2, FOCUS_POLL_MAX_MS))
+      const heldForSetup = read(snapshot)?.held === 'orca-account-switching'
+      const maxWait = heldForSetup ? SETUP_POLL_MAX_MS : FOCUS_POLL_MAX_MS
+      if (!closed) poll(moved ? FOCUS_POLL_MS : Math.min(wait * 2, maxWait))
     }, wait)
     // Never keep a Node host (the test runner) alive for the poll.
     unrefTimer(timer)
@@ -486,7 +495,7 @@ type SeatStatus = { tone: Tone; word: string; filled: boolean; dim?: boolean }
  *  account new sessions start on is not the one in use, and says so. */
 function seatStatus(seat: SeatRow, now: number, elsewhere = false): SeatStatus {
   if (seat.cooldownUntil && seat.cooldownUntil > now) return { tone: 'danger', word: 'limited', filled: true }
-  const left = minLeft(seat)
+  const left = minLeft(seat, now)
   if (left !== undefined && left <= 10) return { tone: 'danger', word: 'drained', filled: true }
   if (left !== undefined && left <= 20) return { tone: 'warning', word: 'low', filled: true }
   if (seat.inUse) return { tone: 'success', word: 'active', filled: true }

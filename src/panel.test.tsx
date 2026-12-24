@@ -140,7 +140,7 @@ test('worker pushes keep the panel current; waiting sessions are called out', as
   await view.press({ text: 'Cancel' })
   assert.deepEqual(cancelled, ['t1'])
   await view.post('rotator.changed', snapshot({ paused: true }))
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.23.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.24.0' }), false)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -294,7 +294,7 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   const state = () => view.find({ text: /^(Early hand-offs on|Early once you step away|At limit only|Paused)$/ })
   assert.equal(state()?.text, 'Early hand-offs on')
   assert.equal(state()?.props.tone, 'success')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.23.0' }), true)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.24.0' }), true)
   await view.post('rotator.changed', snapshot({ mode: 'smart', userHere: true }))
   assert.equal(state()?.text, 'Early once you step away')
   assert.equal(state()?.props.tone, 'success')
@@ -304,9 +304,9 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   await view.post('rotator.changed', snapshot({ mode: 'smart', paused: true }))
   assert.equal(state()?.text, 'Paused')
   assert.equal(state()?.props.tone, 'warning')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.23.0' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.24.0' }), false)
   // The first line is named as the panel is in Orca's sidebar; refresh beside the state.
-  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.23.0' }))
+  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.24.0' }))
   assert.ok(view.find({ label: 'Refresh usage' }))
   await view.unmount()
 })
@@ -637,9 +637,10 @@ test('"Yes, hand off" gives the worker longer than the 30 s a request gets by de
   await view.unmount()
 })
 
-test('the focus poll asks every second, and again only after its answer; it follows a change of tab', async () => {
-  // The poll's timers (the long ones the panel itself sets) are held here and fired by hand;
-  // every other timer, Orca's own included, runs as usual.
+/** Holds the panel's own poll timers (>= 1 s) so tests can fire them one at a time while leaving other timers real. */
+async function withPollTimers(
+  run: (timers: { held: { fn: () => void; ms: number }[]; settle: () => Promise<void>; fire: () => Promise<number> }) => Promise<void>
+): Promise<void> {
   const g = globalThis as unknown as { setTimeout: (fn: () => void, ms?: number) => unknown }
   const real = g.setTimeout
   const held: { fn: () => void; ms: number }[] = []
@@ -650,7 +651,24 @@ test('the focus poll asks every second, and again only after its answer; it foll
     }
     return real(fn, ms)
   }
+  const settle = () => new Promise<void>((resolve) => real(resolve, 5))
+  /** Fires the one timer the poll holds and returns how long it had asked to wait. */
+  const fire = async () => {
+    assert.equal(held.length, 1, `timers held: ${held.map((h) => h.ms).join(',')}`)
+    const { fn, ms } = held.shift()!
+    fn()
+    await settle()
+    return ms
+  }
   try {
+    await run({ held, settle, fire })
+  } finally {
+    g.setTimeout = real
+  }
+}
+
+test('the focus poll asks every second, and again only after its answer; it follows a change of tab', async () => {
+  await withPollTimers(async ({ held, settle, fire }) => {
     let asked = 0
     let answer: (focused: 'claude' | 'codex') => void = () => undefined
     const host = mockHost({
@@ -666,15 +684,6 @@ test('the focus poll asks every second, and again only after its answer; it foll
       }
     })
     const view = await mount(panel, { host })
-    const settle = () => new Promise<void>((resolve) => real(resolve, 5))
-    /** Fires the one timer the poll holds and returns how long it had asked to wait. */
-    const fire = async () => {
-      assert.equal(held.length, 1, `timers held: ${held.map((h) => h.ms).join(',')}`)
-      const { fn, ms } = held.shift()!
-      fn()
-      await settle()
-      return ms
-    }
     assert.equal(await fire(), 1_000)
     assert.equal(asked, 1)
     // The worker has not answered (live: a CLI process per answer): nothing is asked meanwhile.
@@ -704,22 +713,47 @@ test('the focus poll asks every second, and again only after its answer; it foll
     assert.equal(held.length, 0)
     assert.equal(asked, 7)
     assert.deepEqual(view.errors, [])
-  } finally {
-    g.setTimeout = real
-  }
+  })
+})
+
+test('focus poll caps backoff at 3 s while waiting for Orca account switching setup and resets when unlocked', async () => {
+  await withPollTimers(async ({ settle, fire }) => {
+    let answer: () => void = () => undefined
+    const host = mockHost({
+      requests: {
+        'rotator.snapshot': () => snapshot({ focused: 'claude', held: 'orca-account-switching' }),
+        'rotator.consoleLine': () => ({ installed: false, workspace: 'app' }),
+        'rotator.focus': () =>
+          new Promise<{ focused: 'claude' }>((resolve) => {
+            answer = () => resolve({ focused: 'claude' })
+          })
+      }
+    })
+    const view = await mount(panel, { host })
+    assert.equal(await fire(), 1_000)
+    answer()
+    await settle()
+    assert.equal(await fire(), 2_000)
+    answer()
+    await settle()
+    assert.equal(await fire(), 3_000)
+    answer()
+    await settle()
+    assert.equal(await fire(), 3_000)
+    // Unlocking during focus poll resets backoff to 1 s.
+    const posted = view.post('rotator.changed', snapshot({ focused: 'claude' }))
+    answer()
+    await posted
+    await settle()
+    assert.equal(await fire(), 1_000)
+    answer()
+    await settle()
+    await view.unmount()
+    assert.deepEqual(view.errors, [])
+  })
 })
 
 test('panel highlights all supported Orca providers and removes on-screen marker and accent border when tab is unsupported', async () => {
-  const g = globalThis as unknown as { setTimeout: (fn: () => void, ms?: number) => unknown }
-  const real = g.setTimeout
-  const held: { fn: () => void; ms: number }[] = []
-  g.setTimeout = (fn, ms) => {
-    if (typeof ms === 'number' && ms >= 1_000 && /[\\/]panel\.tsx/.test(new Error().stack ?? '')) {
-      held.push({ fn, ms })
-      return { unref() {} }
-    }
-    return real(fn, ms)
-  }
   const allSeats: Snapshot['seats'] = [
     { key: 'claude:c1', provider: 'claude', accountId: 'c1', label: 'c1@example.test', active: true, usage: { known: true, session: { usedPercent: 10, resetsAt: null } } },
     { key: 'codex:x1', provider: 'codex', accountId: 'x1', label: 'x1@example.test', active: true, usage: { known: true, session: { usedPercent: 10, resetsAt: null } } },
@@ -727,7 +761,7 @@ test('panel highlights all supported Orca providers and removes on-screen marker
   ]
   const accentBoxes = (view: Awaited<ReturnType<typeof mount>>) =>
     drawn(view.tree()).filter((n) => n.type === 'Box' && n.props.border === 'accent')
-  try {
+  await withPollTimers(async ({ fire }) => {
     let nextFocus: { focused?: 'claude' | 'codex' | 'antigravity' } = { focused: 'claude' }
     const host = mockHost({
       requests: {
@@ -737,12 +771,8 @@ test('panel highlights all supported Orca providers and removes on-screen marker
       }
     })
     const view = await mount(panel, { host })
-    const settle = () => new Promise<void>((resolve) => real(resolve, 5))
     const pollOnce = async () => {
-      assert.equal(held.length, 1)
-      const { fn } = held.shift()!
-      fn()
-      await settle()
+      await fire()
       await view.settled()
     }
     // Initial: Claude is on screen and outlined in accent.
@@ -770,9 +800,7 @@ test('panel highlights all supported Orca providers and removes on-screen marker
 
     await view.unmount()
     assert.deepEqual(view.errors, [])
-  } finally {
-    g.setTimeout = real
-  }
+  })
 })
 
 test('History says reasons and results in words, and shows unsent text that could not be put back, to copy', async () => {

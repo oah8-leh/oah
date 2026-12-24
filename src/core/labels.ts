@@ -101,9 +101,11 @@ export function percentLeft(usedPercent: number | undefined): number | undefined
   return Math.min(100, Math.max(0, Math.floor(100 - usedPercent)))
 }
 
-/** The least headroom across an account's windows. */
-export function minLeft(seat: Pick<SeatRow, 'usage'>): number | undefined {
+/** The least headroom across an account's windows. When `now` is given, a window whose
+ *  `resetsAt` has already passed is ignored (Orca 1.4.320 #77788). */
+export function minLeft(seat: Pick<SeatRow, 'usage'>, now?: number): number | undefined {
   const lefts = [seat.usage.session, seat.usage.weekly, seat.usage.monthly]
+    .filter((w) => !(w && now !== undefined && typeof w.resetsAt === 'number' && w.resetsAt <= now))
     .map((w) => percentLeft(w?.usedPercent))
     .filter((n): n is number => n !== undefined)
   return lefts.length ? Math.min(...lefts) : undefined
@@ -118,14 +120,14 @@ export function seatOrder(now: number) {
     if (seat.inUse) return -1
     if (seat.active) return 0
     if (seat.cooldownUntil && seat.cooldownUntil > now) return 2
-    const left = minLeft(seat)
+    const left = minLeft(seat, now)
     return left !== undefined && left <= 10 ? 2 : 1
   }
   return (a: Pick<SeatRow, 'active' | 'inUse' | 'usage' | 'cooldownUntil'>, b: Pick<SeatRow, 'active' | 'inUse' | 'usage' | 'cooldownUntil'>) => {
     const byRank = rank(a) - rank(b)
     if (byRank !== 0) return byRank
-    const la = minLeft(a)
-    const lb = minLeft(b)
+    const la = minLeft(a, now)
+    const lb = minLeft(b, now)
     if (la === lb) return 0
     if (la === undefined) return 1
     if (lb === undefined) return -1
@@ -167,8 +169,10 @@ export function levelWords(seat: Pick<Seat, 'usage'> | undefined, now?: number):
   }
   const s = pct(seat.usage.session)
   const w = pct(seat.usage.weekly)
+  const mo = pct(seat.usage.monthly)
   if (s !== undefined) parts.push(`${s} % of 5h`)
   if (w !== undefined) parts.push(`${w} % of the week`)
+  if (mo !== undefined) parts.push(`${mo} % of the month`)
   return parts.length ? `used ${parts.join(', ')}` : ''
 }
 

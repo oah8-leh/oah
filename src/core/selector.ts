@@ -129,13 +129,16 @@ export function exhausted(seat: Seat, now: number, _config?: Config): boolean {
   return full(seat.usage.session, now) || full(seat.usage.weekly, now) || full(seat.usage.monthly, now)
 }
 
-/** Lower is better (the headroom gap). Unknown usage counts as the middle. */
-export function load(seat: Seat): number {
+/** Lower is better (the headroom gap). Unknown usage counts as the middle. When `now` is given,
+ *  windows whose reset time has already passed are ignored (Orca 1.4.320 #77788). */
+export function load(seat: Seat, now?: number): number {
   if (!seat.usage.known) return 50
+  const used = (w: { usedPercent: number; resetsAt: number | null; reset?: boolean } | undefined) =>
+    !w || w.reset || (now !== undefined && w.resetsAt !== null && w.resetsAt <= now) ? 0 : w.usedPercent
   return Math.max(
-    seat.usage.weekly?.usedPercent ?? 0,
-    seat.usage.monthly?.usedPercent ?? 0,
-    (seat.usage.session?.usedPercent ?? 0) / 2
+    used(seat.usage.weekly),
+    used(seat.usage.monthly),
+    used(seat.usage.session) / 2
   )
 }
 
@@ -150,11 +153,13 @@ export function load(seat: Seat): number {
  * `load` halves 5-hour use, so a seat at 97 % of its 5-hour window would otherwise fail the gap
  * against any target with moderate weekly use, and never leave before the limit.
  */
-export function enoughGap(from: Seat | undefined, to: Seat, config: Config, low = false, /** The model the session runs, when known: its own window counts as the others do (`rotate`). */ model?: string): boolean {
+export function enoughGap(from: Seat | undefined, to: Seat, config: Config, low = false, /** The model the session runs, when known: its own window counts as the others do (`rotate`). */ model?: string, now?: number): boolean {
   if (!from) return true
-  const own = model && config.modelWindowPolicy === 'rotate' ? (bucketFor(from.usage, model)?.usedPercent ?? 0) : 0
+  const used = (w: { usedPercent: number; resetsAt: number | null; reset?: boolean } | undefined) =>
+    !w || w.reset || (now !== undefined && w.resetsAt !== null && w.resetsAt <= now) ? 0 : w.usedPercent
+  const own = model && config.modelWindowPolicy === 'rotate' ? used(bucketFor(from.usage, model)) : 0
   const worst = from.usage.known
-    ? Math.max(from.usage.session?.usedPercent ?? 0, from.usage.weekly?.usedPercent ?? 0, from.usage.monthly?.usedPercent ?? 0, own)
+    ? Math.max(used(from.usage.session), used(from.usage.weekly), used(from.usage.monthly), own)
     : 0
   if (!to.usage.known) return worst >= 100
   // Only Orca's live numbers are compared: a remembered reading ("reset since", a few hours old)
@@ -162,8 +167,8 @@ export function enoughGap(from: Seat | undefined, to: Seat, config: Config, low 
   const live = (s: Seat) => s.usage.known && (s.usage.source === undefined || s.usage.source === 'live')
   if (!live(from) || !live(to)) return true
   if (worst >= 100) return true
-  if (low) return headroom(to, config, model) >= config.minHeadroomGap
-  return load(from) - load(to) >= config.minHeadroomGap
+  if (low) return headroom(to, config, model, now) >= config.minHeadroomGap
+  return load(from, now) - load(to, now) >= config.minHeadroomGap
 }
 
 export type PickOptions = {
@@ -239,7 +244,7 @@ export function pickNext(
     const closedOnly = pool.filter((s) => circuitState(health[s.key], now) === 'closed')
     if (closedOnly.length > 0) pool = closedOnly
   }
-  if (smart) return rank(pool.map((s) => candidates.get(s)!), config)[0]!.seat
+  if (smart) return rank(pool.map((s) => candidates.get(s)!), config, now)[0]!.seat
   // The account order is a ranking: the highest account in it that is known to have room, or is
   // presumed reset (the same accounts a running session goes back to, `preferredOver`). So a
   // session on the second account goes to the first when that is free again, not on to the third

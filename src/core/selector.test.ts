@@ -205,6 +205,20 @@ test('headroom gap: a threshold move needs a clearly better seat; exhausted seat
   assert.equal(enoughGap(seat('a', 97, 30), seat('b', 5, 91), cfg(), true), false)
   assert.equal(enoughGap(seat('a', 97, 30), seat('b', 95, 10), cfg(), true), false)
   assert.equal(enoughGap(seat('a', 97, 30), { ...seat('b', 0, 0), usage: { known: false } }, cfg(), true), false)
+  // Orca 1.4.320 (#77788): an elapsed 5-hour window is ignored when `now` is passed.
+  const elapsedTarget = {
+    key: 'b',
+    provider: 'claude' as const,
+    accountId: 'b',
+    label: 'b',
+    active: false,
+    usage: {
+      known: true,
+      session: { usedPercent: 100, resetsAt: NOW - 1_000 },
+      weekly: { usedPercent: 20, resetsAt: NOW + 86_400_000 }
+    }
+  }
+  assert.equal(enoughGap(seat('a', 97, 30), elapsedTarget, cfg(), true, undefined, NOW), true)
 })
 
 test('activeTerminalsIn picks the active leaf of each workspace\u2019s active tab', () => {

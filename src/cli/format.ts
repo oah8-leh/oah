@@ -51,14 +51,15 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
       // Each model's own weekly window after the account's: one of them used up is that model
       // used up on the account, not the account.
       const models = s.usage?.known ? modelBuckets(s.usage).map((b) => ` · ${b.name} ${pct(b)}`).join('') : ''
+      const monthly = s.usage?.known && s.usage.monthly ? ` · month ${pct(s.usage.monthly)}${s.usage.monthly.resetsAt ? ` (${span(s.usage.monthly.resetsAt - now)})` : ''}` : ''
       const spent = (s.modelOut ?? []).filter((m) => m.until > now).map((m) => `  ${m.name} used up here (${span(m.until - now)})`).join('')
       const usage = s.usage?.known
-        ? `5h ${pct(s.usage.session)}${s.usage.session?.resetsAt ? ` (${span(s.usage.session.resetsAt - now)})` : ''} · week ${pct(s.usage.weekly)}${s.usage.weekly?.resetsAt ? ` (${span(s.usage.weekly.resetsAt - now)})` : ''}${models}`
+        ? `5h ${pct(s.usage.session)}${s.usage.session?.resetsAt ? ` (${span(s.usage.session.resetsAt - now)})` : ''} · week ${pct(s.usage.weekly)}${s.usage.weekly?.resetsAt ? ` (${span(s.usage.weekly.resetsAt - now)})` : ''}${monthly}${models}`
         : 'no usage yet'
       // As the panel: a window with 10 % or less left is "drained", 20 % or less "low", ahead of
       // in use; an account used up by its reading alone is not on cooldown, and is not "ready".
       // Paused in Orca: said in place of "ready", and beside any other state.
-      const left = minLeft(s)
+      const left = minLeft(s, now)
       const standing = cooling
         ? `limited ${span(s.cooldownUntil! - now)}`
         : left !== undefined && left <= 10

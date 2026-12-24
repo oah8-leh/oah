@@ -95,11 +95,12 @@ const ANTIGRAVITY: Adapter = {
   rules: [
     { kind: 'auth', re: /(sign in again|not signed in|unauthenticated)/i },
     // Orca's own list of agy's limit notices (`antigravity-quota-words.ts`), so OAH and Orca agree
-    // on what a limit is: account and model quota, the 5-hour and weekly limits, and an empty
-    // prepaid balance or AI credits balance (a limit to Orca since 1.4.315; neither names a reset).
+    // on what a limit is: account and model quota, the 5-hour and weekly limits, an empty prepaid
+    // balance or AI credits balance (since 1.4.315), and the Google Workspace usage limit notice
+    // (since 1.4.320; none of those three names a reset).
     {
       kind: 'rate_limit',
-      re: /(quota reached|quota exceeded|exceeded your current quota|RESOURCE_EXHAUSTED|rate limit (reached|exceeded)|exhausted your (?:quota|capacity) on this model|(?:(?:5-hour|weekly) (?:third-party )?|(?:usage|quota) )limit reached|prepaid balance is insufficient|AI credits balance is too low to continue)/i
+      re: /(quota reached|quota exceeded|exceeded your current quota|RESOURCE_EXHAUSTED|rate limit (reached|exceeded)|exhausted your (?:quota|capacity) on this model|(?:(?:5-hour|weekly) (?:third-party )?|(?:usage|quota) )limit reached|your usage limit has been reached|prepaid balance is insufficient|AI credits balance is too low to continue)/i
     },
     { kind: 'api_error', re: /(\bUNAVAILABLE\b|\bINTERNAL\b|503 Service Unavailable|[Ss]tream (closed|disconnected))/ }
   ]

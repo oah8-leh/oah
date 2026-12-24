@@ -267,11 +267,13 @@ function weeklyResetOf(seat: Seat): number {
 
 /** Least room across the 5-hour, weekly and monthly windows; unknown counts as the middle. For a
  *  session known to run `model`, that model's own window counts too (unless the policy is
- *  `ignore`): an account where it is nearly spent is a poor place for that session. */
-export function headroom(seat: Pick<Seat, 'usage'>, config?: Pick<Config, 'modelWindowPolicy'>, model?: string): number {
+ *  `ignore`): an account where it is nearly spent is a poor place for that session. When `now` is
+ *  given, windows whose reset time has already passed are ignored (Orca 1.4.320 #77788). */
+export function headroom(seat: Pick<Seat, 'usage'>, config?: Pick<Config, 'modelWindowPolicy'>, model?: string, now?: number): number {
   if (!seat.usage.known) return 50
-  const m = model && config?.modelWindowPolicy !== 'ignore' ? (bucketFor(seat.usage, model)?.usedPercent ?? 0) : 0
-  return 100 - Math.max(seat.usage.session?.usedPercent ?? 0, seat.usage.weekly?.usedPercent ?? 0, seat.usage.monthly?.usedPercent ?? 0, m)
+  const used = (w: UsageWindow | undefined) => (!w || w.reset || (now !== undefined && w.resetsAt !== null && w.resetsAt <= now) ? 0 : w.usedPercent)
+  const m = model && config?.modelWindowPolicy !== 'ignore' ? used(bucketFor(seat.usage, model)) : 0
+  return 100 - Math.max(used(seat.usage.session), used(seat.usage.weekly), used(seat.usage.monthly), m)
 }
 
 /**
@@ -285,7 +287,7 @@ export function headroom(seat: Pick<Seat, 'usage'>, config?: Pick<Config, 'model
  * 7. sustainable whole-window pace (no nested overrun, or gentler projected overrun);
  * then the next account after the current one.
  */
-export function rank(candidates: readonly Candidate[], config: Config): Candidate[] {
+export function rank(candidates: readonly Candidate[], config: Config, now?: number): Candidate[] {
   const keys = (c: Candidate): number[] => [
     TIER_RANK[c.tier],
     c.tier === 'B' ? c.strikes : 0,
@@ -293,7 +295,7 @@ export function rank(candidates: readonly Candidate[], config: Config): Candidat
     c.chainIndex,
     c.expiring ? 0 : 1,
     c.expiring ? weeklyResetOf(c.seat) : 0,
-    -headroom(c.seat, config, c.model),
+    -headroom(c.seat, config, c.model, now),
     weeklyResetOf(c.seat),
     c.assessment.nestedOverrun ? Math.round(c.assessment.nestedOverrun.projectedPercent) : 0,
     c.turn

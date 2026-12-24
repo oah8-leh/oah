@@ -250,3 +250,45 @@ test('Orca 1.4.310 / agy 1.5.30+: antigravityKeychainAccount picks unified slot 
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('Orca 1.4.320 compatibility: parseCodexUsage distinguishes short weeks from short billing months, and parseClaudeOAuthQuota reads scoped limits & fable aliases', () => {
+  const now = 1_790_000_000_000
+  // 10,079-minute week (1 minute short) stays weekly; 28-day minus 1 h DST month is monthly.
+  const codex = parseCodexUsage({
+    rate_limit: {
+      primary_window: { used_percent: 55, limit_window_seconds: (7 * 24 * 60 - 1) * 60, reset_after_seconds: 3600 },
+      secondary_window: { used_percent: 70, limit_window_seconds: (28 * 24 - 1) * 3600, reset_after_seconds: 86_400 }
+    }
+  }, now)
+  assert.equal(codex.known, true)
+  assert.equal(codex.session, undefined)
+  assert.equal(codex.weekly?.usedPercent, 55)
+  assert.equal(codex.monthly?.usedPercent, 70)
+
+  // Monthly-only Codex free/go plan counts as known.
+  const monthlyOnly = parseCodexUsage({
+    rate_limit: { primary_window: { used_percent: 25, limit_window_seconds: 30 * 86_400 } }
+  }, now)
+  assert.equal(monthlyOnly.known, true)
+  assert.equal(monthlyOnly.monthly?.usedPercent, 25)
+
+  // Claude OAuth scoped weekly limits array and fable_weekly / used_percentage shapes.
+  const reset = '2026-11-24T12:00:00Z'
+  const scoped = parseClaudeOAuthQuota({
+    five_hour: { used_percentage: 12, resets_at: reset },
+    limits: [
+      { kind: 'weekly_scoped', percent: 88, resets_at: reset, scope: { model: { display_name: 'Fable' } } }
+    ]
+  }, now)
+  assert.equal(scoped.known, true)
+  assert.equal(scoped.session?.usedPercent, 12)
+  assert.equal(scoped.model?.name, 'fable')
+  assert.equal(scoped.model?.usedPercent, 88)
+
+  const aliased = parseClaudeOAuthQuota({
+    fable_weekly: { utilization: 64, resets_at: reset }
+  }, now)
+  assert.equal(aliased.known, true)
+  assert.equal(aliased.model?.name, 'fable')
+  assert.equal(aliased.model?.usedPercent, 64)
+})
