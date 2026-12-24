@@ -137,24 +137,39 @@ function paneProcess(all: readonly ClaudeProcess[], terminalId: string): ClaudeP
   return mine.length === 1 ? mine[0]! : null
 }
 
-/** The login metadata for this pane's running Claude process. No token or credential file
- *  is needed. Re-read on each check because /login can replace it without replacing the pane. */
-export async function readClaudeLogin(
+export type ClaudeLogin = { email: string; organizationUuid?: string }
+
+/** The login metadata (email + optional organizationUuid) for this pane's running Claude process.
+ *  No token or credential file is needed. Re-read on each check because /login can replace it
+ *  without replacing the pane. */
+export async function readClaudeLoginInfo(
   terminalId: string,
   read: (path: string) => string | null,
   sys: ProcessSystem = nodeProcessSystem()
-): Promise<string | undefined> {
+): Promise<ClaudeLogin | undefined> {
   if (!TERMINAL_HANDLE.test(terminalId)) return undefined
   const all = await sys.processes()
   const pane = paneProcess(claudeProcesses(all, sys.home), terminalId)
   if (!pane) return undefined
   const path = pane.configDir === join(sys.home, '.claude') ? join(sys.home, '.claude.json') : join(pane.configDir, '.claude.json')
   try {
-    const email = JSON.parse(read(path) ?? 'null')?.oauthAccount?.emailAddress
-    return typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : undefined
+    const oauth = JSON.parse(read(path) ?? 'null')?.oauthAccount
+    const email = typeof oauth?.emailAddress === 'string' && oauth.emailAddress.trim() ? oauth.emailAddress.trim().toLowerCase() : undefined
+    if (!email) return undefined
+    const org = typeof oauth?.organizationUuid === 'string' && oauth.organizationUuid.trim() ? oauth.organizationUuid.trim() : undefined
+    return org ? { email, organizationUuid: org } : { email }
   } catch {
     return undefined
   }
+}
+
+/** The login email for this pane's running Claude process. */
+export async function readClaudeLogin(
+  terminalId: string,
+  read: (path: string) => string | null,
+  sys: ProcessSystem = nodeProcessSystem()
+): Promise<string | undefined> {
+  return (await readClaudeLoginInfo(terminalId, read, sys))?.email
 }
 
 /** The session of the pane's `claude` process: the newest transcript in its folder written since

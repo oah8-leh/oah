@@ -12,6 +12,7 @@ import {
   STATUSLINE_COMMAND,
   displayLabels,
   installIntoSettings,
+  isStopFailureHookInstalledIn,
   needsUpgrade,
   renderStatusFile,
   uninstallFromSettings
@@ -1131,4 +1132,35 @@ test("Orca's data folder: ORCA_USER_DATA, then the ORCA_USER_DATA_PATH Orca sets
     set('ORCA_USER_DATA', saved.own)
     set('ORCA_USER_DATA_PATH', saved.orca)
   }
+})
+
+test('F-04 & F-08: renderStatusFile shows expired windows as 0 % used; ConsoleStatusLine wires StopFailure hook cleanly', async () => {
+  const expired = snapshot(NOW)
+  expired.seats[1]!.usage = {
+    known: true,
+    session: { usedPercent: 100, resetsAt: NOW - 60_000 },
+    weekly: { usedPercent: 40, resetsAt: NOW + 86_400_000 }
+  }
+  const rendered = renderStatusFile(expired, '', NOW)
+  assert.ok(rendered.includes('\tbbb\tother\t0\t0\t40\t'), rendered)
+
+  const files = memoryFiles('/home/u')
+  const host = {
+    call: async (method: string) =>
+      method === 'workspace.list'
+        ? { workspaces: [{ id: 'w1', name: 'app', path: '/repo/app', hostId: 'local' }] }
+        : method === 'project.list'
+          ? { projects: [] }
+          : null
+  } as never
+  files.write('/repo/app/.claude/settings.local.json', JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'echo keep' }] }] } }))
+  const line = new ConsoleStatusLine(files, { host, settings: async () => ({}), log: () => undefined, now: () => NOW })
+  await line.installEverywhere()
+  const afterInstall = files.read('/repo/app/.claude/settings.local.json')
+  assert.equal(isStopFailureHookInstalledIn(afterInstall), true)
+  assert.match(afterInstall ?? '', /echo keep/)
+  await line.uninstallEverywhere()
+  const afterUninstall = files.read('/repo/app/.claude/settings.local.json')
+  assert.equal(isStopFailureHookInstalledIn(afterUninstall), false)
+  assert.match(afterUninstall ?? '', /echo keep/)
 })

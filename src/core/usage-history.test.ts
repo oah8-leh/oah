@@ -414,3 +414,12 @@ test('scoped usage history isolates paired remote servers from local seats and p
   assert.equal(samplesForScope(history, 'mac-studio')[KEY], undefined)
   assert.deepEqual(samplesForScope(history, undefined)[KEY]?.recent.map((s) => s.s), [50, 55])
 })
+
+test('F-08: sampleOf ignores windows whose resetsAt has already passed', () => {
+  const s = sampleOf(seatAt(T0, { s: 100, sReset: T0 - 1000, w: 40, wReset: W_RESET }), T0)
+  assert.ok(s)
+  assert.equal(s!.s, null)
+  assert.equal(s!.sReset, null)
+  assert.equal(s!.w, 40)
+  assert.equal(sampleOf(seatAt(T0, { s: 100, sReset: T0 - 1000, w: 100, wReset: T0 - 1000 }), T0), null)
+})

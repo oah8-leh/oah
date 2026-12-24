@@ -15,8 +15,11 @@ import {
   SCRIPT_NAME,
   STATUS_NAME,
   installIntoSettings,
+  installStopFailureHook,
+  isStopFailureHookInstalledIn,
   renderStatusFile,
   uninstallFromSettings,
+  uninstallStopFailureHook,
   isInstalledIn,
   needsUpgrade
 } from './statusline.ts'
@@ -286,7 +289,7 @@ export class ConsoleStatusLine {
     return files
   }
 
-  /** The `console_statusline` setting turned on: the wrapper in every workspace on this computer. */
+  /** The `console_statusline` setting turned on: the wrapper and StopFailure hook in every workspace on this computer. */
   async installEverywhere(): Promise<string> {
     this.scriptChecked = false
     this.ensureScript()
@@ -295,8 +298,9 @@ export class ConsoleStatusLine {
     for (const target of await this.localSettingsFiles()) {
       try {
         const text = this.files.read(target.file)
-        if (text !== null && isInstalledIn(text) && !needsUpgrade(text)) continue
-        this.files.write(target.file, installIntoSettings(text).text)
+        if (text !== null && isInstalledIn(text) && !needsUpgrade(text) && isStopFailureHookInstalledIn(text)) continue
+        const withLine = installIntoSettings(text).text
+        this.files.write(target.file, installStopFailureHook(withLine).text)
         done++
       } catch (error) {
         this.ctx.log(`console status line: ${target.file}: ${String((error as Error)?.message ?? error)}`)
@@ -307,18 +311,19 @@ export class ConsoleStatusLine {
       : 'Claude status line is on in every workspace.'
   }
 
-  /** The `console_statusline` setting turned off: the wrapper out of every workspace on this
-   *  computer, with any earlier status line put back. */
+  /** The `console_statusline` setting turned off: the wrapper and OAH's StopFailure hook out of
+   *  every workspace on this computer, with any earlier status line put back. */
   async uninstallEverywhere(): Promise<string> {
     let done = 0
     for (const target of await this.localSettingsFiles()) {
       try {
         const existing = this.files.read(target.file)
         if (existing === null) continue
-        const result = uninstallFromSettings(existing)
-        if (!result.changed) continue
-        if (result.text === null) this.files.remove(target.file)
-        else this.files.write(target.file, result.text)
+        const lineRes = uninstallFromSettings(existing)
+        const hookRes = uninstallStopFailureHook(lineRes.text)
+        if (!lineRes.changed && !hookRes.removed) continue
+        if (hookRes.text === null) this.files.remove(target.file)
+        else this.files.write(target.file, hookRes.text)
         done++
       } catch (error) {
         this.ctx.log(`console status line: ${target.file}: ${String((error as Error)?.message ?? error)}`)
@@ -327,15 +332,16 @@ export class ConsoleStatusLine {
     return done ? `Claude status line removed from ${done} workspace${done === 1 ? '' : 's'}.` : 'Claude status line is off.'
   }
 
-  /** While the setting is on: the wrapper in the focused workspace too, for one opened since. */
+  /** While the setting is on: the wrapper and StopFailure hook in the focused workspace too, for one opened since. */
   async ensureFocused(): Promise<void> {
     const target = await this.focusedSettingsFile()
     if (typeof target === 'string') return
     const text = this.files.read(target.file)
-    if (text !== null && isInstalledIn(text) && !needsUpgrade(text)) return
+    if (text !== null && isInstalledIn(text) && !needsUpgrade(text) && isStopFailureHookInstalledIn(text)) return
     this.ensureScript()
     if (!this.scriptChecked) return
-    this.files.write(target.file, installIntoSettings(text).text)
+    const withLine = installIntoSettings(text).text
+    this.files.write(target.file, installStopFailureHook(withLine).text)
   }
 
   /** Whether the focused workspace has the wrapper as its Claude `statusLine`. */
@@ -346,8 +352,11 @@ export class ConsoleStatusLine {
     try {
       const text = this.files.read(target.file)
       installed = isInstalledIn(text)
-      // A wrapper installed by an earlier version gets the refresh interval.
-      if (installed && needsUpgrade(text)) this.files.write(target.file, installIntoSettings(text).text)
+      // A wrapper installed by an earlier version gets the refresh interval and StopFailure hook.
+      if (installed && (needsUpgrade(text) || !isStopFailureHookInstalledIn(text))) {
+        const withLine = installIntoSettings(text).text
+        this.files.write(target.file, installStopFailureHook(withLine).text)
+      }
     } catch {
       installed = false
     }
@@ -362,12 +371,14 @@ export class ConsoleStatusLine {
     this.ensureScript()
     if (!this.scriptChecked) return `Could not write ${this.scriptPath}; see the plugin log`
     let result: ReturnType<typeof installIntoSettings>
+    let text: string
     try {
       result = installIntoSettings(this.files.read(target.file))
+      text = installStopFailureHook(result.text).text
     } catch (error) {
       return `${target.file}: ${String((error as Error)?.message ?? error)}`
     }
-    this.files.write(target.file, result.text)
+    this.files.write(target.file, text)
     return (
       `Console status line installed for ${target.name} (.claude/settings.local.json)` +
       (result.replaced ? '; the previous statusLine is kept in the file and restored on uninstall' : '') +
@@ -381,15 +392,17 @@ export class ConsoleStatusLine {
     if (typeof target === 'string') return target
     const existing = this.files.read(target.file)
     if (existing === null) return `${target.name}: no .claude/settings.local.json`
-    let result: ReturnType<typeof uninstallFromSettings>
+    let lineRes: ReturnType<typeof uninstallFromSettings>
+    let hookRes: ReturnType<typeof uninstallStopFailureHook>
     try {
-      result = uninstallFromSettings(existing)
+      lineRes = uninstallFromSettings(existing)
+      hookRes = uninstallStopFailureHook(lineRes.text)
     } catch (error) {
       return `${target.file}: ${String((error as Error)?.message ?? error)}`
     }
-    if (!result.changed) return `${target.name}: the console status line is not installed there`
-    if (result.text === null) this.files.remove(target.file)
-    else this.files.write(target.file, result.text)
+    if (!lineRes.changed && !hookRes.removed) return `${target.name}: the console status line is not installed there`
+    if (hookRes.text === null) this.files.remove(target.file)
+    else this.files.write(target.file, hookRes.text)
     return `Console status line removed from ${target.name}`
   }
 }

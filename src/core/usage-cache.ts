@@ -236,25 +236,27 @@ export function resolve(
   if (orcaLive && !newerCachedReading) {
     const asOf = current.updatedAt
     const rawBuckets = modelBuckets(current)
+    const allWindows = [current.session, current.weekly, current.monthly, ...rawBuckets]
     const hasResetSince =
       typeof asOf === 'number' &&
-      [current.session, current.weekly, current.monthly, ...rawBuckets].some(
-        (w) => w && typeof w.resetsAt === 'number' && w.resetsAt > asOf && w.resetsAt <= now
-      )
-    if (!hasResetSince) {
+      allWindows.some((w) => w && typeof w.resetsAt === 'number' && w.resetsAt > asOf && w.resetsAt <= now)
+    const hasPastReset = allWindows.some((w) => w && typeof w.resetsAt === 'number' && w.resetsAt <= now)
+    if (!hasPastReset) {
       const live: SeatUsage = { ...current, known: true, source: 'live' }
       if (current.updatedAt !== undefined) live.asOf = current.updatedAt
       return live
     }
+    const baseAsOf = asOf ?? now
     // Orca 1.4.320+ (#77788) and cached inactive readings (e.g. `rateLimits.antigravityAccounts`)
-    // can carry windows whose `resetsAt` has already passed. Project them past reset just like
-    // cached entries so stale 100 % bars never linger or pollute pace history.
-    const session = project(current.session, asOf, WINDOW_MS.session, now)
-    const weekly = project(current.weekly, asOf, WINDOW_MS.weekly, now)
-    const monthly = project(current.monthly, asOf, WINDOW_MS.monthly, now)
+    // can carry windows whose `resetsAt` has already passed. Project expired windows past reset
+    // so stale 100 % bars never linger or pollute pace history, while keeping `source: 'live'`
+    // when a fresh reading still carries other live non-reset windows.
+    const session = project(current.session, baseAsOf, WINDOW_MS.session, now)
+    const weekly = project(current.weekly, baseAsOf, WINDOW_MS.weekly, now)
+    const monthly = project(current.monthly, baseAsOf, WINDOW_MS.monthly, now)
     const buckets: ModelWindow[] = []
     for (const b of rawBuckets) {
-      const w = project(b, asOf, WINDOW_MS.model, now)
+      const w = project(b, baseAsOf, WINDOW_MS.model, now)
       if (w) buckets.push({ ...w, name: b.name })
     }
     const modelWin = fullest(buckets)
@@ -277,9 +279,10 @@ export function resolve(
       !allKnownReset &&
       (blockedWindow?.resetsAt == null || blockedWindow.resetsAt > now)
     const known = !!(session || weekly || monthly || modelWin || knownBlocked)
+    const hasFreshWindow = [session, weekly, monthly, ...buckets].some((w) => w && !w.reset) || knownBlocked
     const projected: SeatUsage = {
       known,
-      source: known ? 'projected' : 'unknown',
+      source: !known ? 'unknown' : !hasResetSince && hasFreshWindow ? 'live' : 'projected',
       ...(current.updatedAt !== undefined ? { asOf: current.updatedAt, updatedAt: current.updatedAt } : {}),
       ...(current.origin ? { origin: current.origin } : {}),
       ...(current.reason ? { reason: current.reason } : {}),

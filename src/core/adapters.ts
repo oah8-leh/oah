@@ -56,7 +56,7 @@ const CLAUDE: Adapter = {
     },
     {
       kind: 'rate_limit',
-      re: /(usage limit reached|(session|weekly|5-hour|five-hour|usage) limit (reached|hit)|(hit|reached) your ((session|weekly|5-hour|five-hour|usage) )?limit|out of extra usage|rate_limit_error|limit will reset at)/i
+      re: /(usage limit reached|(session|weekly|5-hour|five-hour|usage) limit (reached|hit)|(hit|reached) your ((?:[\w-]+ )*)limit\b|exhausted a shared session or weekly (?:usage )?limit|out of extra usage|rate_limit_error|limit will reset at)/i
     },
     {
       kind: 'api_error',
@@ -285,12 +285,65 @@ function parseClock(rawHour: string, rawMinute: string | undefined, rawAmpm: str
   return { hour, minute }
 }
 
+function zonedParts(ms: number, timeZone: string): { year: number; month: number; day: number; hour: number; minute: number; second: number; weekday: number } | undefined {
+  let fmt: Intl.DateTimeFormat
+  try {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23'
+    })
+  } catch {
+    return undefined
+  }
+  const map: Record<string, string> = {}
+  for (const part of fmt.formatToParts(new Date(ms))) {
+    if (part.type !== 'literal') map[part.type] = part.value
+  }
+  const year = Number(map.year)
+  const month = Number(map.month)
+  const day = Number(map.day)
+  const rawHour = Number(map.hour)
+  const hour = rawHour === 24 ? 0 : rawHour
+  const minute = Number(map.minute)
+  const second = Number(map.second)
+  const weekday = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'].indexOf((map.weekday ?? '').slice(0, 3).toLowerCase())
+  if (![year, month, day, hour, minute, second].every(Number.isFinite) || weekday < 0) return undefined
+  return { year, month, day, hour, minute, second, weekday }
+}
+
+/** Converts a wall-clock date/time in an IANA timezone to epoch ms; undefined if the zone is invalid. */
+function zonedToEpoch(year: number, monthIdx: number, day: number, hour: number, minute: number, timeZone: string): number | undefined {
+  // Normalize day overflow (e.g. day + 1 at month end) via UTC calendar math first.
+  const norm = new Date(Date.UTC(year, monthIdx, day, hour, minute, 0))
+  const y = norm.getUTCFullYear()
+  const mo = norm.getUTCMonth()
+  const d = norm.getUTCDate()
+  const targetUtc = Date.UTC(y, mo, d, hour, minute, 0)
+  let guess = targetUtc
+  for (let i = 0; i < 3; i++) {
+    const p = zonedParts(guess, timeZone)
+    if (!p) return undefined
+    const shownUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
+    const diff = targetUtc - shownUtc
+    if (diff === 0) break
+    guess += diff
+  }
+  return guess
+}
+
 /**
  * Reads when a limit lifts from a banner. Handles:
  * - durations: "Resets in 135h42m31s", "try again in 2 days 3 hours", "resets in 45 min"
  * - epoch suffixes: "Claude AI usage limit reached|1717000000"
  * - clock times: "resets 3pm", "reset at 10:29 AM (Europe/Berlin)", "try again at 3:14 PM"
- *   (local time, the next occurrence).
+ *   (honoring an explicit IANA timezone in parentheses, or host local time otherwise).
  */
 export function parseReset(text: string, now: number): number | undefined {
   const epoch = text.match(/\|(\d{10})(\d{3})?\b/)
@@ -316,16 +369,30 @@ export function parseReset(text: string, now: number): number | undefined {
   }
 
   // "resets Dec 3 at 4pm" / "resets Nov 25, 9:30 AM" / "try again at Jan 2nd, 2027 3:05 PM." /
-  // "resets Nov 20, 2027, 3pm": calendar month + day + optional year + clock time.
+  // "resets Nov 20, 2027, 3pm (America/New_York)": calendar month + day + optional year + clock + optional TZ.
   const monthDay = text.match(
-    /(?:resets?(?:\s+(?:on|at))?|try again(?:\s+(?:on|at))?|available again(?:\s+(?:on|at))?)\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?(?:\s*,|\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i
+    /(?:resets?(?:\s+(?:on|at))?|try again(?:\s+(?:on|at))?|available again(?:\s+(?:on|at))?)\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?(?:\s*,|\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b(?:\s*\(([A-Za-z0-9_/+:-]+)\))?/i
   )
   if (monthDay) {
     const monthIdx = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(monthDay[1]!.toLowerCase())
     const dayNum = Number(monthDay[2])
     const explicitYear = monthDay[3] ? Number(monthDay[3]) : undefined
     const hm = parseClock(monthDay[4]!, monthDay[5], monthDay[6])
+    const tz = monthDay[7]
     if (hm && monthIdx >= 0 && dayNum >= 1 && dayNum <= 31) {
+      const tzNow = tz ? zonedParts(now, tz) : undefined
+      if (tz && tzNow) {
+        const year = explicitYear ?? tzNow.year
+        let ts = zonedToEpoch(year, monthIdx, dayNum, hm.hour, hm.minute, tz)
+        if (ts !== undefined) {
+          if (ts <= now) {
+            if (explicitYear !== undefined) return undefined
+            if (now - ts < 180 * 24 * 3_600_000) return undefined
+            ts = zonedToEpoch(year + 1, monthIdx, dayNum, hm.hour, hm.minute, tz)
+          }
+          if (ts !== undefined) return ts
+        }
+      }
       const at = new Date(now)
       at.setHours(hm.hour, hm.minute, 0, 0)
       const year = explicitYear ?? at.getFullYear()
@@ -341,14 +408,24 @@ export function parseReset(text: string, now: number): number | undefined {
     }
   }
 
-  // "resets Mon 9am" / "resets Monday at 9am" (weekly and model caps): the next such weekday.
+  // "resets Mon 9am" / "resets Monday at 9am (UTC)" (weekly and model caps): the next such weekday.
   const day = text.match(
-    /(?:resets?(?:\s+on)?|try again on|available again on)\s+(sun|mon|tue|wed|thu|fri|sat)[a-z]*\.?(?:\s*,|\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i
+    /(?:resets?(?:\s+on)?|try again on|available again on)\s+(sun|mon|tue|wed|thu|fri|sat)[a-z]*\.?(?:\s*,|\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b(?:\s*\(([A-Za-z0-9_/+:-]+)\))?/i
   )
   if (day) {
     const want = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'].indexOf(day[1]!.toLowerCase())
     const hm = parseClock(day[2]!, day[3], day[4])
+    const tz = day[5]
     if (!hm) return undefined
+    const tzNow = tz ? zonedParts(now, tz) : undefined
+    if (tz && tzNow) {
+      let add = (want - tzNow.weekday + 7) % 7
+      let ts = zonedToEpoch(tzNow.year, tzNow.month - 1, tzNow.day + add, hm.hour, hm.minute, tz)
+      if (ts !== undefined) {
+        if (add === 0 && ts <= now) ts = zonedToEpoch(tzNow.year, tzNow.month - 1, tzNow.day + 7, hm.hour, hm.minute, tz)
+        if (ts !== undefined) return ts
+      }
+    }
     const at = new Date(now)
     at.setHours(hm.hour, hm.minute, 0, 0)
     let add = (want - at.getDay() + 7) % 7
@@ -358,11 +435,20 @@ export function parseReset(text: string, now: number): number | undefined {
   }
 
   const clock = text.match(
-    /(?:resets?(?:\s+at)?|try again at|available again at|limit will reset at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i
+    /(?:resets?(?:\s+at)?|try again at|available again at|limit will reset at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b(?:\s*\(([A-Za-z0-9_/+:-]+)\))?/i
   )
   if (clock) {
     const hm = parseClock(clock[1]!, clock[2], clock[3])
+    const tz = clock[4]
     if (!hm) return undefined
+    const tzNow = tz ? zonedParts(now, tz) : undefined
+    if (tz && tzNow) {
+      let ts = zonedToEpoch(tzNow.year, tzNow.month - 1, tzNow.day, hm.hour, hm.minute, tz)
+      if (ts !== undefined) {
+        if (ts <= now) ts = zonedToEpoch(tzNow.year, tzNow.month - 1, tzNow.day + 1, hm.hour, hm.minute, tz)
+        if (ts !== undefined) return ts
+      }
+    }
     const at = new Date(now)
     at.setHours(hm.hour, hm.minute, 0, 0)
     if (at.getTime() <= now) at.setDate(at.getDate() + 1)

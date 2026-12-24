@@ -218,8 +218,9 @@ export function pickNext(
     const t = tier(s, health[s.key], now, config)
     if (!t) continue
     if (smart) {
+      const rawChain = s.server ? (config.serverChains?.[s.server] ?? '') : config.chain
       const c = candidateOf(s, t, strikesOf(health[s.key], now), health[s.key], smart, config, now, {
-        chainIndex: config.chain.trim() ? index : 0,
+        chainIndex: rawChain.trim() ? index : 0,
         turn: (index - currentAt - 1 + 2 * chain.length) % chain.length
       })
       // A move that is only advice never goes to an account that is itself about to run out, or
@@ -309,13 +310,36 @@ export function earliestReset(
   for (const s of chain) {
     if (heldOut(s, config) && s.key !== own) continue
     if (s.usage.reason === 'sign-in' && s.key !== own) continue
-    const times = [
+    const fullTimes = [
       health[s.key]?.cooldownUntil,
       s.usage.session && s.usage.session.usedPercent >= 100 ? s.usage.session.resetsAt : null,
       s.usage.weekly && s.usage.weekly.usedPercent >= 100 ? s.usage.weekly.resetsAt : null,
       s.usage.monthly && s.usage.monthly.usedPercent >= 100 ? s.usage.monthly.resetsAt : null
     ].filter((t): t is number => typeof t === 'number' && t > now)
-    const seatFree = times.length ? Math.max(...times) : null
+    // Codex can block ordinary usage (`ordinaryUsageAllowed === false`) while reporting < 100 %
+    // on a window; honor the matching `rateLimitReachedType` window (or earliest future window).
+    if (fullTimes.length === 0 && s.usage.known && s.usage.ordinaryUsageAllowed === false) {
+      const reach = s.usage.rateLimitReachedType
+      const matched =
+        reach === 'session'
+          ? s.usage.session?.resetsAt
+          : reach === 'weekly'
+            ? s.usage.weekly?.resetsAt
+            : reach === 'monthly'
+              ? s.usage.monthly?.resetsAt
+              : reach === 'model'
+                ? s.usage.model?.resetsAt
+                : undefined
+      if (typeof matched === 'number' && matched > now) {
+        fullTimes.push(matched)
+      } else {
+        const candidates = [s.usage.session?.resetsAt, s.usage.weekly?.resetsAt, s.usage.monthly?.resetsAt, s.usage.model?.resetsAt].filter(
+          (t): t is number => typeof t === 'number' && t > now
+        )
+        if (candidates.length) fullTimes.push(Math.min(...candidates))
+      }
+    }
+    const seatFree = fullTimes.length ? Math.max(...fullTimes) : null
     if (seatFree !== null && (best === null || seatFree < best)) best = seatFree
   }
   return best

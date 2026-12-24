@@ -13,6 +13,7 @@ import {
   parseSessionFile,
   projectDirName,
   readClaudeLogin,
+  readClaudeLoginInfo,
   resumeCommand,
   shareTranscript,
   within,
@@ -62,14 +63,16 @@ test('the live login comes from the profile of the requested Claude pane', async
   ], {})
   let emailAddress = 'First@example.test'
   const read = (path: string) => {
-    if (path === '/Users/me/.claude.json') return JSON.stringify({ oauthAccount: { emailAddress: 'default@example.test' } })
+    if (path === '/Users/me/.claude.json') return JSON.stringify({ oauthAccount: { emailAddress: 'default@example.test', organizationUuid: 'org-default' } })
     assert.equal(path, join(PROFILE, '.claude.json'))
-    return JSON.stringify({ oauthAccount: { emailAddress } })
+    return JSON.stringify({ oauthAccount: { emailAddress, organizationUuid: 'org-p1' } })
   }
   assert.equal(await readClaudeLogin(T1, read, sys), 'first@example.test')
+  assert.deepEqual(await readClaudeLoginInfo(T1, read, sys), { email: 'first@example.test', organizationUuid: 'org-p1' })
   emailAddress = 'Second@example.test'
   assert.equal(await readClaudeLogin(T1, read, sys), 'second@example.test')
   assert.equal(await readClaudeLogin('term_other', read, sys), 'default@example.test')
+  assert.deepEqual(await readClaudeLoginInfo('term_other', read, sys), { email: 'default@example.test', organizationUuid: 'org-default' })
   assert.equal(await readClaudeLogin('term_gone', read, sys), undefined)
 })
 

@@ -11,7 +11,9 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
+import { parseReset } from '../core/adapters.ts'
 import { withBuckets } from '../core/models.ts'
+import { defaultOrcaUserData } from '../core/statusline-files.ts'
 import type { ModelWindow, Seat, SeatUsage, UsageWindow } from '../core/types.ts'
 
 type Json = Record<string, any>
@@ -394,10 +396,11 @@ function profileTarget(accounts: Json, seat: Seat): ProfileTarget | { why: strin
   if (claude && (typeof profile.email !== 'string' || !profile.email)) return { why: 'Orca has no email for it' }
   const expectedId = claude ? profile.organizationUuid : profile.workspaceAccountId || profile.providerAccountId
   if (typeof expectedId !== 'string' || !expectedId.trim()) return { why: 'Orca has no account ID for it' }
+  const userData = defaultOrcaUserData(homedir())
   const home = typeof profile.home === 'string' && isAbsolute(profile.home)
     ? profile.home
-    : !claude && process.platform === 'darwin' && /^[a-z0-9_-]+$/i.test(seat.accountId)
-      ? join(homedir(), 'Library', 'Application Support', 'Orca', 'codex-accounts', seat.accountId, 'home')
+    : !claude && userData && /^[a-z0-9_-]+$/i.test(seat.accountId)
+      ? join(userData, 'codex-accounts', seat.accountId, 'home')
       : undefined
   if (!home || !existsSync(home)) return { why: 'no saved sign-in on this computer' }
   return { profile, expectedId, home, claude }
@@ -552,15 +555,44 @@ export function parseClaudeUsageJson(stdout: string, now = Date.now()): SeatUsag
     if (session || weekly) {
       return { known: true, source: 'live', asOf: now, updatedAt: now, ...(session ? { session } : {}), ...(weekly ? { weekly } : {}) }
     }
-    const fiveMatch = text.match(/(?:5[- ]?hour|session)[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%/i)
-    const weekMatch = text.match(/(?:7[- ]?day|all models|weekly)[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%/i)
-    const s = fiveMatch ? { usedPercent: Math.min(100, Number(fiveMatch[1])), resetsAt: null } : undefined
-    const w = weekMatch ? { usedPercent: Math.min(100, Number(weekMatch[1])), resetsAt: null } : undefined
+    const parseResetNear = (fullText: string, start: number, matchLen: number): number | null => {
+      const lineEnd = fullText.indexOf('\n', start + matchLen)
+      const sameLine = fullText.slice(start, lineEnd >= 0 ? lineEnd : undefined)
+      const direct = parseReset(sameLine, now)
+      if (direct !== undefined) return direct
+      if (lineEnd < 0) return null
+      const nextLineEnd = fullText.indexOf('\n', lineEnd + 1)
+      const nextLine = fullText.slice(lineEnd + 1, nextLineEnd >= 0 ? nextLineEnd : undefined)
+      // Only inspect the wrapped continuation line if it does not begin a different usage bucket.
+      if (/(?:5[- ]?hour|7[- ]?day|all models|weekly|session|\b(?:fable|opus|sonnet)\b)/i.test(nextLine)) return null
+      return parseReset(nextLine, now) ?? null
+    }
+    const toUsedWindow = (match: RegExpMatchArray | null, fullText: string): UsageWindow | undefined => {
+      if (!match) return undefined
+      const raw = Number(match[1])
+      if (!Number.isFinite(raw)) return undefined
+      const pct = Math.max(0, Math.min(100, raw))
+      const isLeft = typeof match[2] === 'string' && /^(?:left|remaining)$/i.test(match[2])
+      const usedPercent = isLeft ? Math.max(0, Math.min(100, 100 - pct)) : pct
+      const resetsAt = parseResetNear(fullText, match.index ?? 0, match[0].length)
+      return { usedPercent, resetsAt }
+    }
+    const fiveMatch = text.match(/(?:5[- ]?hour|session)[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%(?:\s*(left|remaining|used))?/i)
+    const weekMatch = text.match(/(?:7[- ]?day|all models|weekly)[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%(?:\s*(left|remaining|used))?/i)
+    const s = toUsedWindow(fiveMatch, text)
+    const w = toUsedWindow(weekMatch, text)
     // Every model the text gives a window for, the first number of each.
     const buckets: ModelWindow[] = []
-    for (const match of text.matchAll(/\b(fable|opus|sonnet)\b[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%/gi)) {
+    for (const match of text.matchAll(/\b(fable|opus|sonnet)\b[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%(?:\s*(left|remaining|used))?/gi)) {
       const name = match[1]!.toLowerCase()
-      if (!buckets.some((b) => b.name === name)) buckets.push({ name, usedPercent: Math.min(100, Number(match[2])), resetsAt: null })
+      if (buckets.some((b) => b.name === name)) continue
+      const raw = Number(match[2])
+      if (!Number.isFinite(raw)) continue
+      const pct = Math.max(0, Math.min(100, raw))
+      const isLeft = typeof match[3] === 'string' && /^(?:left|remaining)$/i.test(match[3])
+      const usedPercent = isLeft ? Math.max(0, Math.min(100, 100 - pct)) : pct
+      const resetsAt = parseResetNear(text, match.index ?? 0, match[0].length)
+      buckets.push({ name, usedPercent, resetsAt })
     }
     const known = !!(s || w)
     return {

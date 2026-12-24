@@ -115,15 +115,19 @@ function world(options: {
   orcaCodexSharesHistory?: boolean
   /** Orca 1.4.313+'s own record of each terminal's account (`Cli.orcaPaneSeats`), read on every look. */
   orcaPaneSeats?: () => Record<string, string>
+  /** Terminal PTY incarnation id (`Cli.terminalIncarnation`), for detecting in-place restarts. */
+  terminalIncarnation?: (terminalId: string, server?: string) => Promise<string | undefined>
   /** Orca's Settings → AI Provider Accounts pause list. */
   pausedAccounts?: string[]
   /** Orca's saved per-provider account order. Legacy `settings.chain` strings below can seed it. */
-  orcaOrder?: Partial<Record<'claude' | 'codex' | 'antigravity', string[]>>
+  orcaOrder?: Partial<Record<'claude' | 'codex' | 'antigravity', string[]>> | (() => Promise<Partial<Record<'claude' | 'codex' | 'antigravity', string[]>>>)
+  /** Simulates headless Orca (`orca serve`) returning `deferredRestarts: true` on select. */
+  deferredRestarts?: boolean
   /** The agents in terminals `orca agent list` reports (`kind: "terminal"`), read on every list. */
   terminalAgents?: () => { agent: string; state: string; hostId?: string }[]
   /** What the daemon finds of a Claude session Orca has no id for (session-lookup.ts). */
   claudeResume?: Deps['claudeResume']
-  readClaudeLogin?: (terminalId: string) => Promise<string | undefined>
+  readClaudeLogin?: Deps['readClaudeLogin']
   /** What a pane shows once `/exit` is typed into it: its agent ends (Orca lists it no more)
    *  and these lines are its screen (live: Codex prints how to resume, then the shell prompt). */
   exits?: Record<string, string[]>
@@ -207,7 +211,10 @@ function world(options: {
       if (provider === 'claude') claudeActive = accountId === 'system' ? null : accountId
       if (provider === 'codex') codexActive = accountId === 'system' ? null : accountId
       options.onSelect?.(provider, accountId)
-      return { keptRunningSessions: !!selectOptions?.keepRunningSessions && !options.noKeepOption }
+      return {
+        keptRunningSessions: !!selectOptions?.keepRunningSessions && !options.noKeepOption,
+        ...(options.deferredRestarts && !selectOptions?.keepRunningSessions ? { deferredRestarts: true } : {})
+      }
     },
     async closeTerminal(id) {
       cliCalls.push(`close ${id}`)
@@ -251,15 +258,19 @@ function world(options: {
     orcaSwitchesChatsAtLimit: options.orcaSwitchesChatsAtLimit,
     orcaPausedAccounts: () => pausedAccounts,
     ...((options.orcaOrder || options.settings?.chain) ? {
-      orcaAccountOrder: async () => options.orcaOrder ?? String(options.settings?.chain ?? '').split(/\s*,\s*/).filter(Boolean).reduce((groups, key) => {
-          const provider = key.split(':')[0] as 'claude' | 'codex' | 'antigravity' | undefined
-          if (provider) (groups[provider] ??= []).push(key)
-          return groups
-        }, {} as Partial<Record<'claude' | 'codex' | 'antigravity', string[]>>)
+      orcaAccountOrder: async () =>
+        typeof options.orcaOrder === 'function'
+          ? options.orcaOrder()
+          : options.orcaOrder ?? String(options.settings?.chain ?? '').split(/\s*,\s*/).filter(Boolean).reduce((groups, key) => {
+              const provider = key.split(':')[0] as 'claude' | 'codex' | 'antigravity' | undefined
+              if (provider) (groups[provider] ??= []).push(key)
+              return groups
+            }, {} as Partial<Record<'claude' | 'codex' | 'antigravity', string[]>>)
     } : {}),
     ...(options.orcaVersion ? { orcaVersion: async () => options.orcaVersion } : {}),
     ...(options.orcaCodexSharesHistory !== undefined ? { orcaCodexSharesHistory: () => options.orcaCodexSharesHistory } : {}),
     ...(options.orcaPaneSeats ? { orcaPaneSeats: async () => options.orcaPaneSeats!() } : {}),
+    ...(options.terminalIncarnation ? { terminalIncarnation: options.terminalIncarnation } : {}),
     ...(options.terminalAgents ? { terminalAgents: async () => options.terminalAgents!() } : {}),
     ...(options.claudeTerminals ? {
       claudeTerminals: async () => options.claudeTerminals!.map((terminalId) => ({ terminalId, workspaceId: 'w1' })),
@@ -6481,8 +6492,8 @@ test('unsent text is never lost: when the new input box is not free it is kept w
   await worker.deactivate()
 })
 
-test('the last look comes right before the pane is closed: a turn started while the account was selected keeps the pane', async () => {
-  // A limit move: the turn starts during the settle look (after `orca account select`).
+test('the last look runs before host account selection: a turn started during the settle check keeps the pane and leaves Orca selection untouched', async () => {
+  // A limit move: the turn starts during the settle look, before `selectOn` mutates Orca's host selection.
   let started = false
   const w = world({
     panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
@@ -6495,7 +6506,7 @@ test('the last look comes right before the pane is closed: a turn started while 
   })
   const worker = await w.mount()
   await worker.emit('agent.status.changed', statusEvent('t1'))
-  assert.deepEqual(selects(w), ['select claude c2'], 'the look comes after the selection')
+  assert.deepEqual(selects(w), [], 'aborted hand-off never mutates Orca host selection')
   assert.equal(w.host.callsOf('terminal.close').length, 0)
   assert.equal(w.host.callsOf('agent.resume').length, 0)
   // The limit move stays pending for the tick.
@@ -7312,7 +7323,7 @@ test('Wait and resume, a service that cannot resume: a Codex session whose own a
   await worker.deactivate()
 })
 
-test('Wait and resume: with text typed in the session whose own account reset, Claude is handed off as before and the text goes along; no first message set says so', async () => {
+test('Wait and resume: with text typed in the session whose own account reset, OAH stays in place without closing/resuming on the same account; no first message set says so', async () => {
   const health = { 'claude:c2': { cooldownUntil: 1_000_000 + 180 * MIN }, 'claude:c3': { cooldownUntil: 1_000_000 + 180 * MIN }, 'claude:system': { cooldownUntil: 1_000_000 + 180 * MIN } }
   const drafts: Record<string, string> = {}
   const w = world({
@@ -7327,9 +7338,13 @@ test('Wait and resume: with text typed in the session whose own account reset, C
   drafts.t1 = 'and then the tests'
   w.advance(61 * MIN)
   await w.rotator.tick()
-  // Typing "Continue." there would send the text with it: the session is resumed, and the text put back.
-  assert.equal(w.host.callsOf('agent.resume').length, 1)
-  assert.ok(w.typed.some((t) => t.text.includes('and then the tests')), JSON.stringify(w.typed))
+  // Own account reset with unsent text: stay in place (`goOnThere`) instead of closing & resuming
+  // on the exact same account, leaving the user's draft intact and notifying them.
+  assert.equal(w.host.callsOf('terminal.close').length, 0)
+  assert.equal(w.host.callsOf('agent.resume').length, 0)
+  assert.deepEqual(w.typed, [])
+  assert.equal(stored(w).waiting.length, 0)
+  assert.match(lastNote(w), /unsent text in its input box, so it is left for you to continue/)
   await worker.deactivate()
 
   const quiet = world({
@@ -8624,7 +8639,7 @@ test('safety, in 400 harder made-up situations: an account list that changes or 
   const done: Record<string, number> = {}
   // (More of them, or others, when looking for trouble: HANDOFF_SEEDS=20000 HANDOFF_SEED_FROM=1 orca plugin test)
   const from = Number(process.env.HANDOFF_SEED_FROM ?? 1)
-  const count = Number(process.env.HANDOFF_SEEDS ?? 400)
+  const count = Number(process.env.HANDOFF_SEEDS ?? 450)
   for (let seed = from; seed < from + count; seed++) for (const a of await madeUp(seed, true)) done[a.kind] = (done[a.kind] ?? 0) + 1
   for (const kind of ['select', 'close', 'resume', 'launch', 'type', 'paste']) assert.ok((done[kind] ?? 0) >= 10, `only ${done[kind] ?? 0} × ${kind}: ${JSON.stringify(done)}`)
 })
@@ -11454,6 +11469,220 @@ test('Orca 1.4.320+ (#74405 / #80330): manual forceTo settles as moved by Orca e
     assert.equal(w.host.callsOf('terminal.close').length, 0)
     assert.equal(w.host.callsOf('agent.resume').length, 0)
     assert.equal(movedByOrca(w).length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('F-03: POOLED_LIMIT banner is remembered and ignored without cooling or rotating the account', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: {
+      t1: ['  ⎿  API Error: 429 rate_limit_error: All available accounts have exhausted a shared session or weekly usage limit.']
+    },
+    claudeUsage: { session: 10, weekly: 20 }
+  })
+  const worker = await w.mount()
+  try {
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.deepEqual(selects(w), [])
+    assert.equal(w.host.callsOf('terminal.close').length, 0)
+    assert.equal(w.host.callsOf('agent.resume').length, 0)
+    assert.equal(stored(w).health['claude:c1'], undefined)
+    assert.ok(stored(w).seen['session:s1'], 'banner remembered once so subsequent looks stay quiet')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('F-04: onStopFailure cwd fallback matches local workspaces with hostId === "local"', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT }
+  })
+  const worker = await w.mount()
+  try {
+    // Workspace w1 in world() has hostId: 'local' and path: '/repo'.
+    const res = await w.rotator.onStopFailure({ cwd: '/repo', error: 'rate_limit' })
+    assert.equal(res.handled, true)
+    assert.deepEqual(selects(w), ['select claude c2'])
+    assert.equal(w.host.callsOf('agent.resume').length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('F-05: in-place Orca restart is detected via terminalIncarnation without local orcaPaneSeats', async () => {
+  let incarnation = 'inc-1'
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    orcaVersion: '1.4.321',
+    orcaSwitchesChatsAtLimit: async () => true,
+    // No orcaPaneSeats (simulating paired server / missing local registry).
+    terminalIncarnation: async () => incarnation,
+    state: { paneSeat: { t1: 'claude:c2' } } // stale seat: c1 is selected, pane ran on c2
+  })
+  const worker = await w.mount()
+  try {
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.equal(w.host.callsOf('terminal.close').length, 0, 'waits for Orca stale mover')
+    // Orca restarts t1 in place (same terminalId, new incarnationId).
+    incarnation = 'inc-2'
+    w.advance(3_000)
+    await w.rotator.tick()
+    assert.equal(w.host.callsOf('terminal.close').length, 0, 'OAH detects in-place restart and does not close')
+    assert.equal(movedByOrca(w).length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('F-06: transient orcaAccountOrder RPC failure preserves cached my-order chain instead of wiping it', async () => {
+  let failOrder = false
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    settings: { pick: 'my-order' },
+    orcaOrder: async () => {
+      if (failOrder) throw new Error('Orca closed the connection before responding')
+      return { claude: ['claude:c3', 'claude:c2', 'claude:c1'] }
+    }
+  })
+  const worker = await w.mount()
+  try {
+    // First read caches Orca's order: c3 -> c2 -> c1.
+    await w.rotator.refreshServices(false)
+    assert.deepEqual(w.rotator.snapshot().order?.claude?.slice(0, 3), ['claude:c3', 'claude:c2', 'claude:c1'])
+    // Transient RPC failure must preserve the cached order (still picks c3, not c2).
+    failOrder = true
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.deepEqual(selects(w), ['select claude c3'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('F-10 & F-18: handoffNow reverts jobsOk on deferred move and does not drop waiting entry on transient busy flicker', async () => {
+  const jobs = [{ pid: 999, command: 'vite dev' }]
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    paneJobs: async () => jobs
+  })
+  const worker = await w.mount()
+  try {
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.equal(stored(w).waiting.length, 1)
+    assert.ok(stored(w).waiting[0]!.jobsAt)
+
+    // F-18: transient busy flicker during manual handoffNow must NOT drop the wait or leak jobsOk.
+    w.panes[0]!.state = 'working'
+    const msg = await w.rotator.handoffNow('t1')
+    assert.match(msg ?? '', /working right now/)
+    assert.equal(stored(w).waiting.length, 1, 'waiting entry preserved on manual handoffNow busy flicker')
+    assert.equal(stored(w).waiting[0]!.jobsOk, undefined, 'F-10: jobsOk reverted when handoffNow did not move')
+
+    // Pane settles idle again: next tick must STILL protect the background job (not close tab).
+    w.panes[0]!.state = 'done'
+    await w.rotator.tick()
+    assert.equal(w.host.callsOf('terminal.close').length, 0)
+    assert.equal(stored(w).waiting.length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('F-11: terminal_handoff: orca falls back to OAH hand-off when headless Orca defers restarts', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    settings: { terminal_handoff: 'orca' },
+    deferredRestarts: true
+  })
+  const worker = await w.mount()
+  try {
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.deepEqual(selects(w), ['select claude c2'])
+    assert.equal(w.host.callsOf('terminal.close').length, 1, 'falls back to OAH close+resume instead of stranding')
+    assert.equal(w.host.callsOf('agent.resume').length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('F-15: inUseKey disambiguates two Claude accounts with the same email via organizationUuid', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: ['⏺ Ready.'] },
+    activeTerminals: ['t1'],
+    focusedTerminals: ['t1'],
+    accounts: (list) => ({
+      ...list,
+      claude: {
+        ...list.claude,
+        accounts: [
+          { id: 'c1', email: 'same@example.test', organizationUuid: 'org-1', authMethod: 'subscription-oauth' },
+          { id: 'c2', email: 'same@example.test', organizationUuid: 'org-2', authMethod: 'subscription-oauth' }
+        ]
+      }
+    }),
+    readClaudeLogin: async () => ({ email: 'same@example.test', organizationUuid: 'org-2' })
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    await w.rotator.refreshFocus()
+    assert.equal(w.rotator.inUseKey(), 'claude:c2')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('F-19: quiet() reports false while afterLock burst spacing is pending', async () => {
+  let quietDuringSpacing: boolean | undefined
+  const w = world({
+    panes: [
+      { terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' },
+      { terminalId: 'u1', agent: 'claude', state: 'done', sessionId: 's2' }
+    ],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT, u1: fx.CLAUDE_SESSION_LIMIT },
+    state: { paneSeat: { t1: 'claude:c1', u1: 'claude:c1' } },
+    onSleep: (ms) => {
+      if (ms === 15_000) quietDuringSpacing = w.rotator.quiet().quiet
+    }
+  })
+  const worker = await w.mount()
+  try {
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    await worker.emit('agent.status.changed', statusEvent('u1'))
+    assert.equal(quietDuringSpacing, false, 'quiet() must be false while delayed first message is sleeping')
+    assert.equal(w.rotator.quiet().quiet, true, 'quiet() returns true once afterLock finishes')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('F-22: concurrent done event arriving while look() is in flight is coalesced and re-checked', async () => {
+  let emittedSecond = false
+  let worker!: Awaited<ReturnType<typeof w.mount>>
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: ['⏺ Step 1 complete.'] },
+    onActiveTerminals: async () => {
+      if (emittedSecond) return
+      emittedSecond = true
+      // Mutate tail to a limit banner and fire a second `done` event while the first `look()` is in flight.
+      w.tails.t1 = [...fx.CLAUDE_SESSION_LIMIT]
+      void worker.emit('agent.status.changed', statusEvent('t1', 'done', 2))
+    }
+  })
+  worker = await w.mount()
+  try {
+    await worker.emit('agent.status.changed', statusEvent('t1', 'done', 1))
+    // The coalesced second event must have been processed and triggered the hand-off.
+    assert.deepEqual(selects(w), ['select claude c2'])
+    assert.equal(w.host.callsOf('agent.resume').length, 1)
   } finally {
     await worker.deactivate()
   }

@@ -343,7 +343,7 @@ export function candidateOf(
  * own rules), the target known, lasting, and not behind the current one in the user's order;
  * and when the current account's quota expires too, the target's must expire sooner.
  */
-export function betterExpiring(current: Candidate, others: readonly Candidate[], config: Config): Candidate | null {
+export function betterExpiring(current: Candidate, others: readonly Candidate[], config: Config, now?: number): Candidate | null {
   if (current.assessment.state === 'out' || current.assessment.state === 'low') return null
   const pool = others.filter(
     (c) =>
@@ -354,7 +354,7 @@ export function betterExpiring(current: Candidate, others: readonly Candidate[],
       c.chainIndex <= current.chainIndex &&
       (!current.expiring || weeklyResetOf(c.seat) < weeklyResetOf(current.seat))
   )
-  return rank(pool, config)[0] ?? null
+  return rank(pool, config, now)[0] ?? null
 }
 
 /**
@@ -389,12 +389,13 @@ function duration(ms: number): string {
 export function levels(seat: Pick<Seat, 'usage'>, now: number, model?: string): string {
   const u = seat.usage
   if (!u.known) return 'no usage numbers yet'
+  const pct = (w: UsageWindow) => (w.reset || (w.resetsAt !== null && w.resetsAt <= now) ? 0 : Math.round(w.usedPercent))
   const parts: string[] = []
-  if (u.session) parts.push(`5h ${Math.round(u.session.usedPercent)} %`)
-  if (u.weekly) parts.push(`week ${Math.round(u.weekly.usedPercent)} %`)
-  if (u.monthly) parts.push(`month ${Math.round(u.monthly.usedPercent)} %`)
+  if (u.session) parts.push(`5h ${pct(u.session)} %`)
+  if (u.weekly) parts.push(`week ${pct(u.weekly)} %`)
+  if (u.monthly) parts.push(`month ${pct(u.monthly)} %`)
   const bucket = bucketFor(u, model)
-  if (bucket) parts.push(`${modelName(bucket.name)} ${Math.round(bucket.usedPercent)} %`)
+  if (bucket) parts.push(`${modelName(bucket.name)} ${pct(bucket)} %`)
   const reset = u.weekly?.resetsAt
   if (typeof reset === 'number' && reset > now && reset - now < EXPIRING_WITHIN_MS) parts.push(`weekly resets in ${duration(reset - now)}`)
   return parts.join(', ')

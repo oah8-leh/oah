@@ -81,6 +81,10 @@ export type Seat = {
   liveKeys?: string[]
   /** The account's managed CODEX_HOME directory; never serialized in snapshots. */
   codexHome?: string
+  /** Account login email (lowercase) and organization UUID, when reported by Orca; used to
+   *  disambiguate multi-org same-email Claude accounts (`inUseKey`) without altering `label`. */
+  email?: string
+  organizationUuid?: string
   /** The paired Orca server this account is on; unset on this computer. A server's accounts are
    *  other accounts under the same keys. Never part of a snapshot. */
   server?: string

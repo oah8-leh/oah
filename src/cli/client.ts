@@ -5,6 +5,7 @@ import { createConnection, type Socket } from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { compareVersions } from '../core/update.ts'
 import { VERSION } from '../core/version.ts'
 import { createLineParser, encodeMessage, type WireMessage } from '../daemon/ipc.ts'
 import { logPathFor, pidPathFor, resolveOahHome, rotateLogIfNeeded, socketPathFor } from '../daemon/store.ts'
@@ -182,12 +183,14 @@ export class OahClient {
   private async ensureDaemonOnce(entry: string): Promise<DaemonPing> {
     const existing = await this.ping()
     if (existing) {
-      const sameVersion = existing.version === VERSION
-      // Another install of the same version (the Orca plugin's copy beside a separately installed
-      // `oah`) runs it from elsewhere: that daemon is kept, or the two would keep restarting each
-      // other. It is replaced only when its own entry file is gone (an update moved it).
+      // Keep any running daemon that is the same or newer version (prevent older CLI binaries or
+      // plugin copies from downgrading a newer running oahd and causing startup flapping).
+      const upToDate = compareVersions(existing.version, VERSION) >= 0
+      // Another install of the same/newer version (the Orca plugin's copy beside a separately
+      // installed `oah`) runs it from elsewhere: that daemon is kept, or the two would keep
+      // restarting each other. It is replaced only when its own entry file is gone.
       const entryUsable = !existing.entryPath || existing.entryPath === entry || existsSync(existing.entryPath)
-      if (sameVersion && entryUsable) return existing
+      if (upToDate && entryUsable) return existing
       await this.stopDaemon().catch(() => undefined)
     }
 

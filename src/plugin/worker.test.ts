@@ -241,3 +241,49 @@ test('thin worker: held snapshot and settings.set echo never disable service_* i
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('F-07 & F-21: thin worker reconnects with fresh token after rejected bridge.register and honors daemon skip_shell_wrappers', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oah-thin-f07-'))
+  const cli = { ...fakeCli(), orcaSwitchesChatsAtLimit: async () => true }
+  const daemon = new OahDaemon({ home: dir, cli, files: memoryFiles('/home/test'), background: false })
+  const hooks = new Map<string, (event: any, next: (e?: any) => any) => any>()
+  const mock = makeMockOrca(async (method: string) => (method === 'agents.list' ? { agents: [] } : method === 'workspace.list' ? { workspaces: [] } : {}))
+  const logs: string[] = []
+  ;(mock.api as any).log = (m: string) => logs.push(m)
+  ;(mock.api as any).hooks = { on: (name: string, fn: any) => hooks.set(name, fn) }
+  const { writeFileSync } = await import('node:fs')
+  const shell = process.env.SHELL
+  process.env.SHELL = '/bin/zsh'
+  let bridge: { stop(): void } | undefined
+  try {
+    await daemon.start()
+    const tokenPath = join(dir, 'oahd.bridge.token')
+    const realToken = daemon.bridgeToken
+    // Simulate stale bridge token on first connect (race during oahd restart).
+    writeFileSync(tokenPath, 'stale-token\n', { mode: 0o600 })
+    bridge = await activateThin(mock.api, { home: dir, sockPath: daemon.sockPath, autoStart: false })
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(daemon.transport.bridgeConnected, false, 'stale token must be rejected')
+    assert.ok(logs.some((l) => l.includes('bridge.register rejected')), logs.join(' | '))
+
+    // Write the real token; worker must reconnect automatically and establish bridgeConnected.
+    writeFileSync(tokenPath, `${realToken}\n`, { mode: 0o600 })
+    const deadline = Date.now() + 3500
+    while (!daemon.transport.bridgeConnected && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 80))
+    }
+    assert.equal(daemon.transport.bridgeConnected, true, 'worker reconnected with fresh token')
+
+    // F-21: daemon-side skip_shell_wrappers=false disables wrapper directly via event.launchBefore reply.
+    await daemon.dispatch(null, 'settings', { key: 'skip_shell_wrappers', value: false })
+    const fire = (event: any) => hooks.get('agent.launch.before')!(event, (e?: any) => ({ next: e }))
+    const event = { agent: 'claude', workspaceId: 'w1', workspaceKind: 'worktree', terminalId: 't1', command: 'claude --plugin-dir /x', env: {} }
+    assert.equal(await fire(event), undefined)
+  } finally {
+    if (shell === undefined) delete process.env.SHELL
+    else process.env.SHELL = shell
+    bridge?.stop()
+    await daemon.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -79,6 +79,7 @@ type OrcaTerminalWait = {
   sessionId?: string
   seatKey: string
   turnAt: number | undefined
+  incarnationId?: string
   since: number
   signal: Signal
 }
@@ -110,11 +111,14 @@ export type Cli = {
   /** Which account each terminal runs on, as Orca 1.4.313+ records it per terminal: terminal
    *  id -> seat key. Empty where Orca keeps no such record (older Orca, a paired server). */
   orcaPaneSeats?(server?: string): Promise<Record<string, string>>
+  /** Current PTY incarnation id of a terminal (`terminal.show`), used to detect Orca in-place
+   *  restarts even on paired servers where local pane-account registries are unavailable. */
+  terminalIncarnation?(terminalId: string, server?: string): Promise<string | undefined>
   /** Changes the account Orca has selected. `keepRunningSessions` asks Orca to leave the running
    *  terminal sessions where they are (the caller moves them itself); the answer says whether
-   *  Orca was asked that. Without it, Orca restarts them on the new account unless its own
-   *  setting is Never restart. */
-  select(provider: Provider, accountId: string, server?: string, options?: { keepRunningSessions?: boolean }): Promise<{ keptRunningSessions: boolean } | void>
+   *  Orca was asked that, and whether Orca deferred restarting running terminals (`deferredRestarts`,
+   *  e.g. headless `orca serve` with `'ask'` policy). */
+  select(provider: Provider, accountId: string, server?: string, options?: { keepRunningSessions?: boolean }): Promise<{ keptRunningSessions?: boolean; deferredRestarts?: boolean } | void>
   /** `orca terminal close`, which also closes terminals outside the focused workspace. */
   closeTerminal(terminalId: string, server?: string): Promise<void>
   /** `orca terminal switch`: adopts a background terminal into a real tab and focuses it. */
@@ -295,8 +299,8 @@ export type Deps = {
    *  there is no such file. Read-only. It is how the plugin knows which model's own weekly limit
    *  counts for a session (`modelOf`). */
   sessionModel?(terminalId: string): Promise<{ sessionId: string; model?: string } | null>
-  /** Current sign-in email for a Claude terminal on this computer. */
-  readClaudeLogin?(terminalId: string): Promise<string | undefined>
+  /** Current sign-in email (and optional organization UUID) for a Claude terminal on this computer. */
+  readClaudeLogin?(terminalId: string): Promise<string | { email: string; organizationUuid?: string } | undefined>
   /** The persisted usage history (storage key `usage-samples`; see usage-history.ts). */
   loadSamples(): Promise<unknown>
   saveSamples(samples: UsageSamples): Promise<void>
@@ -621,6 +625,10 @@ export class Rotator {
   private views = new Map<string, ServerView>()
   private locks = new Map<string, Promise<unknown>>()
   private inflight = new Set<string>()
+  /** Latest status event coalesced while `look()` was already in flight for a terminal. */
+  private pendingLook = new Map<string, StatusEvent>()
+  /** Count of delayed `afterLock` tasks currently sleeping or finishing outside `this.locked`. */
+  private pendingAfterLock = 0
   /** Services with automatic hand-off on (from settings). */
   services: Record<Provider, boolean> = allServices(true)
   /** How the plugin picks the next account (from settings). */
@@ -855,23 +863,42 @@ export class Rotator {
   private async config(): Promise<Config> {
     const raw = await this.deps.config()
     const orders = this.deps.cli.orcaAccountOrder
-      ? await Promise.all(this.knownServers().map(async (server) => [server, await this.deps.cli.orcaAccountOrder!(server).catch((error) => {
-          this.deps.log(`could not read Orca's account order: ${String((error as Error)?.message ?? error)}`)
-          return {}
-        })] as const))
+      ? await Promise.all(
+          this.knownServers().map(async (server) => {
+            try {
+              return [server, await this.deps.cli.orcaAccountOrder!(server)] as const
+            } catch (error) {
+              this.deps.log(`could not read Orca's account order: ${String((error as Error)?.message ?? error)}`)
+              return [server, null] as const
+            }
+          })
+        )
       : []
     const orderText = (order: Partial<Record<Provider, string[]>>) => PROVIDERS.flatMap((p) => order[p] ?? []).join(', ')
-    const localOrder = orders.find(([server]) => server === undefined)?.[1]
-    const remoteOrders = Object.fromEntries(orders.filter(([server]) => server !== undefined).map(([server, order]) => [server!, orderText(order)]))
-    if (orders.length) {
-      this.orcaOrders.set('local', localOrder ? orderText(localOrder) : '')
-      for (const [srv, chain] of Object.entries(remoteOrders)) this.orcaOrders.set(srv, chain)
+    const localEntry = orders.find(([server]) => server === undefined)
+    const remoteOrders: Record<string, string> = {}
+    for (const [srv, order] of orders) {
+      if (srv === undefined) {
+        if (order !== null) this.orcaOrders.set('local', orderText(order))
+      } else if (order !== null) {
+        const text = orderText(order)
+        this.orcaOrders.set(srv, text)
+        remoteOrders[srv] = text
+      } else {
+        const cached = this.orcaOrders.get(srv)
+        if (cached !== undefined) remoteOrders[srv] = cached
+      }
     }
+    const localChain = localEntry
+      ? localEntry[1] !== null
+        ? orderText(localEntry[1])
+        : (this.orcaOrders.get('local') ?? raw.chain)
+      : raw.chain
     const followOrder = raw.mode === 'my-order'
     const orderedRaw: Config = followOrder
       ? {
           ...raw,
-          chain: localOrder ? orderText(localOrder) : orders.length ? '' : raw.chain,
+          chain: localChain,
           ...(orders.length ? { serverChains: remoteOrders } : {})
         }
       : raw
@@ -1954,12 +1981,13 @@ export class Rotator {
    *  the running sessions where they are; otherwise a selection made outside Orca's window makes
    *  it restart every running terminal session of the service on the new account (Orca #41064).
    *  Not asked where that restart is what moves them (`leftToOrca`). */
-  private async selectOn(provider: Provider, accountId: string, server?: string, leftToOrca = false): Promise<void> {
+  private async selectOn(provider: Provider, accountId: string, server?: string, leftToOrca = false): Promise<{ deferredRestarts?: boolean }> {
     const keep = !leftToOrca && ORCA_RESTARTS.has(provider)
     const select = this.deps.cli.select
     this.ownSelectAt.set(scopedKey(server, provider), this.deps.now())
     const done = keep ? await select(provider, accountId, server, { keepRunningSessions: true }) : server ? await select(provider, accountId, server) : await select(provider, accountId)
     this.keptRunning.set(scopedKey(server, provider), !!done?.keptRunningSessions)
+    return done?.deferredRestarts ? { deferredRestarts: true } : {}
   }
 
   private closeOn(terminalId: string, server?: string): Promise<void> {
@@ -2075,19 +2103,46 @@ export class Rotator {
     return this.orcaSetupReady(server)
   }
 
-  /** Host metadata for `agent.launch.before`: setup readiness plus whether the workspace is local or SSH. */
+  /** Host metadata for `agent.launch.before`: setup readiness plus whether the workspace is local or SSH.
+   *  Resolves from synchronous caches when available so the 1.2 s hook budget is never exhausted by
+   *  slow `workspace.list`/`settings.get` RPCs; stale caches warm asynchronously in the background. */
   async launchHostInfo(workspaceId?: string): Promise<{ setupReady: boolean; isLocal: boolean; isSsh: boolean }> {
+    const fastSetup = async (server: string | undefined): Promise<boolean> => {
+      if (!this.deps.cli.orcaSwitchesChatsAtLimit) return true
+      const cached = this.orcaSetup.get(server)
+      const now = this.deps.now()
+      if (cached) {
+        if (now < cached.checkedAt || now - cached.checkedAt >= ORCA_SETUP_CACHE_MS) {
+          void this.orcaSetupReady(server).catch(() => undefined)
+        }
+        return cached.ready
+      }
+      return await Promise.race([
+        this.orcaSetupReady(server).catch(() => false),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 400))
+      ])
+    }
     if (workspaceId) {
-      const place = await this.placeOf(workspaceId)
+      const identityHost = hostFromWorkspaceIdentity(workspaceId)
+      if (identityHost) {
+        if (parseSshTarget(identityHost)) return { setupReady: false, isLocal: false, isSsh: true }
+        const server = parseServer(identityHost)
+        return { setupReady: await fastSetup(server), isLocal: !server, isSsh: false }
+      }
+      const cachedPlace = this.places.get(workspaceId)
+      const place =
+        cachedPlace ??
+        (await Promise.race([
+          this.placeOf(workspaceId).catch(() => null),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 400))
+        ]))
       if (!place) return { setupReady: false, isLocal: false, isSsh: false }
       if (place.sshHost) return { setupReady: false, isLocal: false, isSsh: true }
-      const setupReady = await this.orcaSetupReady(place.server)
-      return { setupReady, isLocal: !place.server, isSsh: false }
+      return { setupReady: await fastSetup(place.server), isLocal: !place.server, isSsh: false }
     }
     if (this.sshHost) return { setupReady: false, isLocal: false, isSsh: true }
-    const server = await this.currentServer()
-    const setupReady = await this.orcaSetupReady(server)
-    return { setupReady, isLocal: !server, isSsh: false }
+    const server = this.server
+    return { setupReady: await fastSetup(server), isLocal: !server, isSsh: false }
   }
 
   /** `agent.launch.before`: remember which seat a new pane starts on. */
@@ -2170,7 +2225,7 @@ export class Rotator {
   private focusNext: Promise<boolean> | undefined
   private focusNextPoll = false
   private lastFocusedWorkspaceId: string | undefined
-  private screenLogin: { terminalId: string; checkedAt: number; email?: string } | undefined
+  private screenLogin: { terminalId: string; checkedAt: number; email?: string; organizationUuid?: string } | undefined
 
   private async readFocus(options?: { focusPoll?: boolean }): Promise<boolean> {
     const usedBefore = this.inUseKey()
@@ -2179,8 +2234,10 @@ export class Rotator {
     if (pane?.provider === 'claude' && !this.server && !this.sshHost && this.deps.readClaudeLogin) {
       const now = this.deps.now()
       if (this.screenLogin?.terminalId !== pane.terminalId || now - this.screenLogin.checkedAt >= 3_000) {
-        const email = await this.deps.readClaudeLogin(pane.terminalId).catch(() => undefined)
-        this.screenLogin = { terminalId: pane.terminalId, checkedAt: now, email }
+        const raw = await this.deps.readClaudeLogin(pane.terminalId).catch(() => undefined)
+        const email = typeof raw === 'string' ? raw : raw?.email
+        const organizationUuid = typeof raw === 'object' && raw ? raw.organizationUuid : undefined
+        this.screenLogin = { terminalId: pane.terminalId, checkedAt: now, ...(email ? { email } : {}), ...(organizationUuid ? { organizationUuid } : {}) }
       }
     } else {
       this.screenLogin = undefined
@@ -2196,10 +2253,19 @@ export class Rotator {
     const view = this.views.get(this.server ?? 'local')?.view ?? this.view
     const login = this.screenLogin
     if (pane.provider === 'claude' && login?.terminalId === pane.terminalId && login.email) {
-      const email = login.email
-      const matches = view?.seats.filter((seat) =>
-        seat.provider === 'claude' && (seat.accountId === 'system' ? seat.label.toLowerCase() === `system (${email})` : seat.label.toLowerCase() === email))
-      return matches?.length === 1 ? matches[0]?.key : undefined
+      const email = login.email.toLowerCase()
+      const matches = view?.seats.filter(
+        (seat) =>
+          seat.provider === 'claude' &&
+          (seat.email === email ||
+            (seat.accountId === 'system' ? seat.label.toLowerCase() === `system (${email})` : seat.label.toLowerCase() === email))
+      )
+      if (matches?.length === 1) return matches[0]?.key
+      if (matches && matches.length > 1 && login.organizationUuid) {
+        const orgMatches = matches.filter((seat) => seat.organizationUuid === login.organizationUuid)
+        if (orgMatches.length === 1) return orgMatches[0]?.key
+      }
+      return undefined
     }
     const key = this.knownSeatKey(pane.terminalId, pane.provider, view, this.server)
     if (!key || !key.startsWith(`${pane.provider}:`)) return undefined
@@ -2413,21 +2479,32 @@ export class Rotator {
     const state = event.state
     if (state !== 'done' && state !== 'waiting') return
     const terminalId = event.terminalId
-    if (this.inflight.has(terminalId)) return
+    if (this.inflight.has(terminalId)) {
+      this.pendingLook.set(terminalId, event)
+      return
+    }
     this.inflight.add(terminalId)
+    let current: StatusEvent | undefined = event
     try {
-      const pane = await this.describe(event)
-      if (!pane) return
-      // Pinning: if the workspace or terminal is explicitly pinned to an account, observe banners
-      // without acting on them (so unpinning later never reacts to stale banners).
-      const cfg = await this.config()
-      const pinned = cfg.pins?.[pane.terminalId] ?? cfg.pins?.[pane.workspaceId]
-      if (pinned) this.deps.log(`${pane.agent} ${pane.terminalId}: pinned to ${pinned}, skipping automatic hand-off`)
-      // Paused, pinned, or server automation disabled: still note banners without acting.
-      const serverPaused = this.serverDisabled(pane.server, cfg)
-      await this.inspect(pane, this.state.paused || !!pinned || serverPaused, state === 'done')
-    } catch (error) {
-      this.deps.log(`status handling failed for ${terminalId}: ${String((error as Error)?.message ?? error)}`)
+      while (current) {
+        try {
+          const pane = await this.describe(current)
+          if (pane) {
+            // Pinning: if the workspace or terminal is explicitly pinned to an account, observe banners
+            // without acting on them (so unpinning later never reacts to stale banners).
+            const cfg = await this.config()
+            const pinned = cfg.pins?.[pane.terminalId] ?? cfg.pins?.[pane.workspaceId]
+            if (pinned) this.deps.log(`${pane.agent} ${pane.terminalId}: pinned to ${pinned}, skipping automatic hand-off`)
+            // Paused, pinned, or server automation disabled: still note banners without acting.
+            const serverPaused = this.serverDisabled(pane.server, cfg)
+            await this.inspect(pane, this.state.paused || !!pinned || serverPaused, current.state === 'done')
+          }
+        } catch (error) {
+          this.deps.log(`status handling failed for ${terminalId}: ${String((error as Error)?.message ?? error)}`)
+        }
+        current = this.pendingLook.get(terminalId)
+        if (current) this.pendingLook.delete(terminalId)
+      }
     } finally {
       this.inflight.delete(terminalId)
     }
@@ -2630,6 +2707,14 @@ export class Rotator {
       if (held) await this.wake(held)
       return
     }
+    // A pooled-accounts proxy's 429: Orca leaves it alone (`claudePooledUsageLimit`), so OAH
+    // records it once without cooling or rotating the account.
+    if ((signal.kind === 'rate_limit' || signal.kind === 'model_cap') && POOLED_LIMIT.test(signal.text ?? signal.line)) {
+      this.remember(key, signal.fingerprint, signal.occurrences, signal.line)
+      await this.save()
+      this.deps.log(`${pane.agent} ${pane.terminalId}: pooled-accounts proxy limit, leaving the session alone — ${signal.line}`)
+      return
+    }
     // A banner on an account the live reading says has plenty of room, with nothing else behind
     // it, may be text that only looks like one (tool output that quotes a limit): it is looked at
     // again at the next tick before an account is cooled and the pane closed.
@@ -2807,6 +2892,7 @@ export class Rotator {
       if (!(await this.orcaMovesTerminals(pane.agent, how, pane.server))) return false
       const turn = await this.paneTurn(pane)
       if (!turn) return false
+      const incarnationId = await this.deps.cli.terminalIncarnation?.(pane.terminalId, pane.server).catch(() => undefined)
       this.orcaTerminalWait.set(key, {
         key,
         provider: pane.agent,
@@ -2818,6 +2904,7 @@ export class Rotator {
         sessionId: pane.sessionId,
         seatKey: at.seat.key,
         turnAt: turn.at,
+        ...(incarnationId ? { incarnationId } : {}),
         since: this.deps.now(),
         signal
       })
@@ -2849,10 +2936,19 @@ export class Rotator {
    *  runs in another terminal, since a pane the user closed is not Orca's doing. For both, from
    *  Orca 1.4.313: Orca's own record puts the session's terminal on another account
    *  (`orcaMovedTo`), which is how a move that leaves the selection alone shows. */
+  /** Detects an Orca in-place PTY restart (same terminal handle, new `incarnationId`), which
+   *  works on paired servers too where local `terminal-pane-accounts.json` is unavailable. */
+  private async incarnationChanged(w: OrcaTerminalWait): Promise<boolean> {
+    if (!w.incarnationId || !this.deps.cli.terminalIncarnation) return false
+    const current = await this.deps.cli.terminalIncarnation(w.terminalId, w.server).catch(() => undefined)
+    return typeof current === 'string' && current !== '' && current !== w.incarnationId
+  }
+
   private async orcaTerminalTurn(w: OrcaTerminalWait): Promise<'wait' | 'moved' | 'oah'> {
     const now = this.deps.now()
     if (w.how === 'stale') {
       if (await this.orcaMovedTo(w)) return 'moved'
+      if (await this.incarnationChanged(w)) return 'moved'
       const moved = await this.sessionRestarted(w)
       if (moved === undefined) return now - w.since < ORCA_TERMINAL_WAIT_MAX_MS ? 'wait' : 'oah'
       if (moved) return 'moved'
@@ -2861,6 +2957,7 @@ export class Rotator {
     if ((this.ownSelectAt.get(scopedKey(w.server, w.provider)) ?? -Infinity) > w.since) return 'oah'
     const view = await this.accountsFor(w.server, true)
     if (await this.orcaMovedTo(w)) return 'moved'
+    if (await this.incarnationChanged(w)) return 'moved'
     if (view.active[w.provider] !== w.seatKey) {
       const turn = await this.paneTurn(w)
       if (turn === undefined) return now - w.since < ORCA_TERMINAL_WAIT_MAX_MS ? 'wait' : 'oah'
@@ -3245,13 +3342,25 @@ export class Rotator {
   }
 
   private async runAfterLock(lockKey: string): Promise<void> {
-    const queue = this.afterLock.get(lockKey)
-    if (!queue) return
-    while (queue.length > 0) {
-      const next = queue.shift()!
-      await next().catch((error) => this.deps.log(`after a hand-off: ${String((error as Error)?.message ?? error)}`))
+    while (true) {
+      const queue = this.afterLock.get(lockKey)
+      if (!queue || queue.length === 0) {
+        this.afterLock.delete(lockKey)
+        return
+      }
+      const batch = queue.splice(0, queue.length)
+      this.afterLock.delete(lockKey)
+      this.pendingAfterLock += batch.length
+      try {
+        await Promise.all(
+          batch.map((task) =>
+            task().catch((error) => this.deps.log(`after a hand-off: ${String((error as Error)?.message ?? error)}`))
+          )
+        )
+      } finally {
+        this.pendingAfterLock -= batch.length
+      }
     }
-    if (queue.length === 0) this.afterLock.delete(lockKey)
   }
 
   /** Notes an automatic move onto `target` and returns how long its first message waits: 15 s for
@@ -3390,16 +3499,7 @@ export class Rotator {
         )
         if (resumeAt !== null) {
           const label = displayLabels(view.seats, pane.agent).get(from.key) ?? from.label
-          if (advisory) {
-            this.deps.log(`${pane.agent} ${pane.terminalId}: ${label} resets in ${minutesWords(resumeAt - now)}, not moving it`)
-            return
-          }
-          await this.park(pane, from, chain, config, reason, {
-            hold: 'short',
-            wakeAt: resumeAt,
-            why: `${label} resets in ${minutesWords(resumeAt - now)}; waiting is cheaper than handing off, which re-reads the whole conversation`,
-            notify: `${PROVIDER_NAME[pane.agent]}: ${label} resets in ${minutesWords(resumeAt - now)}. The session waits and continues there, because handing it off would re-read the whole conversation.`
-          })
+          this.deps.log(`${pane.agent} ${pane.terminalId}: ${label} resets in ${minutesWords(resumeAt - now)}, not moving it`)
           return
         }
       }
@@ -3484,7 +3584,7 @@ export class Rotator {
     const others = chain
       .map((s, i) => (s.key === from.key ? null : candidate(s, i)))
       .filter((c): c is NonNullable<typeof c> => c !== null)
-    return current ? (betterExpiring(current, others, config)?.seat ?? null) : null
+    return current ? (betterExpiring(current, others, config, now)?.seat ?? null) : null
   }
 
   /** Guards shared by moves that are advice, not necessity (threshold, idle, switch-back): the
@@ -3748,7 +3848,7 @@ export class Rotator {
   /** For an automatic update of the plugin: whether nothing is being handed off, moved or held
    *  right now, and how long since the user last showed signs of being at Orca. */
   quiet(): { quiet: boolean; idleMs: number } {
-    const quiet = this.locked === 0 && this.moving.size === 0 && this.state.waiting.length === 0
+    const quiet = this.locked === 0 && this.pendingAfterLock === 0 && this.afterLock.size === 0 && this.moving.size === 0 && this.state.waiting.length === 0
     return { quiet, idleMs: Math.max(0, this.deps.now() - this.presenceAt) }
   }
 
@@ -4024,6 +4124,7 @@ export class Rotator {
     // (Not "turn it on": while the settings are held nobody turned it off.)
     if (config.held) return `${HELD_WORDS[config.held].title}. Nothing is handed off until then.`
     if (config.services[w.agent] === false) return `${PROVIDER_NAME[w.agent]}: automatic hand-off is off. Turn it on to hand off.`
+    const hadJobsOk = !!w.jobsOk
     if (w.jobsAt) w.jobsOk = true
     w.forceAt = this.deps.now()
     w.wakeAt = w.forceAt
@@ -4040,6 +4141,7 @@ export class Rotator {
     const still = this.state.waiting.find((x) => x.terminalId === terminalId)
     if (still?.forceAt) {
       delete still.forceAt
+      if (!hadJobsOk) delete still.jobsOk
       await this.save()
       this.publishNow()
     }
@@ -4118,8 +4220,9 @@ export class Rotator {
       }
       return others ? `Another ${service} terminal session is working: the account is changed once its turn ends.` : `Orca could not list the ${service} sessions: the account is changed once it can.`
     }
+    let selectResult: { deferredRestarts?: boolean } = {}
     try {
-      await this.selectOn(target.provider, target.accountId, pane.server, true)
+      selectResult = await this.selectOn(target.provider, target.accountId, pane.server, true)
     } catch (error) {
       // That account is set aside for a while, and a session at a limit waits: the next tick
       // looks at it again and tries the next account. (Advice is simply given again later.)
@@ -4146,6 +4249,16 @@ export class Rotator {
       } else await this.save()
       this.publishNow()
       return `${label} could not be selected.`
+    }
+    if (selectResult.deferredRestarts) {
+      // Headless Orca (`orca serve`, no desktop window) keeps `'ask'` as `'ask'` and restarts 0
+      // terminals while reporting `canRestart > 0`. Update active selection state and let `moveTo`
+      // fall back to OAH's own hand-off so the limited session is never left stranded.
+      view.active[target.provider] = target.key
+      for (const s of view.seats) if (s.provider === target.provider) s.active = s.key === target.key
+      this.noteSelectionChange(target.provider, this.deps.now(), pane.server)
+      this.deps.log(`${pane.agent} ${pane.terminalId}: Orca deferred restarting terminals (headless 'ask' policy); falling back to OAH hand-off`)
+      return 'fallback-to-oah'
     }
     handedOver()
     // As after any move onto an account: advice waits until it has shown it works.
@@ -4268,7 +4381,11 @@ export class Rotator {
     }
     // Past every guard that keeps this session where it is (unsent text, a turn that runs, a job
     // in its tab, the session on screen): only now is the selection changed for Orca to act on.
-    if (toOrca) return this.leaveToOrca(pane, from, target, reason, view, config, signal?.model, explained)
+    if (toOrca) {
+      const leftResult = await this.leaveToOrca(pane, from, target, reason, view, config, signal?.model, explained)
+      if (leftResult !== 'fallback-to-oah') return leftResult
+      reselected = true
+    }
     // Unsent text that goes with the session: put back in the new pane's input box. A hand-off by
     // hand over text that cannot go along is one the user agreed to (`forceTo`): it is not carried.
     const carry: string | null = box !== null && goes ? box : null
@@ -4293,27 +4410,13 @@ export class Rotator {
       // active selection (git is read, live: up to seconds), so a failure or abort leaves the
       // selection untouched.
       const prompt = canResume ? '' : await this.handoffPrompt(pane, lines, signal, config)
-      if (view.active[target.provider] !== target.key) {
-        await this.selectOn(target.provider, target.accountId, pane.server)
-        view.active[target.provider] = target.key
-        for (const s of view.seats) if (s.provider === target.provider) s.active = s.key === target.key
-        this.noteSelectionChange(target.provider, this.deps.now(), pane.server)
-        reselected = true
-      }
-      // The last look, right before the pane is closed (or, for a service that starts a new
-      // session, before that is launched): the account read and the selection took seconds, so
-      // the input box is read twice, a moment apart, and Orca is asked again whether a turn runs.
-      // Text being typed right now, or a turn the user started, is never closed. A limit move is
-      // tried again at the next tick; advice waits for the next turn end.
+      // The last look, right before Orca's host selection is mutated and the pane is closed:
+      // the account read and hand-off summary took seconds, so the input box is read twice, a
+      // moment apart, and Orca is asked again whether a turn runs. Running this BEFORE `selectOn()`
+      // guarantees that an aborted/cancelled/typing/paused hand-off never mutates Orca's active
+      // account or triggers Orca 1.4.320+'s post-select terminal continuation (`pIi`).
       const look = await this.lastLook(pane, box, lines)
       if (look) {
-        if (reselected && !pane.sshHost && from && (look === 'busy' || look === 'unchecked')) {
-          const moved = await this.orcaPaneMovedFrom({ provider: pane.agent, server: pane.server, terminalId: pane.terminalId, workspaceId: pane.workspaceId, sessionId: pane.sessionId }, from.key)
-          if (moved) {
-            await this.settleMovedByOrcaSwitch(pane, moved, reason, from.key, view, whyLine)
-            return undefined
-          }
-        }
         this.deps.log(`${pane.agent} ${pane.terminalId}: ${look === 'busy' ? 'in the middle of a turn again' : look === 'unchecked' ? 'could not check the session' : 'the input box is changing'}, not moving it now`)
         // It stays pending for the next tick, unless *Don't hand off* ended its wait meanwhile.
         const cancelled = !!pending && !this.state.waiting.includes(pending)
@@ -4337,6 +4440,23 @@ export class Rotator {
         if (pending?.activeSince !== undefined && !pending.forceAt && config.activeTerminal !== 'now' && answered && (await this.shownPane(pane)) !== false) {
           this.deps.log(`${pane.agent} ${pane.terminalId}: the user is at the session on screen again, not moving it now`)
           return 'The session on screen waits for you.'
+        }
+      }
+      if (view.active[target.provider] !== target.key) {
+        await this.selectOn(target.provider, target.accountId, pane.server)
+        view.active[target.provider] = target.key
+        for (const s of view.seats) if (s.provider === target.provider) s.active = s.key === target.key
+        this.noteSelectionChange(target.provider, this.deps.now(), pane.server)
+        reselected = true
+      }
+      // Orca 1.4.320+ (#74405): selecting the host account can immediately restart and continue
+      // a usage-limited local terminal onto the newly selected account. Check before closing so
+      // OAH settles cleanly instead of closing or double-resuming Orca's restarted pane.
+      if (reselected && !pane.sshHost && from) {
+        const moved = await this.orcaPaneMovedFrom({ provider: pane.agent, server: pane.server, terminalId: pane.terminalId, workspaceId: pane.workspaceId, sessionId: pane.sessionId }, from.key)
+        if (moved) {
+          await this.settleMovedByOrcaSwitch(pane, moved, reason, from.key, view, whyLine)
+          return undefined
         }
       }
       // Note the terminal shown on the host before closing `pane`, so after placing the new
@@ -4445,9 +4565,17 @@ export class Rotator {
           }
           // Waiting for the new session took seconds: re-check that the old pane is still idle,
           // its input box is not changing, and automatic hand-off was not paused meanwhile.
-          const afterWait = ended ? null : await this.lastLook(pane, box, lines)
+          const afterWait = ended ? null : await this.lastLook(pane, box, lines, !reselected)
           if (afterWait) {
             await this.abandonLaunch(newTerminal, pane.server)
+            if (reselected && !pane.sshHost && from) {
+              const moved = await this.orcaPaneMovedFrom({ provider: pane.agent, server: pane.server, terminalId: pane.terminalId, workspaceId: pane.workspaceId, sessionId: pane.sessionId }, from.key)
+              if (moved) {
+                await this.settleMovedByOrcaSwitch(pane, moved, reason, from.key, view, whyLine)
+                return undefined
+              }
+            }
+            if (reselected && afterWait === 'changed') this.notePresence()
             this.deps.log(`${pane.agent} ${pane.terminalId}: ${afterWait === 'busy' ? 'in the middle of a turn again' : afterWait === 'unchecked' ? 'could not check the session' : 'the input box is changing'}, keeping the old pane open`)
             const cancelled = !!pending && !this.state.waiting.includes(pending)
             if (closesUnasked && !cancelled) await this.waitAgain(pane, from, reason, signal?.model)
@@ -4782,14 +4910,14 @@ export class Rotator {
    *  still be `expected`, and Orca must say it is between turns. Null when it may be closed;
    *  otherwise what stops it. A change in the box is the user typing (a read that failed is no
    *  sign of the user, only a reason not to close now). */
-  private async lastLook(pane: PaneInfo, expected: string | null, lines: readonly string[]): Promise<'changed' | 'busy' | 'unchecked' | null> {
+  private async lastLook(pane: PaneInfo, expected: string | null, lines: readonly string[], noteUserOnChange = true): Promise<'changed' | 'busy' | 'unchecked' | null> {
     const first = await this.boxNow(pane, lines)
     await this.deps.sleep(SETTLE_MS)
     const second = await this.boxNow(pane, lines)
     for (const box of [first, second]) {
       if (box === expected) continue
       if (box === UNCHECKED) return 'unchecked'
-      this.notePresence()
+      if (noteUserOnChange) this.notePresence()
       return 'changed'
     }
     const turn = await this.turnState(pane)
@@ -5552,7 +5680,7 @@ export class Rotator {
       return
     }
     // A move may have started while the panes were listed.
-    if (this.locked > 0 || this.moving.size > 0) return
+    if (this.locked > 0 || this.pendingAfterLock > 0 || this.afterLock.size > 0 || this.moving.size > 0) return
     // What is kept in memory per pane (its last state, when it was last typed into, its input
     // box) goes with a pane Orca no longer lists.
     for (const map of [this.paneStates, this.typedAt, this.boxes] as Map<string, unknown>[]) {
@@ -5955,11 +6083,14 @@ export class Rotator {
         w.sessionId = row.sessionId
         await this.save()
       }
-      const busy =
-        // Anything but between turns: `blocked` (a permission question) is mid-turn too.
-        (!!row && row.state !== 'waiting' && row.state !== 'done') ||
-        agents.some((a: any) => w.sessionId && a.sessionId === w.sessionId && a.terminalId && a.terminalId !== w.terminalId)
-      if (busy) {
+      const rowBusy = !!row && row.state !== 'waiting' && row.state !== 'done'
+      const runningElsewhere = agents.some((a: any) => w.sessionId && a.sessionId === w.sessionId && a.terminalId && a.terminalId !== w.terminalId)
+      if (rowBusy || runningElsewhere) {
+        // When triggered manually via `handoffNow` while a hook/subagent briefly flickers `working`
+        // in the same pane, keep the waiting entry so the user can retry once it settles.
+        if (w.forceAt !== undefined && rowBusy && !runningElsewhere) {
+          return `${service}: the session is working right now; try again once its turn finishes.`
+        }
         this.state.waiting = this.state.waiting.filter((x) => x.terminalId !== w.terminalId)
         await this.save()
         this.publishNow()
@@ -6120,11 +6251,10 @@ export class Rotator {
         // The parked pane may be gone already.
       }
       // The account with room is the one the session is on (its own limit reset first): the
-      // session goes on in the pane it is in. Nothing is closed, and a service that cannot resume
-      // keeps its conversation instead of starting a new session from a summary. With text in its
-      // input box (or when Orca cannot say) it is handed off as before, which carries the text
-      // along or waits for it.
-      if (target.key === w.fromSeat && row && read && (await this.unsentText(w.terminalId, server, lines)) === null) {
+      // session goes on in the pane it is in. Nothing is closed — `goOnThere` handles empty input
+      // boxes (continuing in place), unsent text (notifying without closing & resuming on the same
+      // account), and unreadable boxes (waiting for the next tick).
+      if (target.key === w.fromSeat && row) {
         return this.goOnThere(w, target, view, server, config)
       }
       const reason = w.reason ?? 'reset'
@@ -6936,7 +7066,7 @@ export class Rotator {
       if (payload.cwd) {
         const cleanCwd = payload.cwd.replace(/\/+$/, '')
         for (const ws of workspaces as { id: string; path?: string; hostId?: string | null }[]) {
-          if (ws.hostId) continue
+          if (ws.hostId && ws.hostId !== 'local') continue
           if (!ws.path || ws.path.replace(/\/+$/, '') !== cleanCwd) continue
           const agRes = await this.deps.host.call('agents.list', { workspaceId: ws.id }).catch(() => ({ agents: [] }))
           // Only an unambiguous pane: with several Claude panes in the worktree, the wrong one

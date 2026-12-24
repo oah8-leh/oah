@@ -287,3 +287,45 @@ test('resolveNodeRuntime handles Orca 1.4.321+ Bun AOT plugin host (orca-runtime
     { execPath: '/usr/bin/node', electronRunAsNode: false }
   )
 })
+
+test('F-04 & F-09: stop-failure reads ORCA_TERMINAL_HANDLE env; ensureDaemon keeps newer running oahd without downgrading', async () => {
+  const seen: Record<string, unknown>[] = []
+  const fakeClient = {
+    home: '/tmp',
+    sockPath: '/tmp/oah.sock',
+    ensureDaemon: async () => ({ version: '99.0.0', pid: 1, uptimeMs: 10, bridgeConnected: true }),
+    call: async (method: string, params: Record<string, unknown>) => {
+      if (method === 'event.stopFailure') seen.push(params)
+      return { handled: true, detail: 'ok' }
+    }
+  } as unknown as OahClient
+
+  const prevHandle = process.env.ORCA_TERMINAL_HANDLE
+  process.env.ORCA_TERMINAL_HANDLE = 'term_env_42'
+  try {
+    const out = await runCli(['event', 'stop-failure', '--json'], fakeClient, { autoStart: false })
+    assert.equal(out.code, 0)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0]!.terminalId, 'term_env_42')
+  } finally {
+    if (prevHandle === undefined) delete process.env.ORCA_TERMINAL_HANDLE
+    else process.env.ORCA_TERMINAL_HANDLE = prevHandle
+  }
+
+  // F-09: OahClient.ensureDaemon must never stop/downgrade a strictly newer running daemon.
+  const dir = mkdtempSync(join(tmpdir(), 'oah-client-newer-'))
+  try {
+    const client = new OahClient(dir)
+    let stopped = false
+    client.ping = async () => ({ version: '99.0.0', pid: 4242, uptimeMs: 1000, bridgeConnected: true })
+    client.stopDaemon = async () => {
+      stopped = true
+      return { stopped: true, pid: 4242 }
+    }
+    const info = await client.ensureDaemon()
+    assert.equal(info.version, '99.0.0')
+    assert.equal(stopped, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

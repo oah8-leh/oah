@@ -339,8 +339,8 @@ export async function runCli(
         const flag = (k: string): string | undefined => str(flags[k])
         const res = await client.call<{ handled: boolean; detail: string }>('event.stopFailure', {
           sessionId: flag('session') ?? str(piped.session_id) ?? str(piped.sessionId) ?? str(process.env.ORCA_AGENT_SESSION_ID),
-          terminalId: flag('terminal') ?? str(piped.terminal_id) ?? str(piped.terminalId),
-          workspaceId: flag('workspace') ?? str(piped.workspace_id) ?? str(piped.workspaceId),
+          terminalId: flag('terminal') ?? str(piped.terminal_id) ?? str(piped.terminalId) ?? str(process.env.ORCA_TERMINAL_HANDLE),
+          workspaceId: flag('workspace') ?? str(piped.workspace_id) ?? str(piped.workspaceId) ?? str(process.env.ORCA_WORKSPACE_ID) ?? str(process.env.ORCA_WORKTREE_ID),
           cwd: flag('cwd') ?? str(piped.cwd),
           error: flag('error') ?? str(piped.error) ?? str(piped.reason) ?? str(piped.error_details) ?? 'rate_limit'
         })

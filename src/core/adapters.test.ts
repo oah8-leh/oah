@@ -185,7 +185,11 @@ test('a banner that has scrolled out of the latest output is ignored', () => {
 
 test('parseReset formats', () => {
   assert.equal(parseReset('resets in 45 min', NOW), NOW + 45 * 60_000)
-  assert.equal(new Date(parseReset('limit will reset at 9:30 AM (Europe/Berlin)', NOW)!).getDate(), 19)
+  // Explicit IANA timezone is honored regardless of the host's local timezone.
+  const berlinNow = Date.UTC(2026, 10, 18, 9, 0, 0) // 10:00 CET in Europe/Berlin -> next 9:30 AM is Nov 19 08:30 UTC
+  assert.equal(parseReset('limit will reset at 9:30 AM (Europe/Berlin)', berlinNow), Date.UTC(2026, 10, 19, 8, 30, 0))
+  // Earlier in the day in Europe/Berlin (07:00 UTC = 08:00 CET) -> same day Nov 18 08:30 UTC
+  assert.equal(parseReset('limit will reset at 9:30 AM (Europe/Berlin)', Date.UTC(2026, 10, 18, 7, 0, 0)), Date.UTC(2026, 10, 18, 8, 30, 0))
   assert.equal(parseReset('no time here', NOW), undefined)
 })
 
@@ -351,11 +355,26 @@ test('parseReset handles explicit-year Codex and Claude reset formats across yea
 
   const claudeNext = parseReset('You’ve hit your weekly limit · resets Nov 20, 2027, 3pm (America/New_York)', dec25)
   assert.ok(claudeNext && claudeNext > dec25)
-  assert.equal(new Date(claudeNext!).getFullYear(), 2027)
-  assert.equal(new Date(claudeNext!).getMonth(), 10)
-  assert.equal(new Date(claudeNext!).getDate(), 20)
-  assert.equal(new Date(claudeNext!).getHours(), 15)
+  // Nov 20, 2027 is EST (UTC-5), so 3:00 PM America/New_York === 20:00 UTC.
+  assert.equal(claudeNext, Date.UTC(2027, 10, 20, 20, 0, 0))
 
   // Explicit past year is a stale banner, never pushed into the future.
   assert.equal(parseReset('Try again at Jan 2nd, 2025 3:05 PM.', dec25), undefined)
+})
+
+test('F-13: parseReset honors explicit IANA timezones across clock/weekday/date formats and broadens Claude limit phrases', () => {
+  // Clock time in UTC: now is 12:00 UTC -> 3pm (UTC) is 15:00 UTC same day.
+  const noonUtc = Date.UTC(2026, 10, 18, 12, 0, 0)
+  assert.equal(parseReset('resets 3pm (UTC)', noonUtc), Date.UTC(2026, 10, 18, 15, 0, 0))
+  // Weekday in UTC: 2026-11-18 is Wednesday -> next Monday 9am UTC is 2026-11-23T09:00:00Z.
+  assert.equal(parseReset('resets Mon 9am (UTC)', noonUtc), Date.UTC(2026, 10, 23, 9, 0, 0))
+  // Invalid timezone name falls back gracefully without throwing.
+  const fallback = parseReset('resets 3pm (Not/A_Zone)', noonUtc)
+  assert.ok(fallback && fallback > noonUtc)
+
+  // Broadened Claude limit phrases (extra usage limit, 7-day limit) classify as rate_limit,
+  // while model caps still classify as model_cap first.
+  assert.equal(classify('claude', ["  ⎿  You've hit your extra usage limit · resets 3pm (UTC)"], noonUtc)?.kind, 'rate_limit')
+  assert.equal(classify('claude', ["  ⎿  You've hit your 7-day limit · resets Mon 9am (UTC)"], noonUtc)?.kind, 'rate_limit')
+  assert.equal(classify('claude', ["  ⎿  You've hit your Opus limit · resets Mon 9am (UTC)"], noonUtc)?.kind, 'model_cap')
 })

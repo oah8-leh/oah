@@ -8,6 +8,7 @@ import {
   expiring,
   explain,
   lastsLongEnough,
+  levels,
   projectedRunwayMs,
   rank,
   shortWait,
@@ -377,4 +378,15 @@ test('the order of targets counts the session\'s own model window, unless the po
   assert.deepEqual(order([candidate(fuller, {}, cfg(), forOpus), candidate(roomy, {}, cfg(), forOpus)]), ['roomy', 'fuller'])
   const ignore = cfg({ modelWindowPolicy: 'ignore' })
   assert.deepEqual(order([candidate(fuller, {}, ignore, forFable), candidate(roomy, {}, ignore, forFable)], ignore), ['roomy', 'fuller'])
+})
+
+test('F-08: betterExpiring passes now into rank and levels() reports 0 % for expired windows', () => {
+  const steady = candidate(seat('steady', { s: 10, w: 10, wReset: T0 + 5 * DAY }))
+  // Two expiring accounts with the same weekly reset; `expired5h` has an expired 5h=100% window
+  // (really 0% used, 70% weekly headroom) while `busy5h` has active 5h=50% (50% headroom).
+  const sameReset = T0 + 20 * HOUR
+  const expired5h = candidate(seat('expired5h', { s: 100, sReset: T0 - 60_000, w: 30, wReset: sameReset }))
+  const busy5h = candidate(seat('busy5h', { s: 50, sReset: T0 + 2 * HOUR, w: 30, wReset: sameReset }))
+  assert.equal(betterExpiring(steady, [busy5h, expired5h], cfg(), T0)?.seat.accountId, 'expired5h')
+  assert.equal(levels(expired5h.seat, T0), '5h 0 %, week 30 %, weekly resets in 20 h')
 })

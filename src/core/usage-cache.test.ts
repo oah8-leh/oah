@@ -399,3 +399,71 @@ test('Orca 1.4.315–1.4.322 account parsing: antigravityAccounts, inactiveAntig
   assert.equal(aged.session, undefined) // 5h window expired > 5h ago
   assert.deepEqual(aged.weekly, { usedPercent: 0, resetsAt: null, reset: true })
 })
+
+test('F-02 / F-08 / F-15: inactive system-default usage, active system-default readingId, multi-org dedup, and past-reset live windows', () => {
+  // F-02: inactive codex-system-default and active claude-system-default readings.
+  const raw = accountList({ claudeActive: null, codexActive: 'x1' })
+  raw.claude.systemDefaultEmail = 'shared@example.test'
+  raw.claude.systemDefaultOrganizationUuid = 'org-sys'
+  // Multi-org same-email managed account in a DIFFERENT org must NOT deduplicate system default.
+  raw.claude.accounts[0].email = 'shared@example.test'
+  raw.claude.accounts[0].organizationUuid = 'org-managed'
+  raw.rateLimits.claude = {
+    provider: 'claude',
+    status: 'ok',
+    session: { usedPercent: 22, resetsAt: T0 + HOUR },
+    weekly: { usedPercent: 40, resetsAt: T0 + 2 * 24 * HOUR },
+    updatedAt: T0,
+    usageMetadata: { readingAccount: { accountId: 'claude-system-default' } }
+  }
+  raw.rateLimits.inactiveCodexAccounts = [
+    {
+      accountId: 'codex-system-default',
+      rateLimits: {
+        provider: 'codex',
+        status: 'error',
+        error: 'Codex access token expired',
+        usageMetadata: { failureKind: 'delegated-refresh-required' }
+      }
+    }
+  ]
+
+  const view = parseAccounts(raw)
+  const claudeSys = view.seats.find((s) => s.key === 'claude:system')
+  assert.ok(claudeSys, 'system default with different organizationUuid stays a distinct seat')
+  assert.equal(claudeSys!.usage.known, true, 'readingAccount claude-system-default matches active system seat')
+  assert.equal(claudeSys!.usage.session?.usedPercent, 22)
+  assert.equal(claudeSys!.organizationUuid, 'org-sys')
+  assert.equal(view.seats.find((s) => s.key === 'claude:c1')?.organizationUuid, 'org-managed')
+
+  const codexSys = view.seats.find((s) => s.key === 'codex:system')
+  assert.ok(codexSys)
+  assert.equal(codexSys!.usage.reason, 'stale-token', 'reads inactiveCodexAccounts[codex-system-default]')
+
+  // Same email + SAME organizationUuid deduplicates into the managed seat.
+  raw.claude.accounts[0].organizationUuid = 'org-sys'
+  const deduped = parseAccounts(raw)
+  assert.equal(deduped.seats.find((s) => s.key === 'claude:system'), undefined)
+  assert.ok(deduped.seats.find((s) => s.key === 'claude:c1')?.liveKeys?.includes('system'))
+
+  // F-08: live reading where session.resetsAt <= now even when updatedAt >= resetsAt projects
+  // session to 0 % reset while preserving live weekly reading.
+  const seatWithPastSession = {
+    key: 'claude:c1',
+    provider: 'claude' as const,
+    accountId: 'c1',
+    label: 'one@example.test',
+    active: true,
+    usage: {
+      known: true,
+      source: 'live' as const,
+      updatedAt: T0,
+      session: { usedPercent: 100, resetsAt: T0 - 60_000 },
+      weekly: { usedPercent: 35, resetsAt: T0 + 24 * HOUR }
+    }
+  }
+  const resolved = resolve(seatWithPastSession, emptyUsageCache(), T0, WEEK, {})
+  assert.equal(resolved.source, 'live')
+  assert.deepEqual(resolved.session, { usedPercent: 0, resetsAt: null, reset: true })
+  assert.deepEqual(resolved.weekly, { usedPercent: 35, resetsAt: T0 + 24 * HOUR })
+})

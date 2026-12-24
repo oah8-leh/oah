@@ -51,6 +51,11 @@ const PREVIOUS_KEY = 'accountRotatorPreviousStatusLine'
  *  sequence in an account's name would be run by it). */
 const clean = (s: unknown) => String(s ?? '').replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim()
 const pct = (n: number | undefined) => (typeof n === 'number' && Number.isFinite(n) ? String(Math.round(n)) : '-')
+const winPct = (w: { usedPercent: number; resetsAt?: number | null; reset?: boolean } | undefined, now: number) => {
+  if (!w || !Number.isFinite(w.usedPercent)) return undefined
+  if (w.reset || (typeof w.resetsAt === 'number' && w.resetsAt <= now)) return 0
+  return w.usedPercent
+}
 
 export const DEFAULT_BAR_WIDTH = 8
 
@@ -80,10 +85,10 @@ export function renderStatusFile(snapshot: Snapshot, format: string, now: number
           clean(labels.get(seat.key) ?? seat.label),
           (elsewhere ? seat.inUse : seat.active) ? 1 : 0,
           // An account Orca has no fresh numbers for (it has not run yet) is unknown, not 0 % used.
-          pct(seat.usage.known ? seat.usage.session?.usedPercent : undefined),
-          pct(seat.usage.known ? seat.usage.weekly?.usedPercent : undefined),
+          pct(seat.usage.known ? winPct(seat.usage.session, now) : undefined),
+          pct(seat.usage.known ? winPct(seat.usage.weekly, now) : undefined),
           cooldown,
-          pct(seat.usage.known ? seat.usage.model?.usedPercent : undefined),
+          pct(seat.usage.known ? winPct(seat.usage.model, now) : undefined),
           clean(seat.usage.model?.name ?? '-') || '-'
         ].join('\t')
       )

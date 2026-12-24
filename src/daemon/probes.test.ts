@@ -316,3 +316,41 @@ test('Orca 1.4.315+ (#72685): directQuotaUnavailable skips profiles marked needs
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('F-12 & F-16: Codex direct quota resolves home via ORCA_USER_DATA; parseClaudeUsageJson handles % left/remaining and reset times', () => {
+  const root = mkdtempSync(join(tmpdir(), 'oah-codex-userdata-'))
+  const saved = process.env.ORCA_USER_DATA
+  try {
+    mkdirSync(join(root, 'codex-accounts', 'x1', 'home'), { recursive: true })
+    process.env.ORCA_USER_DATA = root
+    const codexSeat: Seat = { key: 'codex:x1', provider: 'codex', accountId: 'x1', label: 'x1', active: false, usage: { known: false } }
+    const accounts = {
+      codex: {
+        accounts: [{ id: 'x1', managedHomeRuntime: 'host', workspaceAccountId: 'ws-1' }]
+      }
+    }
+    assert.equal(directQuotaUnavailable(accounts, codexSeat), undefined)
+  } finally {
+    if (saved === undefined) delete process.env.ORCA_USER_DATA
+    else process.env.ORCA_USER_DATA = saved
+    rmSync(root, { recursive: true, force: true })
+  }
+
+  const now = Date.UTC(2026, 10, 18, 12, 0, 0)
+  const payload = JSON.stringify({
+    result: [
+      'Current session (5-hour): 25% remaining · resets 3pm (UTC)',
+      'Current week (all models): 80% left · resets Mon 9am (UTC)',
+      'Opus weekly: 10% left · resets Mon 9am (UTC)'
+    ].join('\n')
+  })
+  const parsed = parseClaudeUsageJson(payload, now)
+  assert.equal(parsed.known, true)
+  assert.equal(parsed.session?.usedPercent, 75)
+  assert.equal(parsed.session?.resetsAt, Date.UTC(2026, 10, 18, 15, 0, 0))
+  assert.equal(parsed.weekly?.usedPercent, 20)
+  assert.equal(parsed.weekly?.resetsAt, Date.UTC(2026, 10, 23, 9, 0, 0))
+  assert.equal(parsed.model?.name, 'opus')
+  assert.equal(parsed.model?.usedPercent, 90)
+  assert.equal(parsed.model?.resetsAt, Date.UTC(2026, 10, 23, 9, 0, 0))
+})

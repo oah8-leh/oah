@@ -22,7 +22,10 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string): SeatUsa
       : typeof r.usageMetadata?.account?.id === 'string'
         ? r.usageMetadata.account.id
         : undefined
-  if (expectedAccountId && readingId && readingId !== expectedAccountId) {
+  const readingMatches = (expected: string, reading: string): boolean =>
+    reading === expected ||
+    (expected === 'system' && (reading === 'claude-system-default' || reading === 'codex-system-default'))
+  if (expectedAccountId && readingId && !readingMatches(expectedAccountId, readingId)) {
     // Orca's active slot still carries the previous account's numbers right after a switch.
     return { known: false, source: 'unknown', reason: 'fetching' }
   }
@@ -179,13 +182,17 @@ export function parseAccounts(result: Json): AccountView {
           : isActive
             ? usageFrom(rl[provider], undefined, a.id)
             : inactiveUsage(inactive, a.id, typeof a.lastAuthenticatedAt === 'number' ? a.lastAuthenticatedAt : undefined)
+      const seatEmail = lower(a.email)
+      const seatOrg = typeof a.organizationUuid === 'string' && a.organizationUuid.trim() ? a.organizationUuid.trim() : undefined
       const seat: Seat = {
         key: `${provider}:${a.id}`,
         provider,
         accountId: a.id,
         label: name(a.displayName) ?? name(a.email) ?? name(a.workspaceLabel) ?? a.id,
         active: isActive,
-        usage
+        usage,
+        ...(seatEmail ? { email: seatEmail } : {}),
+        ...(seatOrg ? { organizationUuid: seatOrg } : {})
       }
       // Claude panes report their own usage per profile (live-usage.ts). Only the profile id is
       // taken from the account's home; the path stays out of seats, snapshots and storage.
@@ -195,6 +202,18 @@ export function parseAccounts(result: Json): AccountView {
       if (provider === 'codex' && typeof a.home === 'string' && a.home.trim()) seat.codexHome = a.home.trim()
       seats.push(seat)
     }
+    const systemOrg =
+      provider === 'claude' && typeof block.systemDefaultOrganizationUuid === 'string' && block.systemDefaultOrganizationUuid.trim()
+        ? block.systemDefaultOrganizationUuid.trim()
+        : undefined
+    const sameSystemAccount = (a: Json): boolean => {
+      if (!systemEmail || lower(a.email) !== systemEmail) return false
+      if (provider === 'claude') {
+        const aOrg = typeof a.organizationUuid === 'string' && a.organizationUuid.trim() ? a.organizationUuid.trim() : undefined
+        if (systemOrg && aOrg && aOrg !== systemOrg) return false
+      }
+      return true
+    }
     const systemNeedsSignIn =
       provider === 'claude' && (block.systemDefaultNeedsSignIn === 'expired' || block.systemDefaultNeedsSignIn === 'missing')
     const signInUsage = (): SeatUsage => ({
@@ -203,8 +222,9 @@ export function parseAccounts(result: Json): AccountView {
       reason: 'sign-in',
       detail: 'Sign in again in Orca Settings → AI Provider Accounts'
     })
-    // The system login is a seat of its own unless it is the same person as a managed account.
-    const duplicate = systemEmail && accounts.some((a) => lower(a.email) === systemEmail)
+    // The system login is a seat of its own unless it is the same person (and org, for Claude) as a managed account.
+    const twinAccount = systemEmail ? accounts.find(sameSystemAccount) : undefined
+    const duplicate = !!twinAccount
     if (hasSystem && !duplicate) {
       seats.push({
         key: `${provider}:system`,
@@ -216,25 +236,26 @@ export function parseAccounts(result: Json): AccountView {
           ? signInUsage()
           : activeId === null
             ? usageFrom(rl[provider], undefined, 'system')
-            : { known: false, source: 'unknown', reason: 'not-reported' },
+            : inactiveUsage(inactive, `${provider}-system-default`),
+        ...(systemEmail ? { email: systemEmail } : {}),
+        ...(systemOrg ? { organizationUuid: systemOrg } : {}),
         ...(provider === 'claude' ? { liveKeys: ['system'] } : {})
       })
     }
     // A managed account that is the system login runs under both: its profile and Claude's own.
-    if (provider === 'claude' && hasSystem && duplicate) {
-      const twin = seats.find((s) => s.key === `claude:${accounts.find((a) => lower(a.email) === systemEmail)?.id}`)
+    if (provider === 'claude' && hasSystem && twinAccount) {
+      const twin = seats.find((s) => s.key === `claude:${twinAccount.id}`)
       if (twin) twin.liveKeys = [...new Set([...(twin.liveKeys ?? []), 'system'])]
     }
     if (activeId) active[provider] = `${provider}:${activeId}`
     else if (hasSystem && !duplicate) active[provider] = `${provider}:system`
-    else if (hasSystem && duplicate) {
+    else if (hasSystem && twinAccount) {
       // System is active and is a managed account's login: that seat is the active one.
-      const twin = accounts.find((a) => lower(a.email) === systemEmail)
-      const seat = seats.find((s) => s.key === `${provider}:${twin?.id}`)
+      const seat = seats.find((s) => s.key === `${provider}:${twinAccount.id}`)
       if (seat) {
         seat.active = true
         if (seat.usage.reason !== 'sign-in') {
-          seat.usage = systemNeedsSignIn ? signInUsage() : usageFrom(rl[provider], undefined, twin?.id)
+          seat.usage = systemNeedsSignIn ? signInUsage() : usageFrom(rl[provider], undefined, twinAccount.id)
         }
         active[provider] = seat.key
       }
@@ -286,7 +307,7 @@ export function parseAccounts(result: Json): AccountView {
       const match = idx >= 0 ? seats.find((s) => s.key === `antigravity:${accounts[idx]!.id}`) : undefined
       if (match) {
         match.active = true
-        if (match.usage.reason !== 'sign-in') match.usage = usageFrom(rl.antigravity)
+        if (match.usage.reason !== 'sign-in') match.usage = usageFrom(rl.antigravity, undefined, accounts[idx]!.id)
         active.antigravity = match.key
       }
     }

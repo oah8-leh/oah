@@ -568,3 +568,37 @@ test('terminalAgentsOf: only the agents in terminals of `orca agent list`, with 
   ])
   assert.deepEqual(terminalAgentsOf(null), [])
 })
+
+test('F-14: paired-server pickNext uses serverChains[server] instead of local config.chain', () => {
+  const a = { ...mk('a', 40), server: 'srv-1' }
+  const b = { ...mk('b', 10), server: 'srv-1' }
+  const cur = { ...mk('cur', 100), server: 'srv-1' }
+  // Local has a chain, remote server does NOT: Smart mode on remote should pick by headroom (b: 10 %),
+  // not chain index (a).
+  const localOnlyChain = cfg({ strategy: 'smart', chain: 'claude:a, claude:b', serverChains: {} })
+  assert.equal(pickNext([cur, a, b], cur.key, {}, localOnlyChain, NOW)?.key, 'claude:b')
+  // Remote server has a chain while local does NOT: Smart mode on remote respects serverChains['srv-1'] (a first).
+  const remoteOnlyChain = cfg({ strategy: 'smart', chain: '', serverChains: { 'srv-1': 'claude:a, claude:b' } })
+  assert.equal(pickNext([cur, a, b], cur.key, {}, remoteOnlyChain, NOW)?.key, 'claude:a')
+})
+
+test('F-17: earliestReset honors Codex ordinaryUsageAllowed === false even when reported windows are < 100 %', () => {
+  const blocked: Seat = {
+    key: 'codex:x1',
+    provider: 'codex',
+    accountId: 'x1',
+    label: 'x1',
+    active: true,
+    usage: {
+      known: true,
+      ordinaryUsageAllowed: false,
+      rateLimitReachedType: 'weekly',
+      session: { usedPercent: 50, resetsAt: NOW + 2 * HOUR },
+      weekly: { usedPercent: 95, resetsAt: NOW + 10 * HOUR }
+    }
+  }
+  assert.equal(earliestReset([blocked], {}, NOW), NOW + 10 * HOUR)
+  // Without rateLimitReachedType, falls back to earliest future window reset.
+  const untyped: Seat = { ...blocked, usage: { ...blocked.usage, rateLimitReachedType: undefined } }
+  assert.equal(earliestReset([untyped], {}, NOW), NOW + 2 * HOUR)
+})

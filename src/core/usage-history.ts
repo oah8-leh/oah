@@ -104,7 +104,8 @@ function restarted(prev: Sample, next: Sample, win: WindowName): boolean {
 export function sampleOf(seat: Pick<Seat, 'usage'>, now: number): Sample | null {
   const u = seat.usage
   if (!u.known || (u.source !== undefined && u.source !== 'live')) return null
-  const level = (w: UsageWindow | undefined) => (w && !w.reset && Number.isFinite(w.usedPercent) ? w.usedPercent : null)
+  const level = (w: UsageWindow | undefined) =>
+    w && !w.reset && (w.resetsAt === null || w.resetsAt > now) && Number.isFinite(w.usedPercent) ? w.usedPercent : null
   const s = level(u.session)
   const w = level(u.weekly)
   const m = level(u.model)

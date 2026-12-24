@@ -176,33 +176,36 @@ export async function localListAccounts(cliPath: string, refreshUsage = false, r
 const KEEPS_RUNNING_SESSIONS: ReadonlySet<Provider> = new Set<Provider>(['claude', 'antigravity'])
 
 /** Selects an account through Orca's runtime. `keepRunningSessions` asks Orca to leave the
- *  running terminal sessions where they are (Claude and Antigravity). */
-async function selectThrough(client: any, provider: Provider, accountId: string, keepRunningSessions: boolean): Promise<void> {
+ *  running terminal sessions where they are (Claude and Antigravity). Returns whether Orca
+ *  deferred restarting eligible running sessions (e.g. headless `orca serve` with `'ask'` policy). */
+async function selectThrough(client: any, provider: Provider, accountId: string, keepRunningSessions: boolean): Promise<{ deferredRestarts?: boolean }> {
   const id = accountId === 'system' ? null : accountId
   const keep = keepRunningSessions && KEEPS_RUNNING_SESSIONS.has(provider) ? { movesRunningSessions: true } : {}
-  const done = (response: any): void => {
+  const check = (response: any): { deferredRestarts?: boolean } => {
     if (response && response.ok === false) {
       throw Object.assign(new Error(response.error?.message ?? 'Orca could not select the account'), { code: response.error?.code })
     }
+    const rs = response?.result?.runningSessions
+    if (rs && typeof rs === 'object' && rs.restarting === 0 && typeof rs.canRestart === 'number' && rs.canRestart > 0) {
+      return { deferredRestarts: true }
+    }
+    return {}
   }
   switch (provider) {
     case 'claude':
-      done(await client.call('accounts.selectClaude', { accountId: id, ...keep }))
-      return
+      return check(await client.call('accounts.selectClaude', { accountId: id, ...keep }))
     case 'codex':
-      done(await client.call('accounts.selectCodex', { accountId: id }))
-      return
+      return check(await client.call('accounts.selectCodex', { accountId: id }))
     case 'antigravity':
       if (id === null) throw new Error('Antigravity has no system default.')
-      done(await client.call('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: id, ...keep }))
-      return
+      return check(await client.call('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: id, ...keep }))
     default:
       return assertNever(provider)
   }
 }
 
-export async function remoteSelectAccount(cliPath: string, provider: Provider, accountId: string, server: string, keepRunningSessions = false): Promise<void> {
-  await selectThrough(openRuntimeClient(cliPath, server), provider, accountId, keepRunningSessions)
+export async function remoteSelectAccount(cliPath: string, provider: Provider, accountId: string, server: string, keepRunningSessions = false): Promise<{ deferredRestarts?: boolean }> {
+  return selectThrough(openRuntimeClient(cliPath, server), provider, accountId, keepRunningSessions)
 }
 
 /** An Orca that does not take `movesRunningSessions` (Antigravity's select call refuses an
@@ -212,21 +215,20 @@ function optionRefused(error: unknown): boolean {
   return code === 'incompatible_runtime' || code === 'invalid_params'
 }
 
-/** Selects an account on a paired Orca server. True when the server was asked to leave the
- *  running sessions where they are; false when it was not asked, or refused the option and the
- *  account was selected without it. (An older server that drops the option unread cannot be
- *  told apart: it restarts the sessions as before.) */
-export async function remoteSelectKeeping(cliPath: string, provider: Provider, accountId: string, server: string, keepRunningSessions: boolean): Promise<boolean> {
+/** Selects an account on a paired Orca server. `keptRunningSessions` is true when the server was
+ *  asked to leave the running sessions where they are; `deferredRestarts` is true when the server
+ *  deferred restarting running terminals (headless `'ask'` policy). */
+export async function remoteSelectKeeping(cliPath: string, provider: Provider, accountId: string, server: string, keepRunningSessions: boolean): Promise<{ keptRunningSessions: boolean; deferredRestarts?: boolean }> {
   if (keepRunningSessions && KEEPS_RUNNING_SESSIONS.has(provider)) {
     try {
-      await remoteSelectAccount(cliPath, provider, accountId, server, true)
-      return true
+      const res = await remoteSelectAccount(cliPath, provider, accountId, server, true)
+      return { keptRunningSessions: true, ...(res.deferredRestarts ? { deferredRestarts: true } : {}) }
     } catch (error) {
       if (!optionRefused(error)) throw error
     }
   }
-  await remoteSelectAccount(cliPath, provider, accountId, server)
-  return false
+  const res = await remoteSelectAccount(cliPath, provider, accountId, server)
+  return { keptRunningSessions: false, ...(res.deferredRestarts ? { deferredRestarts: true } : {}) }
 }
 
 /** Selects an account on this computer and asks Orca to leave the running sessions where they
@@ -246,6 +248,23 @@ export async function localSelectKeepingSessions(cliPath: string, provider: Prov
     return true
   } catch (error) {
     if (optionRefused(error)) return false
+    throw error
+  }
+}
+
+/** Selects an account on this computer without `movesRunningSessions` through the RuntimeClient
+ *  so we can inspect `runningSessions` (headless `'ask'` deferral). Returns null if unavailable. */
+async function localSelectViaRuntime(cliPath: string, provider: Provider, accountId: string): Promise<{ deferredRestarts?: boolean } | null> {
+  let client: any
+  try {
+    client = openRuntimeClient(cliPath, null)
+  } catch {
+    return null
+  }
+  try {
+    return await selectThrough(client, provider, accountId, false)
+  } catch (error) {
+    if (optionRefused(error)) return null
     throw error
   }
 }
@@ -503,12 +522,23 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
   const pausedByServer = new Map<string, string[]>()
   const codexSharesByServer = new Map<string, boolean>()
   const orderByServer = new Map<string, { at: number; order: Partial<Record<Provider, string[]>> }>()
+  const agyOrderByServer = new Map<string, string[]>()
+  const noteAgyOrder = (cacheKey: string, accounts: Record<string, any> | null | undefined) => {
+    const agyRows = accounts?.antigravity?.accounts
+    if (Array.isArray(agyRows)) {
+      agyOrderByServer.set(
+        cacheKey,
+        agyRows.filter((row: any) => typeof row?.id === 'string').map((row: any) => `antigravity:${row.id}`)
+      )
+    }
+  }
   return {
     async listAccounts(server, options) {
       const cli = resolveOrcaCli(await getPath())
       const refreshUsage = !!options?.refreshUsage
-      if (server) return remoteListAccounts(cli, server, refreshUsage)
-      return localListAccounts(cli, refreshUsage, options?.refreshStaleUsage)
+      const listed = server ? await remoteListAccounts(cli, server, refreshUsage) : await localListAccounts(cli, refreshUsage, options?.refreshStaleUsage)
+      noteAgyOrder(server ?? 'local', listed)
+      return listed
     },
     async orcaSwitchesChatsAtLimit(server) {
       const cli = resolveOrcaCli(await getPath())
@@ -521,8 +551,10 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
         result = await localRuntimeRequest(cli, 'settings.get')
       }
       const settings = result?.settings
-      pausedByServer.set(server ?? 'local', orcaPausedSeatKeys(settings, server))
-      if (settings && typeof settings === 'object') codexSharesByServer.set(server ?? 'local', settings.codexShareHistoryAcrossAccounts !== false)
+      if (settings && typeof settings === 'object') {
+        pausedByServer.set(server ?? 'local', orcaPausedSeatKeys(settings, server))
+        codexSharesByServer.set(server ?? 'local', settings.codexShareHistoryAcrossAccounts !== false)
+      }
       return orcaAutoSwitchEnabled(settings)
     },
     async orcaAccountOrder(server) {
@@ -539,10 +571,21 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
         result = await localRuntimeRequest(cli, 'settings.get')
       }
       const settings = result?.settings
-      pausedByServer.set(server ?? 'local', orcaPausedSeatKeys(settings, server))
-      if (settings && typeof settings === 'object') codexSharesByServer.set(server ?? 'local', settings.codexShareHistoryAcrossAccounts !== false)
-      const accounts = await (server ? remoteListAccounts(cli, server) : localListAccounts(cli)).catch(() => undefined)
-      const order = orcaSeatOrder(settings, accounts)
+      if (settings && typeof settings === 'object') {
+        pausedByServer.set(cacheKey, orcaPausedSeatKeys(settings, server))
+        codexSharesByServer.set(cacheKey, settings.codexShareHistoryAcrossAccounts !== false)
+      }
+      let agyOrder = agyOrderByServer.get(cacheKey)
+      if (!agyOrder) {
+        const listed = await runtimeCall(cli, server, 'accounts.antigravityList', { runtime: 'host' }).catch(() => null)
+        if (Array.isArray(listed?.accounts)) {
+          const ids = listed.accounts.filter((row: any) => typeof row?.id === 'string').map((row: any) => `antigravity:${row.id}`)
+          agyOrder = ids
+          agyOrderByServer.set(cacheKey, ids)
+        }
+      }
+      const order = orcaSeatOrder(settings, undefined)
+      if (agyOrder) order.antigravity = agyOrder
       orderByServer.set(cacheKey, { at: Date.now(), order })
       return order
     },
@@ -579,6 +622,7 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
         if (order) await runtimeCall(cli, server, 'settings.update', { providerAccountOrder: { [provider]: order } })
       }
       orderByServer.delete(server ?? 'local')
+      if (provider === 'antigravity') agyOrderByServer.delete(server ?? 'local')
       return order
     },
     orcaCodexSharesHistory(server) {
@@ -615,11 +659,27 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
       const listed = await terminalRequest(cli, undefined, 'terminal.list', { limit }, ['terminal', 'list', '--limit', String(limit)])
       return orcaPaneSeatsIn(snapshot, journal, listed?.terminals, codex)
     },
+    async terminalIncarnation(terminalId: string, server?: string) {
+      const cli = resolveOrcaCli(await getPath())
+      const shown = await terminalRequest(
+        cli,
+        server,
+        'terminal.show',
+        { terminal: terminalId },
+        ['terminal', 'show', '--terminal', terminalId]
+      ).catch(() => null)
+      const inc = shown?.terminal?.incarnationId
+      return typeof inc === 'string' && inc ? inc : undefined
+    },
     async select(provider: Provider, accountId: string, server?: string, options?: { keepRunningSessions?: boolean }) {
       const cli = resolveOrcaCli(await getPath())
       const keep = !!options?.keepRunningSessions && KEEPS_RUNNING_SESSIONS.has(provider)
-      if (server) return { keptRunningSessions: await remoteSelectKeeping(cli, provider, accountId, server, keep) }
+      if (server) return remoteSelectKeeping(cli, provider, accountId, server, keep)
       if (keep && (await localSelectKeepingSessions(cli, provider, accountId))) return { keptRunningSessions: true }
+      if (!keep) {
+        const viaRuntime = await localSelectViaRuntime(cli, provider, accountId)
+        if (viaRuntime) return { keptRunningSessions: false, ...(viaRuntime.deferredRestarts ? { deferredRestarts: true } : {}) }
+      }
       await orcaJson(cli, ['account', 'select', '--agent', provider, '--account', accountId])
       return { keptRunningSessions: false }
     },

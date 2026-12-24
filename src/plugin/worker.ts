@@ -243,8 +243,19 @@ function connectBridge(
     const s = createConnection(sockPath)
     sock = s
     s.setEncoding('utf8')
+    let registerReqId: string | null = null
 
     const parse = createLineParser((msg: WireMessage) => {
+      if (msg.type === 'res' && registerReqId !== null && msg.id === registerReqId) {
+        registerReqId = null
+        if (msg.ok) {
+          reconnectDelayMs = 1000
+        } else {
+          orca.log(`bridge.register rejected: ${msg.error?.message ?? 'unknown error'}; reconnecting`)
+          s.destroy()
+        }
+        return
+      }
       if (msg.type === 'event') {
         if (msg.event === 'snapshot') {
           syncHooks?.onDaemonSnapshot(msg.data as Snapshot)
@@ -282,9 +293,9 @@ function connectBridge(
 
     s.on('data', (chunk) => parse(chunk.toString('utf8')))
     s.on('connect', () => {
-      reconnectDelayMs = 1000
       const token = readBridgeToken()
-      s.write(encodeMessage({ type: 'req', id: `w${++seq}`, method: 'bridge.register', params: token ? { token } : {} }))
+      registerReqId = `w${++seq}`
+      s.write(encodeMessage({ type: 'req', id: registerReqId, method: 'bridge.register', params: token ? { token } : {} }))
       s.write(encodeMessage({ type: 'req', id: `w${++seq}`, method: 'subscribe', params: {} }))
       if (connectedOnce) syncHooks?.resync()
       connectedOnce = true
@@ -344,9 +355,10 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
   })
   orca.hooks.on('agent.launch.before', async (event, next) => {
     const params = (event ?? {}) as Record<string, unknown>
+    let reply: { setupReady?: boolean; isLocal?: boolean; isSsh?: boolean; skipShellWrappers?: boolean } | undefined
     if (existsSync(sockPath)) {
-      const reply = await client
-        .call<{ setupReady?: boolean; isLocal?: boolean; isSsh?: boolean }>('event.launchBefore', params, 1200)
+      reply = await client
+        .call<{ setupReady?: boolean; isLocal?: boolean; isSsh?: boolean; skipShellWrappers?: boolean }>('event.launchBefore', params, 1200)
         .catch(() => undefined)
       if (!reply?.setupReady || reply.isSsh || reply.isLocal === false) return
     } else {
@@ -355,6 +367,7 @@ export async function activateThin(orca: OrcaWorkerApi, opts: ThinWorkerOptions 
     }
     // Run the agent itself, not a shell function of the same name that would pick another account.
     if (!event || typeof event.command !== 'string' || typeof event.agent !== 'string') return
+    if (reply.skipShellWrappers === false) return
     let on: unknown
     try {
       on = await orca.settings?.get('skip_shell_wrappers')
