@@ -11869,3 +11869,189 @@ test('concurrent done event arriving while look() is in flight is coalesced and 
     await worker.deactivate()
   }
 })
+
+test('Orca 1.4.323 (#81100): terminal on c1 hitting a limit while host selection is on spent c2 gets full 30s switch grace, blocks competing OAH reselects, and settles Orca move to c3', async () => {
+  const w = limitedClaude({
+    orcaVersion: '1.4.323',
+    orcaSwitchesChatsAtLimit: async () => true,
+    claudeUsage: { session: 100, weekly: 50 },
+    inactiveClaude: { c3: { session: 10, weekly: 10 } },
+    state: {
+      paneSeat: { t1: 'claude:c1' },
+      health: { 'claude:c2': { cooldownUntil: 1_000_000 + 2 * 3_600_000, reason: 'rate_limit' } }
+    }
+  })
+  // Host is already selected on spent c2 while t1 still ran on c1.
+  w.orcaSwitch('c2')
+  const worker = await w.mount()
+  try {
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.equal(w.host.callsOf('agent.resume').length, 0, 'waits for Orca spent-host switch')
+    assert.deepEqual(selects(w), [], 'does not race with Orca')
+
+    // At +20s (past the 15s stale grace, within the 30s switch grace), OAH must still wait and
+    // must NOT preempt Orca via reselectForLaunches.
+    w.advance(20_000)
+    await w.rotator.tick()
+    assert.equal(w.host.callsOf('agent.resume').length, 0, 'still inside 30s spent-host switch grace')
+    assert.deepEqual(selects(w), [], 'reselectForLaunches held while spent-host Orca switch is in flight')
+
+    // Orca advances host selection from spent c2 -> c3 and restarts t1 in place (new turnAt,
+    // without local orcaPaneSeats or terminalIncarnation).
+    w.orcaSwitch('c3')
+    w.panes[0]!.stateStartedAt = 2_000_000
+    w.advance(2_000)
+    await w.rotator.tick()
+    assert.equal(w.host.callsOf('agent.resume').length, 0)
+    assert.equal(w.host.callsOf('terminal.close').length, 0)
+    const moved = movedByOrca(w)
+    assert.equal(moved.length, 1)
+    assert.equal(moved[0]!.from, 'claude:c1')
+    assert.equal(moved[0]!.to, 'claude:c3')
+    assert.equal(stored(w).paneSeat['t1'], 'claude:c3')
+    assert.ok(stored(w).health['claude:c1']?.cooldownUntil, 'original seat c1 is cooled down')
+  } finally {
+    await worker.deactivate()
+  }
+
+  // If Orca does NOT move the terminal within 30s, OAH falls back and hands it off to c3 itself.
+  const wFallback = limitedClaude({
+    orcaVersion: '1.4.323',
+    orcaSwitchesChatsAtLimit: async () => true,
+    claudeUsage: { session: 100, weekly: 50 },
+    inactiveClaude: { c3: { session: 10, weekly: 10 } },
+    state: {
+      paneSeat: { t1: 'claude:c1' },
+      health: { 'claude:c2': { cooldownUntil: 1_000_000 + 2 * 3_600_000, reason: 'rate_limit' } }
+    }
+  })
+  wFallback.orcaSwitch('c2')
+  const workerFallback = await wFallback.mount()
+  try {
+    await workerFallback.emit('agent.status.changed', statusEvent('t1'))
+    wFallback.advance(31_000)
+    await wFallback.rotator.tick()
+    assert.deepEqual(selects(wFallback), ['select claude c3'])
+    assert.equal(wFallback.host.callsOf('agent.resume').length, 1)
+  } finally {
+    await workerFallback.deactivate()
+  }
+})
+
+test('Orca 1.4.323 (#80822): Wait here for reset (hold: stay) continues early when a newer polled reading shows same-account quota recovered before reset', async () => {
+  const hour = 3_600_000
+  let now = 1_000_000
+  let weeklyUsed = 100
+  let updatedAt = now
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    accounts: (list) => ({
+      ...list,
+      rateLimits: {
+        ...list.rateLimits,
+        claude: {
+          ...list.rateLimits.claude,
+          status: 'ok',
+          session: { usedPercent: 20, windowMinutes: 300, resetsAt: now + 4 * hour },
+          weekly: { usedPercent: weeklyUsed, windowMinutes: 10080, resetsAt: now + 72 * hour },
+          updatedAt
+        }
+      }
+    }),
+    state: {
+      paneSeat: { t1: 'claude:c1' },
+      health: {
+        'claude:c2': { cooldownUntil: now + 48 * hour, reason: 'rate_limit' },
+        'claude:c3': { cooldownUntil: now + 48 * hour, reason: 'rate_limit' },
+        'claude:system': { cooldownUntil: now + 48 * hour, reason: 'rate_limit' }
+      }
+    }
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.equal(stored(w).waiting.length, 1)
+    await worker.request('rotator.waitHere', { terminalId: 't1' })
+    const stay = stored(w).waiting[0]!
+    assert.equal(stay.hold, 'stay')
+    assert.ok(stay.wakeAt > now + 24 * hour, 'initially waits for the far weekly reset')
+
+    // User upgrades plan on c1: newer polled reading drops weekly from 100% -> 15% (<= 50%)
+    // while resetsAt stays 72 hours out.
+    w.advance(5 * MIN)
+    now += 5 * MIN
+    weeklyUsed = 15
+    updatedAt = now
+    await w.rotator.tick()
+    assert.equal(stored(w).health['claude:c1']?.cooldownUntil, undefined, 'cooldown cleared on early quota return')
+    assert.equal(stored(w).waiting.length, 0, 'stay wait woke early without waiting for the old reset date')
+    assert.deepEqual(w.typed, [{ terminalId: 't1', text: 'Continue.' }])
+    assert.equal(w.host.callsOf('agent.resume').length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Orca 1.4.323 (#81079): newer authoritative reading supplying finite reset clears unknown cooldown reset and tightens parked wakeAt', async () => {
+  const hour = 3_600_000
+  let now = 1_000_000
+  let sessionReset: number | null = null
+  let updatedAt = now
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: [...fx.CLAUDE_LIMIT_NO_RESET] },
+    settings: { default_cooldown_minutes: 120 },
+    accounts: (list) => ({
+      ...list,
+      rateLimits: {
+        ...list.rateLimits,
+        claude: {
+          ...list.rateLimits.claude,
+          status: 'ok',
+          session: { usedPercent: 100, windowMinutes: 300, resetsAt: sessionReset },
+          weekly: { usedPercent: 30, windowMinutes: 10080, resetsAt: now + 72 * hour },
+          updatedAt
+        }
+      }
+    }),
+    state: {
+      paneSeat: { t1: 'claude:c1' },
+      health: {
+        'claude:c2': { cooldownUntil: now + 5 * hour, reason: 'rate_limit', resetKnown: true },
+        'claude:c3': { cooldownUntil: now + 5 * hour, reason: 'rate_limit', resetKnown: true },
+        'claude:system': { cooldownUntil: now + 5 * hour, reason: 'rate_limit', resetKnown: true }
+      }
+    }
+  })
+  const worker = await w.mount()
+  try {
+    // Limit with no reset time -> guessed 120m cooldown with resetKnown unset.
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.equal(stored(w).health['claude:c1']?.resetKnown, undefined)
+    assert.equal(stored(w).health['claude:c1']?.cooldownUntil, now + 120 * MIN)
+    assert.equal(stored(w).waiting[0]?.wakeAt, now + 120 * MIN)
+
+    // A newer reading that STILL omits resetsAt must leave resetKnown unset.
+    w.advance(2 * MIN)
+    now += 2 * MIN
+    updatedAt = now
+    await w.rotator.accounts(true)
+    assert.equal(stored(w).health['claude:c1']?.resetKnown, undefined)
+
+    // A newer authoritative reading supplies finite resetsAt = now + 25m -> updates cooldownUntil,
+    // marks resetKnown = true, and tightens parked waiting wakeAt.
+    w.advance(2 * MIN)
+    now += 2 * MIN
+    const realReset = now + 25 * MIN
+    sessionReset = realReset
+    updatedAt = now
+    await w.rotator.accounts(true)
+    assert.equal(stored(w).health['claude:c1']?.resetKnown, true)
+    assert.equal(stored(w).health['claude:c1']?.cooldownUntil, realReset)
+    assert.equal(stored(w).waiting[0]?.wakeAt, realReset)
+  } finally {
+    await worker.deactivate()
+  }
+})

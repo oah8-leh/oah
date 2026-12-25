@@ -385,3 +385,79 @@ test('Claude rate-limit regex matches bounded usage phrases and rejects non-quot
   assert.equal(classify('claude', ["  ⎿  You've hit your token limit for this prompt."], noonUtc), null)
   assert.equal(classify('claude', ["  ⎿  You've reached your turn limit."], noonUtc), null)
 })
+
+test('Claude CLI 429 wrappers (Orca 1.4.323 #81080): reads recognized usage/spend limits and rejects throttles, non-429s, unknown hints, prose, and >3 labels', () => {
+  const jan = Date.parse('2026-01-15T12:00:00.000Z')
+  const janReset = Date.parse('2026-01-15T13:30:00.000Z')
+  const fiveHour = "You've hit your 5-hour limit · resets 1:30pm (UTC)"
+
+  for (const line of [
+    fiveHour,
+    `API Error: Request rejected (429) · ${fiveHour}`,
+    `  ⎿  API Error: Request rejected (429) · ${fiveHour}`,
+    `API Error: Request rejected (429) · HTTP 429: ${fiveHour}`,
+    `API Error: Request rejected (429) · Example Gateway: ${fiveHour} (HTTP 429, rate_limit_error)`,
+    `API Error: Request rejected (429) · Example Gateway: Claude Code: ${fiveHour} (HTTP 429, rate_limit_error)`,
+    `API Error: Request rejected (429) · Edge: Example Gateway: Claude Code: ${fiveHour} (HTTP 429, rate_limit_error)`,
+    "API Error: Request rejected (429) · Example Gateway: You've hit your session limit · resets 1:30pm (UTC) · /upgrade for higher limits (HTTP 429, rate_limit_error)"
+  ]) {
+    const s = classify('claude', [line], jan)
+    assert.equal(s?.kind, 'rate_limit', line)
+    assert.equal(s?.resetsAt, janReset, line)
+  }
+
+  // Wrapped across lines in a narrow pane.
+  const wrappedLines = classify('claude', [
+    "API Error: Request rejected (429) · Example Gateway: You've hit your 5-hour limit",
+    '  · resets 1:30pm (UTC) (HTTP 429, rate_limit_error)'
+  ], jan)
+  assert.equal(wrappedLines?.kind, 'rate_limit')
+  assert.equal(wrappedLines?.resetsAt, janReset)
+
+  // Weekly limit with named timezone, spend / monthly spend limits, legacy epoch, and model cap.
+  const octNow = Date.parse('2026-10-15T12:00:00.000Z')
+  const weekly = classify('claude', [
+    "API Error: Request rejected (429) · Example Gateway: You've hit your weekly limit · resets Oct 17, 9:30am (America/New_York) (HTTP 429, rate_limit_error)"
+  ], octNow)
+  assert.equal(weekly?.kind, 'rate_limit')
+  assert.equal(weekly?.resetsAt, Date.parse('2026-10-17T13:30:00.000Z'))
+
+  const spendWithReset = classify('claude', ["API Error: Request rejected (429) · You've hit your spend limit · resets 1:30pm (UTC)"], jan)
+  assert.equal(spendWithReset?.kind, 'rate_limit')
+  assert.equal(spendWithReset?.resetsAt, janReset)
+
+  const spendNoReset = classify('claude', ["API Error: Request rejected (429) · Example Gateway: You've hit your spend limit. (HTTP 429, rate_limit_error)"], jan)
+  assert.equal(spendNoReset?.kind, 'rate_limit')
+  assert.equal(spendNoReset?.resetsAt, undefined)
+
+  const monthlySpend = classify('claude', ["API Error: Request rejected (429) · You've hit your monthly spend limit · /usage-credits to raise it"], jan)
+  assert.equal(monthlySpend?.kind, 'rate_limit')
+  assert.equal(monthlySpend?.resetsAt, undefined)
+
+  const legacy = classify('claude', ['API Error: Request rejected (429) · Example Gateway: Claude Code: Claude AI usage limit reached|1768483800 (HTTP 429, rate_limit_error)'], jan)
+  assert.equal(legacy?.kind, 'rate_limit')
+  assert.equal(legacy?.resetsAt, 1768483800 * 1000)
+
+  const opus = classify('claude', ["API Error: Request rejected (429) · Example Gateway: You've hit your Opus limit · resets Mon 9am (UTC) (HTTP 429, rate_limit_error)"], jan)
+  assert.equal(opus?.kind, 'model_cap')
+  assert.equal(opus?.model, 'opus')
+
+  // Rejects throttles, bad labels, unknown hints, gateway-only text, non-429 trailers, prose, and >3 labels.
+  for (const rejected of [
+    "Proxy: You've hit your weekly limit (HTTP 503)",
+    "API Error: Request rejected (429) · Proxy: You've hit your weekly limit (HTTP 503)",
+    `API Error: Request rejected (429) · Proxy: ${fiveHour} (HTTP 503)`,
+    "API Error: Request rejected (429) · Example Gateway: You've hit your rate limit. (HTTP 429, rate_limit_error)",
+    "API Error: Request rejected (429) · You've hit your daily request limit.",
+    "API Error: Request rejected (429) · You've hit your session limit · /status for details",
+    "API Error: Request rejected (429) · HTTP 503: You've hit your weekly limit",
+    "API Error: Request rejected (429) · Gateway (HTTP 503): You've hit your weekly limit",
+    "API Error: Request rejected (429) · Overloaded, last error: You've hit your weekly limit",
+    'API Error: Request rejected (429) · Example Gateway: Claude Code: overloaded',
+    "API Error: Request rejected (429) · You've hit your 5-hour limit? No, this request was overloaded.",
+    `API Error: Request rejected (429) · A: B: C: D: ${fiveHour} (HTTP 429, rate_limit_error)`,
+    "API Error: Request rejected (429) · A: B: C: You've hit your gateway: Claude AI usage limit reached|1768483800 (HTTP 429, rate_limit_error)"
+  ]) {
+    assert.equal(classify('claude', [rejected], jan), null, rejected)
+  }
+})

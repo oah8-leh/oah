@@ -47,6 +47,7 @@ import {
   isProvider,
   isWindowExpired,
   unrefTimer,
+  windowForLimitType,
   type ChatRow,
   type ClaudeLogin,
   type Config,
@@ -78,15 +79,20 @@ type OrcaTerminalWait = {
   key: string
   provider: Provider
   /** `switch`: the pane ran on the selected account, and Orca switches the selection away and
-   *  restarts it. `stale`: it ran on an account no longer selected, and Orca's turn-end mover may
-   *  restart it on the selected one (when Orca has that account cooling down). */
-  how: 'switch' | 'stale'
+   *  restarts it. `spent-host`: it ran on an account no longer selected while the selected host
+   *  account is itself spent, so Orca 1.4.323+ (#81100) advances the host selection to a third
+   *  account and moves this pane there. `stale`: it ran on an account no longer selected, and
+   *  Orca's turn-end mover may restart it on the selected one (when Orca has that account cooling down). */
+  how: 'switch' | 'spent-host' | 'stale'
   terminalId: string
   workspaceId: string
   server: string | undefined
   title?: string
   sessionId?: string
   seatKey: string
+  /** Host-selected account when a `spent-host` wait began, so an advance from B to C is detected
+   *  even without local pane-account registries or PTY incarnation IDs. */
+  selectedKey?: string
   turnAt: number | undefined
   incarnationId?: string
   since: number
@@ -260,6 +266,9 @@ const POOLED_LIMIT = /all available accounts have exhausted a shared session or 
  *  limit" alone, not only the pooled proxy's (`detectClaudeTerminalUsageLimit`), so OAH does not
  *  wait for Orca on one. It also records each terminal's account (`Cli.orcaPaneSeats`). */
 export const ORCA_PER_TERMINAL = '1.4.313'
+/** From this version Orca also advances from a spent host account B to an available account C
+ *  when a terminal still running on account A hits its usage limit (Orca #81100). */
+export const ORCA_SPENT_HOST_SWITCH = '1.4.323'
 const ORCA_SKIPS_CLAUDE_LIMIT = /session or weekly (?:usage )?limit/i
 /** How long a read of Orca's per-terminal account record is used before it is read again (a
  *  read that failed is tried again as late). */
@@ -1751,8 +1760,9 @@ export class Rotator {
       if (sampled) await this.deps.saveSamples(this.samples).catch(() => undefined)
       if (!nextError) {
         const refilled = this.clearCooldownOnRefill(parsed.seats, prevPeak, now, server)
+        const resetSupplied = this.resolveUnknownCooldownReset(parsed.seats, prevPeak, now, server)
         const freed = this.clearLeftLow(parsed.seats, now, server)
-        if (this.clearStrikesByReading(parsed.seats, now, server) || freed || refilled || changedSelection) await this.save()
+        if (this.clearStrikesByReading(parsed.seats, now, server) || freed || refilled || resetSupplied || changedSelection) await this.save()
       }
       nextView = parsed
       nextRaw = rawSeats
@@ -1928,6 +1938,58 @@ export class Rotator {
       this.cooldownRecordedAt.delete(key)
       h.freedAt = now
       if (Object.keys(h).length === 0) delete this.state.health[key]
+      // A session parked on this same account (`Wait here for reset` or short wait) can continue
+      // early once polled quota confirms the account recovered before the reset (Orca #80822).
+      for (const w of this.state.waiting) {
+        if ((w.hold === 'stay' || w.hold === 'short') && !w.model && w.fromSeat === seat.key && (w.server ?? undefined) === server && w.wakeAt > now) {
+          w.wakeAt = now
+        }
+      }
+      changed = true
+    }
+    return changed
+  }
+
+  /** When a `rate_limit` cooldown was recorded without a known reset time (`!h.resetKnown`),
+   *  a newer authoritative polled reading whose spent windows all carry finite future reset
+   *  times supplies the real reset time and marks `resetKnown = true` (Orca 1.4.323 #81079). */
+  private resolveUnknownCooldownReset(
+    seats: readonly Seat[],
+    prevPeak: ReadonlyMap<string, { session: number; weekly: number; monthly: number; blocked: boolean; asOf: number }>,
+    now: number,
+    server?: string
+  ): boolean {
+    let changed = false
+    for (const seat of seats) {
+      const u = seat.usage
+      if (!u.known || u.source !== 'live' || u.origin === 'pane') continue
+      const key = scopedKey(server, seat.key)
+      const h = this.state.health[key]
+      if (!h?.cooldownUntil || h.cooldownUntil <= now || h.resetKnown) continue
+      if (h.reason && !h.reason.startsWith('rate_limit')) continue
+      const readingAt = u.updatedAt ?? u.asOf ?? 0
+      const recordedAt = this.cooldownRecordedAt.get(key)
+      const prev = prevPeak.get(seat.key)
+      if (recordedAt === undefined && !prev) continue
+      const baseline = Math.max(prev?.asOf ?? 0, recordedAt ?? 0)
+      if (readingAt <= baseline) continue
+      if (!exhausted(seat, now)) continue
+      const spentWindows = [u.session, u.weekly, u.monthly].filter(
+        (w): w is UsageWindow => !!w && !isWindowExpired(w, now) && w.usedPercent >= 100
+      )
+      if (spentWindows.length === 0 && u.ordinaryUsageAllowed === false) {
+        const matched = windowForLimitType(u)
+        if (matched && !isWindowExpired(matched, now)) spentWindows.push(matched)
+      }
+      if (spentWindows.length === 0 || spentWindows.some((w) => typeof w.resetsAt !== 'number' || w.resetsAt <= now)) continue
+      const spentUntil = Math.max(...spentWindows.map((w) => w.resetsAt!))
+      h.cooldownUntil = spentUntil
+      h.resetKnown = true
+      for (const w of this.state.waiting) {
+        if (w.agent !== seat.provider || (w.server ?? undefined) !== server || w.model || w.draftAt || w.jobsAt || w.activeSince !== undefined) continue
+        if (w.hold && w.fromSeat !== seat.key) continue
+        if (w.wakeAt > spentUntil) w.wakeAt = spentUntil
+      }
       changed = true
     }
     return changed
@@ -2842,10 +2904,10 @@ export class Rotator {
    *  new enough. Codex also needs its history shared across accounts, or Orca cannot resume the
    *  session on another account and leaves the limit alone. Unknown (an older transport, a failed
    *  read) is no: OAH then acts as before. */
-  private async orcaMovesTerminals(provider: Provider, how: 'switch' | 'stale', server: string | undefined): Promise<boolean> {
+  private async orcaMovesTerminals(provider: Provider, how: 'switch' | 'spent-host' | 'stale', server: string | undefined): Promise<boolean> {
     if (!this.deps.cli.orcaVersion || !this.orcaSetup.get(server)?.ready) return false
     if (provider === 'codex' && this.deps.cli.orcaCodexSharesHistory?.(server) === false) return false
-    return this.orcaAtLeast(ORCA_MOVES_FROM[provider][how], server)
+    return this.orcaAtLeast(how === 'spent-host' ? ORCA_SPENT_HOST_SWITCH : ORCA_MOVES_FROM[provider][how], server)
   }
 
   /** Whether the Orca on this host is this version or newer; unknown (an older transport, a
@@ -2868,7 +2930,7 @@ export class Rotator {
 
   /** A terminal limit of this service on this host is being left to Orca's switch right now. */
   private orcaWaitOn(provider: Provider, server: string | undefined, now: number): boolean {
-    for (const w of this.orcaTerminalWait.values()) if (w.how === 'switch' && w.provider === provider && w.server === server && now - w.since < ORCA_TERMINAL_GRACE_MS) return true
+    for (const w of this.orcaTerminalWait.values()) if (w.how !== 'stale' && w.provider === provider && w.server === server && now - w.since < ORCA_TERMINAL_GRACE_MS) return true
     return false
   }
 
@@ -2904,8 +2966,21 @@ export class Rotator {
       // Orca switches the selection away from the account a pane ran on; a pane on an account no
       // longer selected its turn-end mover may restart on the selected one (from 1.4.313 Orca
       // moves just that pane, at its own limit, and leaves the selection as it is: `orcaMovedTo`
-      // sees that move).
-      const how = at.seat.key === selected ? 'switch' : 'stale'
+      // sees that move). From 1.4.323 (#81100), if the selected host account is itself spent, Orca
+      // advances the host selection from that spent account to an available account and moves this
+      // pane there (`spent-host`), so OAH gives it the full switch grace and holds its own switches.
+      const now = this.deps.now()
+      const selectedSeat = view.seats.find((s) => s.key === selected)
+      const selectedSpent =
+        at.seat.key !== selected &&
+        !!selectedSeat &&
+        (exhausted(selectedSeat, now) || circuitState(this.healthOf(selected, pane.server), now) === 'open')
+      const how: OrcaTerminalWait['how'] =
+        at.seat.key === selected
+          ? 'switch'
+          : selectedSpent && (await this.orcaAtLeast(ORCA_SPENT_HOST_SWITCH, pane.server))
+            ? 'spent-host'
+            : 'stale'
       if (!(await this.orcaMovesTerminals(pane.agent, how, pane.server))) return false
       const turn = await this.paneTurn(pane)
       if (!turn) return false
@@ -2920,6 +2995,7 @@ export class Rotator {
         ...(pane.title ? { title: pane.title } : {}),
         sessionId: pane.sessionId,
         seatKey: at.seat.key,
+        ...(how === 'spent-host' ? { selectedKey: selected } : {}),
         turnAt: turn.at,
         ...(incarnationId ? { incarnationId } : {}),
         since: this.deps.now(),
@@ -2975,7 +3051,16 @@ export class Rotator {
     const view = await this.accountsFor(w.server, true)
     if (await this.orcaMovedTo(w)) return 'moved'
     if (await this.incarnationChanged(w)) return 'moved'
-    if (view.active[w.provider] !== w.seatKey) {
+    if (w.how === 'spent-host') {
+      const restarted = await this.sessionRestarted(w)
+      if (restarted === true) return 'moved'
+    }
+    const active = view.active[w.provider]
+    const hostAdvanced =
+      w.how === 'spent-host'
+        ? !!active && active !== w.selectedKey && active !== w.seatKey
+        : active !== w.seatKey
+    if (hostAdvanced) {
       const turn = await this.paneTurn(w)
       if (turn === undefined) return now - w.since < ORCA_TERMINAL_WAIT_MAX_MS ? 'wait' : 'oah'
       if (turn === null || turn.at !== w.turnAt) return 'moved'
