@@ -246,6 +246,9 @@ const ORCA_TERMINAL_GRACE_MS = 30_000
  *  a session back to an account Orca still counts as spent; a reading that shows the account
  *  refilled still ends it early (`clearCooldownOnRefill`). */
 const ORCA_DEFAULT_COOLDOWN_MS = 5 * 3_600_000
+/** Minimum lead time past a recorded cooldown reset before a newer window's `resetsAt` proves an
+ *  early reset into a later billing/usage cycle (Orca 1.4.324 #81247 `MARGIN_MS`). */
+const EARLY_RESET_MARGIN_MS = 10 * 60_000
 /** The same for a pane on an account no longer selected: Orca's mover restarts it at once, at the
  *  turn's end, or not at all (OAH cannot see Orca's cooldowns, which decide). */
 const ORCA_STALE_GRACE_MS = 15_000
@@ -742,6 +745,18 @@ export class Rotator {
    *  polled reading confirming quota returned can release it early (Orca 1.4.322+ #80822) without
    *  changing persisted `SeatHealth` keys. */
   private readonly cooldownRecordedAt = new Map<string, number>()
+  /** Most recent timestamp at which a cooling seat was observed spent (>= 90 % or blocked), kept
+   *  for the life of the cooldown so intermediate partial readings (`[10, undefined]`) never erase
+   *  evidence that the seat was spent before recovering (Orca 1.4.324 #84263). */
+  private readonly cooldownSpentAt = new Map<string, number>()
+  /** Account-wide window (`session` | `weekly` | `monthly`) associated with an active `rate_limit`
+   *  cooldown, kept in memory (falling back to parsing `SeatHealth.reason`) without changing
+   *  persisted `SeatHealth` keys (Orca 1.4.324 #81247, #84263). */
+  private readonly cooldownWindows = new Map<string, 'session' | 'weekly' | 'monthly'>()
+  /** Accounts that already refused the current interrupted turn/message for a session or pane
+   *  (`seenKey` -> `scopedSeatKey` -> `until`), skipped until their limit resets, quota recovers,
+   *  cooldown is cleared, or a new turn begins (Orca 1.4.324 #84263). */
+  private readonly turnRefusals = new Map<string, Map<string, number>>()
   private readonly nativeChatWait = new Map<string, { seatKey: string; since: number }>()
   /** Claude terminal limits left to Orca for now (`orcaTerminalTurn`), by seen key. */
   private readonly orcaTerminalWait = new Map<string, OrcaTerminalWait>()
@@ -1887,59 +1902,232 @@ export class Rotator {
     return changed
   }
 
-  /** Clears an active `rate_limit` cooldown when a polled live reading confirms previously-spent
-   *  quota returned early: either a sharp refill drop from >= 90 % to <= 20 % (e.g. Orca's "Use
-   *  reset" credit on 5h while weekly stays > 20 %), or a newer polled reading after the spent
-   *  observation and cooldown start where every active window is <= 50 % (e.g. a plan upgrade
-   *  before the reset date, Orca 1.4.322+ #80822). An expired window (`resetsAt <= now`) alone
-   *  never unlocks an active cooldown (Orca 1.4.320 #77788). Model-specific caps (`modelOut`, e.g.
-   *  Claude Opus/Sonnet/Fable) are never cleared here (#80203). */
+  private windowFromText(text: string): 'session' | 'weekly' | 'monthly' | undefined {
+    if (/\b(?:weekly|7-day|seven-day)\b/i.test(text)) return 'weekly'
+    if (/\b(?:session|5-hour|five-hour)\b/i.test(text)) return 'session'
+    if (/\bmonthly\b/i.test(text)) return 'monthly'
+    return undefined
+  }
+
+  /** Known account-wide window for a cooling seat: in-memory map first, then persisted `reason`. */
+  private cooldownWindowOf(storedKey: string, h: SeatHealth | undefined): 'session' | 'weekly' | 'monthly' | undefined {
+    return this.cooldownWindows.get(storedKey) ?? (h?.reason ? this.windowFromText(h.reason) : undefined)
+  }
+
+  /** Infers which account-wide window (`session` | `weekly` | `monthly`) caused a `rate_limit`
+   *  cooldown, when unambiguous from the banner text or the account's live usage windows. Leaves
+   *  unnamed Claude stops undefined when either 5h or 7d is missing or both are spent (#84263). */
+  private inferCooldownWindow(
+    seat: Seat,
+    now: number,
+    signal?: Pick<Signal, 'line' | 'text'>
+  ): 'session' | 'weekly' | 'monthly' | undefined {
+    const text = signal ? (signal.text ?? signal.line) : ''
+    const fromText = text ? this.windowFromText(text) : undefined
+    if (fromText) return fromText
+    const u = seat.usage
+    if (!u.known) return undefined
+    const activeWindow = (w: UsageWindow | undefined): UsageWindow | undefined =>
+      w && !isWindowExpired(w, now) ? w : undefined
+    const s = activeWindow(u.session)
+    const w = activeWindow(u.weekly)
+    const mo = activeWindow(u.monthly)
+    const spent: ('session' | 'weekly' | 'monthly')[] = []
+    if (s && s.usedPercent >= 100) spent.push('session')
+    if (w && w.usedPercent >= 100) spent.push('weekly')
+    if (mo && mo.usedPercent >= 100) spent.push('monthly')
+    if (spent.length === 1) {
+      // On Claude, an unnamed stop with a missing 5h or 7d window cannot prove which window stopped it.
+      if (seat.provider === 'claude' && (!s || !w)) return undefined
+      return spent[0]
+    }
+    if (spent.length === 0 && u.ordinaryUsageAllowed === false) {
+      if (u.rateLimitReachedType === 'session' || u.rateLimitReachedType === 'weekly' || u.rateLimitReachedType === 'monthly') {
+        return u.rateLimitReachedType
+      }
+    }
+    return undefined
+  }
+
+  /** Remembers that `seatKey` refused the current interrupted turn for `seenKey` until `until`. */
+  private noteTurnRefusal(seenKey: string, server: string | undefined, seatKey: string, until: number, now: number): void {
+    if (until <= now) return
+    let map = this.turnRefusals.get(seenKey)
+    if (!map) {
+      map = new Map()
+      this.turnRefusals.set(seenKey, map)
+      if (this.turnRefusals.size > PANE_MAP_CAP) {
+        const oldest = this.turnRefusals.keys().next().value
+        if (oldest !== undefined) this.turnRefusals.delete(oldest)
+      }
+    }
+    const stored = scopedKey(server, seatKey)
+    map.set(stored, Math.max(map.get(stored) ?? 0, until))
+  }
+
+  /** Removes a recovered or manually cleared seat from every session's standing turn refusals. */
+  private clearSeatTurnRefusals(storedKey: string): void {
+    for (const [seenKey, map] of this.turnRefusals) {
+      if (map.delete(storedKey) && map.size === 0) this.turnRefusals.delete(seenKey)
+    }
+  }
+
+  /** Whether any session currently holds a standing turn refusal for `storedKey`. */
+  private hasSeatTurnRefusal(storedKey: string, now: number): boolean {
+    for (const map of this.turnRefusals.values()) {
+      const until = map.get(storedKey)
+      if (until !== undefined && until > now) return true
+    }
+    return false
+  }
+
+  /** Active seat keys on `server` that already refused the current interrupted turn for `pane`. */
+  private standingRefused(pane: Pick<PaneInfo, 'terminalId' | 'sessionId' | 'server'>, now: number): Set<string> | undefined {
+    const key = this.seenKey(pane)
+    const map = this.turnRefusals.get(key)
+    if (!map) return undefined
+    const prefix = pane.server ? scopedKey(pane.server, '') : ''
+    const out = new Set<string>()
+    for (const [stored, until] of map) {
+      if (until <= now) {
+        map.delete(stored)
+        continue
+      }
+      if (pane.server) {
+        if (stored.startsWith(prefix)) out.add(stored.slice(prefix.length))
+      } else if (!stored.includes('|')) {
+        out.add(stored)
+      }
+    }
+    if (map.size === 0) this.turnRefusals.delete(key)
+    return out.size ? out : undefined
+  }
+
+  /** Merges a session's active per-turn refusal deadlines into a shallow copy of server health
+   *  so `earliestReset` accounts for seats skipped only by standing refusals. */
+  private healthWithRefusals(pane: Pick<PaneInfo, 'terminalId' | 'sessionId' | 'server'>, now: number): Record<string, SeatHealth> {
+    const base = this.healthOn(pane.server)
+    const map = this.turnRefusals.get(this.seenKey(pane))
+    if (!map?.size) return base
+    const prefix = pane.server ? scopedKey(pane.server, '') : ''
+    let merged: Record<string, SeatHealth> | undefined
+    for (const [stored, until] of map) {
+      if (until <= now) continue
+      let seatKey: string | undefined
+      if (pane.server) {
+        if (stored.startsWith(prefix)) seatKey = stored.slice(prefix.length)
+      } else if (!stored.includes('|')) {
+        seatKey = stored
+      }
+      if (!seatKey) continue
+      const existing = base[seatKey]
+      if ((existing?.cooldownUntil ?? 0) >= until) continue
+      merged ??= { ...base }
+      merged[seatKey] = { ...(existing ?? {}), cooldownUntil: until }
+    }
+    return merged ?? base
+  }
+
+  /** Clears an active `rate_limit` cooldown when a polled live reading confirms quota returned
+   *  early:
+   *  1. Early usage reset into a later cycle (`resetsAt > cooldownUntil + 10 min` with `< 100 %`,
+   *     Orca 1.4.324 #81247), even without a cached prior peak.
+   *  2. Sharp refill drop from >= 90 % to <= 20 % (e.g. Orca's "Use reset" credit on 5h while
+   *     weekly stays > 20 %).
+   *  3. Plan-upgrade / recovery reading after the spent observation and cooldown start where
+   *     active windows are <= 50 % (Orca 1.4.322+ #80822); unnamed Claude refusals require both
+   *     5h and 7d windows present and <= 50 % (Orca 1.4.324 #84263).
+   *  An expired window (`resetsAt <= now`) alone never unlocks an active cooldown (Orca 1.4.320
+   *  #77788). Model-specific caps (`modelOut`) are never cleared here (#80203). */
   private clearCooldownOnRefill(seats: readonly Seat[], prevPeak: ReadonlyMap<string, { session: number; weekly: number; monthly: number; blocked: boolean; asOf: number }>, now: number, server?: string): boolean {
     let changed = false
     const livePct = (w: UsageWindow | undefined): number | undefined =>
       !w || isWindowExpired(w, now) ? undefined : w.usedPercent
     for (const seat of seats) {
-      const prev = prevPeak.get(seat.key)
-      if (!prev) continue
       const u = seat.usage
-      if (!u.known || u.source !== 'live' || u.origin === 'pane' || exhausted(seat, now)) continue
       const key = scopedKey(server, seat.key)
       const h = this.state.health[key]
-      if (!h?.cooldownUntil || h.cooldownUntil <= now) continue
-      if (h.reason && !h.reason.startsWith('rate_limit')) continue
+      const cooling = !!h?.cooldownUntil && h.cooldownUntil > now
+      const hasRefusal = this.hasSeatTurnRefusal(key, now)
+      if (!cooling && !hasRefusal) continue
+      if (cooling && h!.reason && !h!.reason.startsWith('rate_limit')) continue
+      if (!u.known || u.source !== 'live' || u.origin === 'pane') continue
+      const readingAt = u.updatedAt ?? u.asOf ?? 0
+      const liveMax = Math.max(livePct(u.session) ?? 0, livePct(u.weekly) ?? 0, livePct(u.monthly) ?? 0)
+      if (exhausted(seat, now) || liveMax >= 90) {
+        if (cooling) this.cooldownSpentAt.set(key, Math.max(this.cooldownSpentAt.get(key) ?? 0, readingAt || now))
+        continue
+      }
+      const prev = prevPeak.get(seat.key)
+      if (prev && cooling) {
+        this.cooldownSpentAt.set(key, Math.max(this.cooldownSpentAt.get(key) ?? 0, prev.asOf))
+      }
+      const recordedAt = this.cooldownRecordedAt.get(key) ?? 0
+      const winRenewed = (w: UsageWindow | undefined, until: number): boolean =>
+        !!w &&
+        !isWindowExpired(w, now) &&
+        w.usedPercent < 100 &&
+        typeof w.resetsAt === 'number' &&
+        w.resetsAt > Math.max(now, until + EARLY_RESET_MARGIN_MS)
+      const freshAfterRecord = recordedAt === 0 || readingAt > recordedAt
+      const knownWindow = this.cooldownWindowOf(key, h)
+      let earlyReset = false
+      if (cooling && h!.resetKnown && freshAfterRecord) {
+        if (knownWindow) {
+          earlyReset = winRenewed(u[knownWindow], h!.cooldownUntil!)
+        } else if (seat.provider === 'claude') {
+          earlyReset = winRenewed(u.session, h!.cooldownUntil!) && winRenewed(u.weekly, h!.cooldownUntil!)
+        } else {
+          const present = [u.session, u.weekly, u.monthly].filter((w): w is UsageWindow => !!w && !isWindowExpired(w, now))
+          earlyReset = present.length > 0 && present.every((w) => winRenewed(w, h!.cooldownUntil!))
+        }
+      }
       const windows = [
-        { prev: prev.session, w: u.session, live: livePct(u.session) },
-        { prev: prev.weekly, w: u.weekly, live: livePct(u.weekly) },
-        { prev: prev.monthly, w: u.monthly, live: livePct(u.monthly) }
+        { prev: prev?.session ?? 0, w: u.session, live: livePct(u.session) },
+        { prev: prev?.weekly ?? 0, w: u.weekly, live: livePct(u.weekly) },
+        { prev: prev?.monthly ?? 0, w: u.monthly, live: livePct(u.monthly) }
       ]
       const spent = windows.filter((x) => x.prev >= 90)
       // At least one previously-spent window must show a live refill; another previously-spent
       // window that rolled past its reset (`isWindowExpired`) must not block clearance, while an
       // expired window alone can never unlock a cooldown (#77788).
       const sharpRefill =
+        !!prev &&
         spent.length > 0 &&
         spent.some((x) => x.live !== undefined && x.live <= 20) &&
         spent.every((x) => (x.live !== undefined ? x.live <= 20 : isWindowExpired(x.w, now)))
-      const readingAt = u.updatedAt ?? u.asOf ?? 0
-      const recordedAt = this.cooldownRecordedAt.get(key) ?? 0
+      const spentAt = Math.max(prev?.asOf ?? 0, this.cooldownSpentAt.get(key) ?? 0)
       const hasCurrentWindow = windows.some((x) => x.live !== undefined)
       const spentConfirmedLow =
         spent.length === 0 ||
         (spent.some((x) => x.live !== undefined && x.live <= 50) &&
           spent.every((x) => (x.live !== undefined ? x.live <= 50 : isWindowExpired(x.w, now))))
+      const unnamedClaudeOk =
+        seat.provider !== 'claude' ||
+        !!knownWindow ||
+        (livePct(u.session) !== undefined &&
+          livePct(u.session)! <= 50 &&
+          livePct(u.weekly) !== undefined &&
+          livePct(u.weekly)! <= 50)
       const upgradedRefill =
+        spentAt > 0 &&
         hasCurrentWindow &&
         spentConfirmedLow &&
-        readingAt > Math.max(prev.asOf, recordedAt) &&
+        unnamedClaudeOk &&
+        readingAt > Math.max(spentAt, recordedAt) &&
         windows.every((x) => (x.live ?? 0) <= 50)
-      if (!sharpRefill && !upgradedRefill) continue
-      delete h.cooldownUntil
-      delete h.reason
+      if (!earlyReset && !sharpRefill && !upgradedRefill) continue
+      this.clearSeatTurnRefusals(key)
+      if (!cooling) continue
+      delete h!.cooldownUntil
+      delete h!.reason
       this.cooldownRecordedAt.delete(key)
-      h.freedAt = now
-      if (Object.keys(h).length === 0) delete this.state.health[key]
+      this.cooldownSpentAt.delete(key)
+      this.cooldownWindows.delete(key)
+      h!.freedAt = now
+      if (Object.keys(h!).length === 0) delete this.state.health[key]
       // A session parked on this same account (`Wait here for reset` or short wait) can continue
-      // early once polled quota confirms the account recovered before the reset (Orca #80822).
+      // early once polled quota confirms the account recovered before the reset (Orca #80822, #81247).
       for (const w of this.state.waiting) {
         if ((w.hold === 'stay' || w.hold === 'short') && !w.model && w.fromSeat === seat.key && (w.server ?? undefined) === server && w.wakeAt > now) {
           w.wakeAt = now
@@ -1985,6 +2173,8 @@ export class Rotator {
       const spentUntil = Math.max(...spentWindows.map((w) => w.resetsAt!))
       h.cooldownUntil = spentUntil
       h.resetKnown = true
+      const inferred = this.inferCooldownWindow(seat, now)
+      if (inferred && !this.cooldownWindowOf(key, h)) this.cooldownWindows.set(key, inferred)
       for (const w of this.state.waiting) {
         if (w.agent !== seat.provider || (w.server ?? undefined) !== server || w.model || w.draftAt || w.jobsAt || w.activeSince !== undefined) continue
         if (w.hold && w.fromSeat !== seat.key) continue
@@ -2535,6 +2725,10 @@ export class Rotator {
       // A turn starts: the heads-up for this pane is over (the prompt went where it went), and a
       // dismissal of it too: at the next turn end it is looked at afresh.
       if (event.state === 'working') {
+        if (!byPlugin) {
+          this.turnRefusals.delete(event.terminalId)
+          if (event.sessionId) this.turnRefusals.delete(`session:${event.sessionId}`)
+        }
         this.lowDismissed.delete(event.terminalId)
         if (this.lowOnScreen?.terminalId === event.terminalId) {
           this.lowOnScreen = undefined
@@ -2728,6 +2922,7 @@ export class Rotator {
     }
     if (!signal) {
       delete this.state.apiRetries[pane.terminalId]
+      this.turnRefusals.delete(key)
       if (this.state.waiting.some((w) => w.terminalId === pane.terminalId)) {
         // A turn ended in a parked pane with no limit in its latest output: the user went on
         // there. Stop waiting, or the wake would close the pane and resume it unasked.
@@ -3221,7 +3416,11 @@ export class Rotator {
     this.unplaced.delete(w.terminalId)
     if (from) {
       if (reason === 'model_cap') await this.markModelOut(from, w.signal, config, { server: w.server, ...(w.sessionId ? { sessionId: w.sessionId } : {}) }, ORCA_DEFAULT_COOLDOWN_MS)
-      else await this.coolDown(from, w.signal, config, reason, w.server, ORCA_DEFAULT_COOLDOWN_MS)
+      else {
+        await this.coolDown(from, w.signal, config, reason, w.server, ORCA_DEFAULT_COOLDOWN_MS)
+        const refusalUntil = this.healthOf(from.key, w.server)?.cooldownUntil ?? w.signal.resetsAt ?? this.deps.now() + ORCA_DEFAULT_COOLDOWN_MS
+        this.noteTurnRefusal(w.key, w.server, from.key, refusalUntil, this.deps.now())
+      }
     }
     if (to) {
       this.notePaneSeat(w.terminalId, to.key)
@@ -3389,12 +3588,19 @@ export class Rotator {
     const text = `${reason}: ${signal.line}`
     const strike = this.probation(seat.provider, now, server)?.key === seat.key || (!seat.usage.known && realReset === undefined)
     const stillCooling = !!prev?.cooldownUntil && prev.cooldownUntil > now
+    const inferredWindow = reason === 'rate_limit' ? this.inferCooldownWindow(seat, now, signal) : undefined
+    const cooldownWindow = inferredWindow ?? (stillCooling ? this.cooldownWindowOf(stored, prev) : undefined)
     if (strike && stillCooling && strikesOf(prev, now) > 0) {
       // Another pane on the seat showing the same limit: one strike, not two.
       const again = cooled(prev, now, Math.max(prev!.cooldownUntil!, realReset ?? 0), text)
       if (prev!.resetKnown || realReset !== undefined) again.resetKnown = true
+      if (cooldownWindow) this.cooldownWindows.set(stored, cooldownWindow)
+      else this.cooldownWindows.delete(stored)
       this.state.health[stored] = again
       this.cooldownRecordedAt.set(stored, now)
+      if (exhausted(seat, now) || this.nearlyUsedUpLive(seat)) {
+        this.cooldownSpentAt.set(stored, Math.max(this.cooldownSpentAt.get(stored) ?? 0, seat.usage.updatedAt ?? seat.usage.asOf ?? now))
+      }
       await this.save()
       return
     }
@@ -3407,8 +3613,15 @@ export class Rotator {
       next.strikeAt = now
     }
     if (realReset !== undefined || (stillCooling && prev?.resetKnown)) next.resetKnown = true
+    if (cooldownWindow) this.cooldownWindows.set(stored, cooldownWindow)
+    else this.cooldownWindows.delete(stored)
     this.state.health[stored] = next
     this.cooldownRecordedAt.set(stored, now)
+    if (exhausted(seat, now) || this.nearlyUsedUpLive(seat)) {
+      this.cooldownSpentAt.set(stored, Math.max(this.cooldownSpentAt.get(stored) ?? 0, seat.usage.updatedAt ?? seat.usage.asOf ?? now))
+    } else if (!stillCooling) {
+      this.cooldownSpentAt.delete(stored)
+    }
     await this.save()
   }
 
@@ -3428,6 +3641,8 @@ export class Rotator {
     )
     const next = cooled(this.state.health[stored], now, until, 'threshold: over the usage threshold')
     if (resets.length) next.resetKnown = true
+    const window = this.inferCooldownWindow(seat, now)
+    if (window) this.cooldownWindows.set(stored, window)
     this.state.health[stored] = next
     await this.save()
   }
@@ -3556,7 +3771,13 @@ export class Rotator {
         if (at.known || this.plausiblyLimited(from)) {
           // A model's own limit is that model used up on the account (noted in `inspect`,
           // `noteModelOut`), not the account: the account is not cooled for it.
-          if (!capped) await this.coolDown(from, signal, config, reason, pane.server)
+          if (!capped) {
+            await this.coolDown(from, signal, config, reason, pane.server)
+            if (reason === 'rate_limit') {
+              const refusalUntil = this.healthOf(from.key, pane.server)?.cooldownUntil ?? signal.resetsAt ?? now + config.defaultCooldownMinutes * 60_000
+              this.noteTurnRefusal(this.seenKey(pane), pane.server, from.key, refusalUntil, now)
+            }
+          }
         } else {
           // Unknown pane (started before the plugin, or restored) while the active account has
           // plenty of room: the pane is on some other account. Cool nothing; move it to the
@@ -3584,6 +3805,7 @@ export class Rotator {
       // The fresh reading may show the account is fine after all (its window reset since the
       // cached one): then there is nothing to leave.
       if (leave && !leave.leave) return
+      const refused = reason === 'rate_limit' ? this.standingRefused(pane, now) : undefined
       const pick = (restrict: ReadonlySet<string> | undefined) =>
         pickNext(chain, from?.key, this.healthOn(pane.server), config, now, {
           mode: reason === 'manual' ? 'manual' : advisory ? 'advisory' : 'hard',
@@ -3591,7 +3813,8 @@ export class Rotator {
           sourceExhausted: !!from && (exhausted(from, now, config) || !!leave?.assessment.over),
           ...(context ? { smart: context } : {}),
           ...(ahead && advisory ? { avoid: this.avoided(pane.agent, view, pane.server, config, now, model) } : {}),
-          ...(restrict ? { only: restrict } : {})
+          ...(restrict ? { only: restrict } : {}),
+          ...(refused ? { refused } : {})
         })
       // A session known to run a model goes to an account known to have room in that model's own
       // bucket, then to one not known to be full in it: Orca seldom has the bucket of an account
@@ -3847,7 +4070,9 @@ export class Rotator {
     const chain = buildChain(view.seats, pane.agent, config)
     const tried = new Set([first.key])
     for (let n = 0; n < RESUME_OTHER_ACCOUNTS; n++) {
-      const next = pickNext(chain, from?.key, this.healthOn(pane.server), config, this.deps.now(), { mode: 'hard' })
+      const now = this.deps.now()
+      const refused = this.standingRefused(pane, now)
+      const next = pickNext(chain, from?.key, this.healthOn(pane.server), config, now, { mode: 'hard', ...(refused ? { refused } : {}) })
       if (!next || next.provider !== pane.agent || tried.has(next.key)) break
       tried.add(next.key)
       try {
@@ -3959,7 +4184,7 @@ export class Rotator {
       this.publishNow()
       return
     }
-    const wakeAt = special?.wakeAt ?? earliestReset(chain, this.healthOn(pane.server), now, config, from?.key) ?? now + config.defaultCooldownMinutes * 60_000
+    const wakeAt = special?.wakeAt ?? earliestReset(chain, this.healthWithRefusals(pane, now), now, config, from?.key) ?? now + config.defaultCooldownMinutes * 60_000
     const entry: WaitingEntry = { terminalId: pane.terminalId, workspaceId: pane.workspaceId, agent: pane.agent, wakeAt }
     if (special?.hold) entry.hold = special.hold
     if (special?.model) entry.model = special.model
@@ -5267,6 +5492,7 @@ export class Rotator {
     if (this.state.paneServer) delete this.state.paneServer[terminalId]
     this.remotePanes.delete(terminalId)
     delete this.state.seen[terminalId]
+    this.turnRefusals.delete(terminalId)
     delete this.state.apiRetries[terminalId]
     delete this.state.modelStep[terminalId]
   }
@@ -5747,12 +5973,13 @@ export class Rotator {
         const chain = buildChain(wView.seats, w.agent, config)
         // A short wait ends at its time only; a wait for a model's bucket also ends once an
         // account is free that is not known to be full in that bucket.
+        const wRefused = !w.hold && !w.model ? this.standingRefused({ terminalId: w.terminalId, ...(w.sessionId ? { sessionId: w.sessionId } : {}), ...(wServer ? { server: wServer } : {}) }, now) : undefined
         const sooner = w.hold
           ? null
           : w.model
             ? pickNext(chain, w.fromSeat, this.healthOn(wServer), config, now, { only: this.modelRoom(chain, w.model, now, true, wServer, config) })
             : // (Its own account stays a place to go on, held out of rotation or not.)
-              pickNext(chain, undefined, this.healthOn(wServer), config, now, w.fromSeat ? { own: w.fromSeat } : {})
+              pickNext(chain, undefined, this.healthOn(wServer), config, now, { ...(w.fromSeat ? { own: w.fromSeat } : {}), ...(wRefused ? { refused: wRefused } : {}) })
         const ready = w.wakeAt <= now || sooner
         // A pane held in the tab the user is on is only tried again when that may have changed.
         // (One held for jobs in its tab is looked at by `wake`, cheaply, whatever the tab shown.)
@@ -6314,8 +6541,9 @@ export class Rotator {
       const capped = w.reason === 'model_cap'
       const room = (unknownToo: boolean) =>
         pickNext(chain, w.fromSeat, this.healthOn(server), config, now, { only: this.modelRoom(chain, w.model, now, unknownToo, server, config), ...context })
+      const wRefused = !w.model ? this.standingRefused({ terminalId: w.terminalId, ...(w.sessionId ? { sessionId: w.sessionId } : {}), ...(server ? { server } : {}) }, now) : undefined
       const any = (only?: ReadonlySet<string>) =>
-        pickNext(chain, w.model && w.wakeAt > now ? w.fromSeat : undefined, this.healthOn(server), config, now, { ...early, ...(only ? { only } : {}), ...context, ...(w.fromSeat ? { own: w.fromSeat } : {}) })
+        pickNext(chain, w.model && w.wakeAt > now ? w.fromSeat : undefined, this.healthOn(server), config, now, { ...early, ...(only ? { only } : {}), ...context, ...(w.fromSeat ? { own: w.fromSeat } : {}), ...(wRefused ? { refused: wRefused } : {}) })
       const target = capped
         ? (room(false) ?? room(true))
         : // A session that waits at a limit of its account, and is known to run a model: first
@@ -7006,6 +7234,9 @@ export class Rotator {
     const key = scopedKey(server, target.seatKey)
     delete this.state.health[key]
     this.cooldownRecordedAt.delete(key)
+    this.cooldownSpentAt.delete(key)
+    this.cooldownWindows.delete(key)
+    this.clearSeatTurnRefusals(key)
     // A model's own limit noted on it too: the account counts as free again, for every model.
     if (this.state.modelOut) delete this.state.modelOut[key]
     await this.save()

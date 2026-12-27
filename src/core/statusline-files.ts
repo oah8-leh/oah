@@ -190,14 +190,20 @@ export class ConsoleStatusLine {
   private dirsAt = 0
   private dirsSeen = ''
 
-  /** The Claude sign-in a config folder holds: its account email and organization. */
-  private signInOf(configDir: string): string | undefined {
+  /** The Claude sign-in keys a config folder holds: Claude's own user+org IDs when present
+   *  (stable across email renames, Orca 1.4.324 #81572), and its email+org pair. */
+  private signInKeysOf(configDir: string): string[] {
     try {
       const account = JSON.parse(this.files.read(`${configDir.replace(/\/+$/, '')}/.claude.json`) ?? 'null')?.oauthAccount
-      const email = typeof account?.emailAddress === 'string' ? account.emailAddress.toLowerCase() : ''
-      return email ? `${email}\t${typeof account.organizationUuid === 'string' ? account.organizationUuid : ''}` : undefined
+      const org = typeof account?.organizationUuid === 'string' ? account.organizationUuid.trim() : ''
+      const userId = typeof account?.accountUuid === 'string' ? account.accountUuid.trim() : ''
+      const email = typeof account?.emailAddress === 'string' ? account.emailAddress.trim().toLowerCase() : ''
+      const keys: string[] = []
+      if (userId && org) keys.push(`user:${userId}\t${org}`)
+      if (email) keys.push(`email:${email}\t${org}`)
+      return keys
     } catch {
-      return undefined
+      return []
     }
   }
 
@@ -217,15 +223,15 @@ export class ConsoleStatusLine {
     const ids = [...new Set(snapshot.seats.filter((s) => s.provider === 'claude' && /^[0-9a-f-]{36}$/i.test(s.accountId)).map((s) => s.accountId))]
     const byAccount = new Map<string, string[]>()
     for (const id of ids) {
-      const sign = this.signInOf(`${root}/claude-profiles/${id}/home`)
-      if (sign) byAccount.set(sign, [...(byAccount.get(sign) ?? []), id])
+      for (const sign of this.signInKeysOf(`${root}/claude-profiles/${id}/home`)) {
+        byAccount.set(sign, [...(byAccount.get(sign) ?? []), id])
+      }
     }
     const dirs: [string, string][] = []
     for (const name of names) {
       const path = (this.files.read(`${seenDir}/${name}`) ?? '').split('\n')[0]!.trim()
       if (!path.startsWith('/') || /[\t\r]/.test(path)) continue
-      const sign = this.signInOf(path)
-      const match = sign ? byAccount.get(sign) : undefined
+      const match = this.signInKeysOf(path).map((sign) => byAccount.get(sign)).find((m) => m?.length)
       // Two Orca profiles of the same account: either is right, so the first.
       if (match?.length) dirs.push([path, match[0]!])
     }

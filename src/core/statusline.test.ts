@@ -1166,3 +1166,31 @@ test('ConsoleStatusLine installs and removes the StopFailure hook while preservi
   assert.equal(isStopFailureHookInstalledIn(afterUninstall), false)
   assert.match(afterUninstall ?? '', /echo keep/)
 })
+
+test('Orca 1.4.324 (#81572): ConsoleStatusLine matches external Claude config dir across an email rename via accountUuid + organizationUuid', async () => {
+  const files = memoryFiles('/home/u')
+  const id = '11111111-1111-1111-1111-111111111111'
+  files.write('/home/u/.orca/account-rotator/live/dirs/123', '/ext/claudebar/work\n')
+  files.write(
+    `/orca-data/claude-profiles/${id}/home/.claude.json`,
+    JSON.stringify({ oauthAccount: { accountUuid: 'user-42', organizationUuid: 'org-9', emailAddress: 'new@example.com' } })
+  )
+  files.write(
+    '/ext/claudebar/work/.claude.json',
+    JSON.stringify({ oauthAccount: { accountUuid: 'user-42', organizationUuid: 'org-9', emailAddress: 'old@example.com' } })
+  )
+  const line = new ConsoleStatusLine(files, {
+    host: { call: async () => null } as never,
+    settings: async () => ({}),
+    log: () => undefined,
+    now: () => NOW,
+    orcaUserData: '/orca-data'
+  })
+  const snap = snapshot(NOW)
+  snap.seats = [
+    { key: `claude:${id}`, provider: 'claude', accountId: id, label: 'new@example.com', active: true, usage: { known: true, session: { usedPercent: 10, resetsAt: NOW + 3_600_000 } } }
+  ]
+  await line.writeStatus(snap)
+  const written = files.read(line.statusPath) ?? ''
+  assert.ok(written.includes(`dir\t/ext/claudebar/work\t${id}`), written)
+})

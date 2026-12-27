@@ -169,7 +169,13 @@ export function parseAccounts(result: Json): AccountView {
     const activeId: string | null = idOf(block.activeAccountId)
     const inactive = provider === 'claude' ? rl.inactiveClaudeAccounts : rl.inactiveCodexAccounts
     const systemEmail = lower(provider === 'claude' ? block.systemDefaultEmail : block.systemDefault?.email)
-    const hasSystem = provider === 'claude' ? !!block.systemDefaultHome : !!block.systemDefault?.hasAuth
+    // Orca 1.4.324 (#82955, #84175): Claude reports `systemDefaultEmail` even when no managed
+    // accounts are saved (`accounts.length === 0`), while omitting `systemDefaultHome` until at
+    // least one account is saved. Keep an explicit `systemDefaultHome: null` as absent.
+    const hasSystem =
+      provider === 'claude'
+        ? !!block.systemDefaultHome || (block.systemDefaultHome !== null && accounts.length === 0 && !!systemEmail)
+        : !!block.systemDefault?.hasAuth
 
     for (const a of accounts) {
       const isActive = activeId === a.id

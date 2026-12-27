@@ -461,3 +461,13 @@ test('Claude CLI 429 wrappers (Orca 1.4.323 #81080): reads recognized usage/spen
     assert.equal(classify('claude', [rejected], jan), null, rejected)
   }
 })
+
+test('Orca 1.4.324 (#84914): draftOf recognizes Codex unsent drafts above a bullet-separated footer', () => {
+  const lines = [
+    '■ You have hit your usage limit.',
+    '› finish the migration please',
+    '  gpt-5.4 high Fast • 12% left • ~/repo',
+    '  ? for shortcuts'
+  ]
+  assert.equal(draftOf(lines), 'finish the migration please')
+})

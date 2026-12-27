@@ -21,7 +21,7 @@ const MAC_UNPACKED_OUT = '/Applications/Orca.app/Contents/Resources/app.asar.unp
 
 export function resolveOrcaCli(configured: string): string {
   if (configured.trim()) return configured.trim()
-  const fromEnv = process.env.ORCA_CLI_COMMAND
+  const fromEnv = process.env.ORCA_CLI_COMMAND?.trim()
   if (fromEnv) return fromEnv
   if (process.platform === 'darwin' && existsSync(MAC_APP_CLI)) return MAC_APP_CLI
   // On Linux bare `orca` is usually the GNOME screen reader; Orca installs `orca-ide` there.

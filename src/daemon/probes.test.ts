@@ -366,3 +366,44 @@ test('parseClaudeUsageJson handles % left/remaining, reset times, and same-line 
   assert.equal(sameLine.weekly?.usedPercent, 80)
   assert.equal(sameLine.weekly?.resetsAt, Date.UTC(2026, 10, 23, 9, 0, 0))
 })
+
+test('Orca 1.4.324 (#83207, #83033, #83697): probeClaudeUsage strips external-auth and cloud provider env switches for managed profiles', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oah-claude-cloud-env-'))
+  const vars = [
+    'CLAUDE_CODE_OAUTH_TOKEN',
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_AUTH_TOKEN',
+    'ANTHROPIC_BASE_URL',
+    'CLAUDE_CODE_USE_BEDROCK',
+    'CLAUDE_CODE_USE_VERTEX',
+    'CLAUDE_CODE_USE_FOUNDRY',
+    'CLAUDE_CODE_USE_MANTLE',
+    'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+    'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD'
+  ] as const
+  const saved = Object.fromEntries(vars.map((k) => [k, process.env[k]]))
+  try {
+    const bin = join(dir, 'claude')
+    const seen = join(dir, 'seen')
+    writeFileSync(
+      bin,
+      [
+        '#!/bin/sh',
+        `printf '%s' "${vars.map((k) => `\${${k}:-none}`).join('|')}" > '${seen}'`,
+        `printf '%s' '{"num_turns":0,"total_cost_usd":0,"result":"Current session: 10% used"}'`,
+        ''
+      ].join('\n'),
+      { mode: 0o755 }
+    )
+    for (const k of vars) process.env[k] = '1'
+    const usage = await probeClaudeUsage({ claudeBin: bin, configDir: '/accounts/work', now: () => 1_790_000_000_000 })
+    assert.equal(usage.known, true)
+    assert.equal(readFileSync(seen, 'utf8'), vars.map(() => 'none').join('|'))
+  } finally {
+    for (const k of vars) {
+      if (saved[k] === undefined) delete process.env[k]
+      else process.env[k] = saved[k]
+    }
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

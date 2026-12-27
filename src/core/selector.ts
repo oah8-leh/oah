@@ -202,6 +202,9 @@ export type PickOptions = {
   avoid?: ReadonlySet<string>
   /** Only these accounts may be picked (a model cap: the ones with room in that model's bucket). */
   only?: ReadonlySet<string>
+  /** Accounts that already refused the current message/turn until their limit resets or recovers
+   *  (Orca 1.4.324 #84263); ignored for manual picks. */
+  refused?: ReadonlySet<string>
   /** The account the session runs on, when it may be the answer (a waiting session goes on where
    *  it is once its own account has room): it stays a candidate although it is held out. */
   own?: string
@@ -226,6 +229,7 @@ export function pickNext(
     // Held out of rotation: never picked, whoever asks (the next-account command too).
     if (heldOut(s, config) && s.key !== options.own) continue
     if (options.only && !options.only.has(s.key)) continue
+    if (mode !== 'manual' && options.refused?.has(s.key)) continue
     if (mode === 'advisory' && options.avoid?.has(s.key)) continue
     const t = tier(s, health[s.key], now, config)
     if (!t) continue

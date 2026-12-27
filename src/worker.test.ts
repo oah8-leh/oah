@@ -12055,3 +12055,231 @@ test('Orca 1.4.323 (#81079): newer authoritative reading supplying finite reset 
     await worker.deactivate()
   }
 })
+
+test('Orca 1.4.324 (#82955, #84175): parseAccounts includes System default Claude login when no accounts are saved and systemDefaultHome is omitted', async () => {
+  const { parseAccounts } = await import('./core/accounts.ts')
+  const now = 1_790_000_000_000
+  const parsed = parseAccounts({
+    claude: {
+      accounts: [],
+      activeAccountId: null,
+      systemDefaultEmail: 'solo@example.test',
+      systemDefaultOrganizationUuid: 'org-solo'
+    },
+    rateLimits: {
+      claude: {
+        provider: 'claude',
+        status: 'ok',
+        session: { usedPercent: 22, resetsAt: now + 3_600_000 },
+        weekly: { usedPercent: 11, resetsAt: now + 86_400_000 },
+        updatedAt: now
+      }
+    }
+  })
+  assert.equal(parsed.active.claude, 'claude:system')
+  assert.equal(parsed.seats.length, 1)
+  assert.equal(parsed.seats[0]?.key, 'claude:system')
+  assert.equal(parsed.seats[0]?.label, 'system (solo@example.test)')
+  assert.equal(parsed.seats[0]?.email, 'solo@example.test')
+  assert.equal(parsed.seats[0]?.organizationUuid, 'org-solo')
+  assert.equal(parsed.seats[0]?.usage.known, true)
+  assert.equal(parsed.seats[0]?.usage.session?.usedPercent, 22)
+
+  // Explicit systemDefaultHome: null continues to suppress the system seat.
+  const suppressed = parseAccounts({
+    claude: {
+      accounts: [],
+      activeAccountId: null,
+      systemDefaultHome: null,
+      systemDefaultEmail: 'solo@example.test'
+    },
+    rateLimits: {}
+  })
+  assert.equal(suppressed.seats.length, 0)
+})
+
+test('Orca 1.4.324 (#81247): stale rate_limit cooldown clears on early usage reset into a later cycle without prior cached peak and wakes stay wait', async () => {
+  const hour = 3_600_000
+  let now = 1_000_000
+  const oldReset = now + 24 * hour
+  let weeklyUsed = 65
+  let weeklyReset = oldReset + 5 * MIN // inside 10 min margin: NOT renewed yet
+  let sessionUsed = 15
+  let sessionReset = now + 4 * hour
+  let updatedAt = now
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: ['⏺ Ready.', '❯'] },
+    accounts: (list) => ({
+      ...list,
+      rateLimits: {
+        ...list.rateLimits,
+        claude: {
+          ...list.rateLimits.claude,
+          status: 'ok',
+          session: { usedPercent: sessionUsed, windowMinutes: 300, resetsAt: sessionReset },
+          weekly: { usedPercent: weeklyUsed, windowMinutes: 10080, resetsAt: weeklyReset },
+          updatedAt
+        }
+      }
+    }),
+    state: {
+      paneSeat: { t1: 'claude:c1' },
+      health: {
+        // Pre-existing explicit weekly cooldown loaded from disk (no cached >= 90% prevPeak).
+        'claude:c1': { cooldownUntil: oldReset, resetKnown: true, reason: 'rate_limit: weekly' }
+      },
+      waiting: [
+        { terminalId: 't1', workspaceId: 'w1', agent: 'claude', sessionId: 's1', fromSeat: 'claude:c1', wakeAt: oldReset, hold: 'stay' }
+      ]
+    }
+  })
+  const worker = await w.mount()
+  try {
+    // Within 10-minute margin: cooldown stays active.
+    await w.rotator.accounts(true)
+    assert.equal(stored(w).health['claude:c1']?.cooldownUntil, oldReset)
+
+    // Early reset moves weekly resetsAt > oldReset + 10m with usedPercent < 100% (even > 50%):
+    // clears stale cooldown and wakes the parked stay wait early.
+    w.advance(2 * MIN)
+    now += 2 * MIN
+    weeklyReset = oldReset + 7 * 24 * hour
+    weeklyUsed = 65
+    updatedAt = now
+    await w.rotator.tick()
+    assert.equal(stored(w).health['claude:c1']?.cooldownUntil, undefined, 'stale cooldown cleared on later reset cycle')
+    assert.equal(stored(w).waiting.length, 0, 'stay wait woke immediately on early reset')
+    assert.deepEqual(w.typed, [{ terminalId: 't1', text: 'Continue.' }])
+  } finally {
+    await worker.deactivate()
+  }
+
+  // A 5h session cooldown must NOT be cleared merely because the 7d weekly window resets far later.
+  const wSession = world({
+    panes: [],
+    tails: {},
+    accounts: (list) => ({
+      ...list,
+      rateLimits: {
+        ...list.rateLimits,
+        claude: {
+          ...list.rateLimits.claude,
+          status: 'ok',
+          session: { usedPercent: 80, windowMinutes: 300, resetsAt: 1_000_000 + 3 * hour },
+          weekly: { usedPercent: 20, windowMinutes: 10080, resetsAt: 1_000_000 + 5 * 24 * hour },
+          updatedAt: 1_000_000 + 60_000
+        }
+      }
+    }),
+    state: {
+      health: {
+        'claude:c1': { cooldownUntil: 1_000_000 + 3 * hour, resetKnown: true, reason: 'rate_limit: 5-hour' }
+      }
+    }
+  })
+  const workerSession = await wSession.mount()
+  try {
+    await wSession.rotator.accounts(true)
+    assert.equal(stored(wSession).health['claude:c1']?.cooldownUntil, 1_000_000 + 3 * hour, 'weekly reset date must not clear a 5h session cooldown')
+  } finally {
+    await workerSession.deactivate()
+  }
+})
+
+test('Orca 1.4.324 (#84263): unnamed Claude refusal requires both 5h and 7d windows <= 50% to recover, and per-turn refusals prevent bouncing back until reset or new turn', async () => {
+  const hour = 3_600_000
+  let now = 1_000_000
+  let reading: Record<string, any> = {
+    provider: 'claude',
+    status: 'ok',
+    session: { usedPercent: 100, windowMinutes: 300, resetsAt: now + 3 * hour },
+    weekly: { usedPercent: 100, windowMinutes: 10080, resetsAt: now + 48 * hour },
+    updatedAt: now,
+    usageMetadata: { readingAccount: { accountId: 'c1' } }
+  }
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: ["  ⎿  You've hit your usage limit"] },
+    accounts: (list) => ({
+      ...list,
+      rateLimits: {
+        ...list.rateLimits,
+        claude: list.claude.activeAccountId === 'c1' ? reading : list.rateLimits.claude,
+        inactiveClaudeAccounts: list.claude.activeAccountId === 'c1' ? [] : [{ accountId: 'c1', rateLimits: reading }]
+      }
+    })
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.ok((stored(w).health['claude:c1']?.cooldownUntil ?? 0) > now)
+
+    // Partial reading with only session <= 50% and weekly missing: MUST NOT clear unnamed Claude refusal.
+    w.advance(2 * MIN)
+    now += 2 * MIN
+    reading = {
+      provider: 'claude',
+      status: 'ok',
+      session: { usedPercent: 10, windowMinutes: 300, resetsAt: now + 3 * hour },
+      updatedAt: now,
+      usageMetadata: { readingAccount: { accountId: 'c1' } }
+    }
+    await w.rotator.accounts(true)
+    assert.ok((stored(w).health['claude:c1']?.cooldownUntil ?? 0) > now, 'missing weekly window keeps unnamed Claude refusal active')
+
+    // Partial reading with only weekly <= 50% and session missing: MUST NOT clear unnamed Claude refusal.
+    w.advance(2 * MIN)
+    now += 2 * MIN
+    reading = {
+      provider: 'claude',
+      status: 'ok',
+      weekly: { usedPercent: 10, windowMinutes: 10080, resetsAt: now + 48 * hour },
+      updatedAt: now,
+      usageMetadata: { readingAccount: { accountId: 'c1' } }
+    }
+    await w.rotator.accounts(true)
+    assert.ok((stored(w).health['claude:c1']?.cooldownUntil ?? 0) > now, 'missing session window keeps unnamed Claude refusal active')
+
+    // Both session and weekly present and <= 50%: unnamed Claude refusal recovers.
+    w.advance(2 * MIN)
+    now += 2 * MIN
+    reading = {
+      provider: 'claude',
+      status: 'ok',
+      session: { usedPercent: 10, windowMinutes: 300, resetsAt: now + 3 * hour },
+      weekly: { usedPercent: 40, windowMinutes: 10080, resetsAt: now + 48 * hour },
+      updatedAt: now,
+      usageMetadata: { readingAccount: { accountId: 'c1' } }
+    }
+    await w.rotator.accounts(true)
+    assert.equal(stored(w).health['claude:c1']?.cooldownUntil, undefined, 'both 5h and 7d <= 50% clears unnamed Claude refusal')
+  } finally {
+    await worker.deactivate()
+  }
+
+  // Per-turn refusal memory: c1 refuses s1 -> moves to c2 -> even if c1's health entry is absent,
+  // an immediate refusal on c2 skips c1 and moves to c3 instead of bouncing back to c1.
+  const wBounce = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: fx.CLAUDE_SESSION_LIMIT },
+    accounts: (list) => ({ ...list, claude: { ...list.claude, systemDefaultHome: null } })
+  })
+  const workerBounce = await wBounce.mount()
+  try {
+    await workerBounce.emit('agent.status.changed', statusEvent('t1'))
+    assert.deepEqual(selects(wBounce), ['select claude c2'])
+    // Simulate c1's global cooldown disappearing while s1's turn refusal still stands.
+    delete (wBounce.rotator as any).state.health['claude:c1']
+    // c2 immediately refuses the same resumed session (t2 has sessionId s1).
+    const t2 = wBounce.panes.find((p) => p.terminalId !== 't1')!
+    assert.ok(t2, 'resumed pane created on c2')
+    wBounce.tails[t2.terminalId] = ["  ⎿  You've hit your 5-hour limit · resets 5pm"]
+    wBounce.advance(5_000)
+    await workerBounce.emit('agent.status.changed', statusEvent(t2.terminalId))
+    assert.deepEqual(selects(wBounce), ['select claude c2', 'select claude c3'], 'skips c1 that already refused this turn and moves to c3')
+  } finally {
+    await workerBounce.deactivate()
+  }
+})

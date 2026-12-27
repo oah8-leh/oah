@@ -276,7 +276,7 @@ export function classifyClaudeScreenLimit(lines: readonly string[], now: number)
 /** Input-box placeholders the CLIs show when nothing is typed. */
 const PLACEHOLDER = /^(ask (codex|claude|antigravity) (to do )?anything|try ["“]|type (a|your) (message|prompt)|what (can|should) i|send a message)/i
 /** What may follow the input box: its frame and the CLI footer, never a reply. */
-const FOOTER = new RegExp(`^\\s*(╰|─{3,}|│\\s*$|←|⏵|⏸|\\? for shortcuts|\\S[^\\n]*·|${STATUS_ROW})`)
+const FOOTER = new RegExp(`^\\s*(╰|─{3,}|│\\s*$|←|⏵|⏸|\\? for shortcuts|\\S[^\\n]*[·•]|${STATUS_ROW})`)
 
 /**
  * Unsent text in the agent's input box (Orca issue #41488: an automatic restart threw away a

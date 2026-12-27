@@ -615,6 +615,21 @@ export function parseClaudeUsageJson(stdout: string, now = Date.now()): SeatUsag
   }
 }
 
+/** External-auth and cloud-provider switches that route Claude away from a managed subscription
+ *  login (Orca 1.4.324 #83207, #83033, #83697). Stripped when renewing a managed profile folder. */
+const CLAUDE_NON_SUBSCRIPTION_ENV = [
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_BASE_URL',
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_MANTLE',
+  'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+  'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD'
+] as const
+
 /** Runs `claude -p "/usage" --output-format json` ($0 cost, 0 turns): for the active Claude
  *  account, or with `configDir` for one saved account (its `CLAUDE_CONFIG_DIR`). Claude Code renews
  *  that account's expired sign-in itself on the way, so nothing but Claude Code writes it. */
@@ -622,9 +637,14 @@ export function probeClaudeUsage(opts: { claudeBin?: string; timeoutMs?: number;
   const bin = opts.claudeBin ?? 'claude'
   const timeout = opts.timeoutMs ?? 8000
   const now = opts.now ?? (() => Date.now())
-  // Never a token from the environment: the account is the config folder's.
-  const { CLAUDE_CODE_OAUTH_TOKEN: _token, ...env } = process.env
-  const options = { cwd: tmpdir(), timeout, maxBuffer: 2 * 1024 * 1024, ...(opts.configDir ? { env: { ...env, CLAUDE_CONFIG_DIR: opts.configDir } } : {}) }
+  // Never a token or external-auth cloud switch from the environment: the account is the config folder's.
+  const env: Record<string, string | undefined> = { ...process.env }
+  delete env.CLAUDE_CODE_OAUTH_TOKEN
+  if (opts.configDir) {
+    for (const key of CLAUDE_NON_SUBSCRIPTION_ENV) delete env[key]
+    env.CLAUDE_CONFIG_DIR = opts.configDir
+  }
+  const options = { cwd: tmpdir(), timeout, maxBuffer: 2 * 1024 * 1024, ...(opts.configDir ? { env } : {}) }
   return new Promise((resolve) => {
     execFile(bin, ['-p', '/usage', '--output-format', 'json'], options, (err, stdout) => {
       if (err) {
