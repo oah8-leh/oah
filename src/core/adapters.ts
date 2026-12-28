@@ -31,23 +31,29 @@ export const CLAUDE_LIMIT_WARNING = /^\s*⚠\s+Usage limit reached\b/i
 // Claude can fail while compacting without drawing the usual usage-limit footer warning.
 export const CLAUDE_COMPACTION_ERROR = /^\s*(?:⎿\s*)?Error during compaction:/i
 const CLAUDE_LIMIT_RESET = /^\s*⏺\s+Usage limit reset\s*·\s*Continuing automatically\s*$/i
-// Claude Code CLI 429 wrappers (Orca 1.4.323 #81080): failed 429s wrap a limit sentence behind
-// `API Error: Request rejected (429) · ` with 0–3 gateway labels and an optional `(HTTP 429, …)`
-// trailer. Only recognized usage/spend limit lines inside the wrapper count; throttles, non-429
-// HTTP statuses, unknown hints, gateway-only text, prose, and >3 labels are rejected.
+// Claude Code CLI 429 wrappers (Orca 1.4.323 #81080, 1.4.325 #88313): failed 429s wrap a limit
+// sentence behind `API Error: Request rejected (429) · ` with 0–3 gateway labels, an optional
+// allowance note or reset-after telemetry line, and an optional `(HTTP 429, …)` trailer (with an
+// optional trailing period). Only recognized usage/spend limit lines inside the wrapper count;
+// throttles, non-429 HTTP statuses, unknown hints, gateway-only text, prose, and >3 labels are
+// rejected.
 const CLAUDE_CLI_429_LINE = /^\s*(?:⎿\s*)?API Error: Request rejected \(429\) [\u00b7\u2219] */
 const CLAUDE_CLI_429_PREFIX = /^API Error: Request rejected \(429\) [\u00b7\u2219] */
 const CLAUDE_GATEWAY_LABELS =
   /^(?:[^\s:\n(),][^:\n(),]{0,63}: ){1,3}(?=You(?:'|\u2019)ve hit your |Claude AI usage limit reached\|)/i
 const CLAUDE_NON_429_HTTP_STATUS = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?!429\b)\d{3}\b/i
-const CLAUDE_GATEWAY_TRAILER = / \(HTTP (\d{3})(?:, [^()]+)?\)$/
+const CLAUDE_GATEWAY_TRAILER = / \(HTTP (\d{3})(?:, [^()]+)?\)\.?$/
+const CLAUDE_GATEWAY_TELEMETRY = /\r?\n[\w.-]+: \(reset after [^()\r\n]+\)\.?$/i
+const CLAUDE_GATEWAY_TELEMETRY_LINE = /^[\w.-]+: \(reset after [^()\r\n]+\)/i
+const CLAUDE_ALLOWANCE_NOTE = / \(out of its allowance: [^()\r\n]+\)\.?$/i
 const CLAUDE_LEGACY_LIMIT_LINE = /^Claude AI usage limit reached\|(\d{9,11})\s*$/i
 const CLAUDE_WRAPPED_HIT_LINE =
   /^You(?:'|\u2019)ve hit your (?:(?:session|5-hour|five-hour|weekly|7-day|seven-day|fable|opus|sonnet|haiku|usage|extra usage|(?:monthly )?spend) )?limit(?: ?[\u00b7\u2219] ?resets (?:(?:sun|mon|tue|wed|thu|fri|sat)[a-z]*\.?(?:,| at)? |[A-Z][a-z]{2} \d{1,2}(?:, \d{4})?(?:,| at) )?\d{1,2}(?::\d{2})? ?(?:am|pm)\b(?: \([^)]+\))?)?(?: ?[\u00b7\u2219] ?\/(?:usage-credits|upgrade)(?: [^\n\u00b7\u2219]+)?)?\.?$/i
 
-/** Unwraps a recognized Claude usage-limit line inside a CLI 429 wrapper (Orca 1.4.323 #81080).
- *  Returns `{ wrapped: false }` for ordinary lines, `{ wrapped: true, candidate }` for a valid
- *  wrapped limit, and `{ wrapped: true, candidate: null }` when the wrapper must be ignored. */
+/** Unwraps a recognized Claude usage-limit line inside a CLI 429 wrapper (Orca 1.4.323 #81080,
+ *  1.4.325 #88313). Returns `{ wrapped: false }` for ordinary lines, `{ wrapped: true, candidate }`
+ *  for a valid wrapped limit, and `{ wrapped: true, candidate: null }` when the wrapper must be
+ *  ignored. */
 function unwrapClaudeCli429(text: string): { wrapped: false } | { wrapped: true; candidate: string | null } {
   const stripped = text.trim().replace(/^⎿\s*/, '')
   if (!CLAUDE_CLI_429_PREFIX.test(stripped)) return { wrapped: false }
@@ -57,9 +63,13 @@ function unwrapClaudeCli429(text: string): { wrapped: false } | { wrapped: true;
     if (trailer[1] !== '429') return { wrapped: true, candidate: null }
     body = body.slice(0, trailer.index)
   }
+  body = body.replace(CLAUDE_GATEWAY_TELEMETRY, '')
   const labels = CLAUDE_GATEWAY_LABELS.exec(body)?.[0]
   if (labels && CLAUDE_NON_429_HTTP_STATUS.test(labels)) return { wrapped: true, candidate: null }
-  const candidate = (labels ? body.slice(labels.length) : body).trim()
+  const candidate = (labels ? body.slice(labels.length) : body)
+    .trim()
+    .replace(CLAUDE_ALLOWANCE_NOTE, '')
+    .trim()
   return {
     wrapped: true,
     candidate: CLAUDE_LEGACY_LIMIT_LINE.test(candidate) || CLAUDE_WRAPPED_HIT_LINE.test(candidate) ? candidate : null
@@ -171,6 +181,21 @@ export function classify(provider: Provider, lines: readonly string[], now: numb
     if (tail.length - 1 - i > MAX_LINES_AFTER) break
     const line = tail[i]!
     if (provider === 'claude' && CLAUDE_LIMIT_RESET.test(line)) break
+    // Never match a rule piecemeal on a gateway telemetry or continuation line belonging to a
+    // preceding Claude CLI 429 wrapper: let the loop unwrap the entire 429 block from its head.
+    if (provider === 'claude') {
+      if (CLAUDE_GATEWAY_TELEMETRY_LINE.test(line.trim())) continue
+      let under429 = false
+      for (let k = i - 1; k >= 0 && i - k <= 2; k--) {
+        const prev = tail[k]!
+        if (CLAUDE_CLI_429_LINE.test(prev)) {
+          under429 = true
+          break
+        }
+        if (adapter.prose?.test(prev) || ERROR_MARK.test(prev) || CLAUDE_LIMIT_RESET.test(prev)) break
+      }
+      if (under429 && !CLAUDE_CLI_429_LINE.test(line) && !ERROR_MARK.test(line)) continue
+    }
     if (adapter.prose?.test(line) || !adapter.banner.test(line)) continue
     // Join immediate continuation lines (wrapped narrow-pane output) for explicit CLI error/result
     // markers (`■`, `⚠`, `⎿`, etc.) and Claude CLI 429 wrappers so multi-clause banners match the
@@ -184,7 +209,11 @@ export function classify(provider: Provider, lines: readonly string[], now: numb
         if (adapter.prose?.test(next) || ERROR_MARK.test(next) || CLAUDE_LIMIT_RESET.test(next) || (provider === 'claude' && CLAUDE_CLI_429_LINE.test(next))) break
         parts.push(next.trim())
       }
-      matchText = parts.join(' ')
+      matchText = parts.reduce(
+        (acc, part, idx) =>
+          idx === 0 ? part : acc + (isCli429 && CLAUDE_GATEWAY_TELEMETRY_LINE.test(part) ? '\n' : ' ') + part,
+        ''
+      )
     }
     let ruleText = matchText
     let resetContext = tail.slice(i, i + 3).join(' ')

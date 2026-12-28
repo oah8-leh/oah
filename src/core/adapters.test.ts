@@ -471,3 +471,40 @@ test('Orca 1.4.324 (#84914): draftOf recognizes Codex unsent drafts above a bull
   ]
   assert.equal(draftOf(lines), 'finish the migration please')
 })
+
+test('Orca 1.4.325 (#88313): classify recognizes wrapped 429 limits with allowance notes, gateway telemetry, and trailing periods', () => {
+  const now = Date.parse('2026-12-25T09:29:00.000Z')
+  const prefix = 'API Error: Request rejected (429) · Example Gateway: Claude Code: '
+  const weekly = "You've hit your weekly limit · resets Dec 26, 4pm (America/Los_Angeles)"
+  const fiveHour = "You've hit your 5-hour limit · resets 11:50pm (America/Los_Angeles)"
+  const note = ' (out of its allowance: not asked again before Dec 26 16:00 UTC-8)'
+  const trailer = ' (HTTP 429, rate_limit_error)'
+  const weeklyReset = Date.parse('2026-12-27T00:00:00.000Z')
+  const fiveHourReset = Date.parse('2026-12-26T07:50:00.000Z')
+
+  for (const input of [
+    [`${prefix}${weekly}${note}`, `gateway: (reset after 30h31m28s)${trailer}.`],
+    [`${prefix}${weekly}`, `gateway: (reset after 34h33m55s)${trailer}`],
+    [`${prefix}${weekly}${note}${trailer}`],
+    [`${prefix}${weekly}${note}\ngateway: (reset after 30h31m28s)${trailer}.`]
+  ]) {
+    const sig = classify('claude', input, now)
+    assert.equal(sig?.kind, 'rate_limit', input.join('\n'))
+    assert.equal(sig?.resetsAt, weeklyReset, input.join('\n'))
+  }
+
+  const crlf = classify('claude', [`${prefix}${fiveHour}\r\ngateway: (reset after 14m47s)${trailer}`], now)
+  assert.equal(crlf?.kind, 'rate_limit')
+  assert.equal(crlf?.resetsAt, fiveHourReset)
+
+  // Rejects non-429 trailers (including trailing period), non-limit bodies with telemetry,
+  // arbitrary extra lines, and trailing text after an allowance note.
+  for (const rejected of [
+    [`${prefix}${fiveHour}`, 'gateway: (reset after 14m47s) (HTTP 503, api_error).'],
+    [`${prefix}overloaded`, `gateway: (reset after 14m47s)${trailer}`],
+    [`${prefix}${fiveHour}`, `Please retry later${trailer}`],
+    [`${prefix}${fiveHour} (out of its allowance: until later) extra text${trailer}`]
+  ]) {
+    assert.equal(classify('claude', rejected, now), null, rejected.join('\n'))
+  }
+})

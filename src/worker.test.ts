@@ -12283,3 +12283,90 @@ test('Orca 1.4.324 (#84263): unnamed Claude refusal requires both 5h and 7d wind
     await workerBounce.deactivate()
   }
 })
+
+test('Orca 1.4.325 (#84963): dated rate_limit cooldown clears early on a newer <= 50% reading (unless its meter is missing), and a repeat refusal inside the original block stands', async () => {
+  const hour = 3_600_000
+  let now = 1_000_000
+  const oldReset = now + 5 * 24 * hour
+  let reading: Record<string, any> = {
+    provider: 'claude',
+    status: 'ok',
+    session: { usedPercent: 30, windowMinutes: 300, resetsAt: now + 3 * hour },
+    weekly: { usedPercent: 60, windowMinutes: 10080, resetsAt: oldReset },
+    updatedAt: now,
+    usageMetadata: { readingAccount: { accountId: 'c1' } }
+  }
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: ["  ⎿  You've hit your weekly limit · resets Thu 6pm"] },
+    state: { paneSeat: { t1: 'claude:c1' } },
+    accounts: (list) => ({
+      ...list,
+      rateLimits: {
+        ...list.rateLimits,
+        claude: list.claude.activeAccountId === 'c1' ? reading : list.rateLimits.claude,
+        inactiveClaudeAccounts: list.claude.activeAccountId === 'c1' ? [] : [{ accountId: 'c1', rateLimits: reading }]
+      }
+    })
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    const firstUntil = stored(w).health['claude:c1']?.cooldownUntil ?? 0
+    assert.ok(firstUntil > now, 'initial dated weekly cooldown active')
+
+    // Missing weekly meter MUST NOT clear a dated weekly cooldown.
+    w.advance(2 * MIN)
+    now += 2 * MIN
+    reading = {
+      provider: 'claude',
+      status: 'ok',
+      session: { usedPercent: 10, windowMinutes: 300, resetsAt: now + 3 * hour },
+      updatedAt: now,
+      usageMetadata: { readingAccount: { accountId: 'c1' } }
+    }
+    await w.rotator.accounts(true)
+    assert.ok((stored(w).health['claude:c1']?.cooldownUntil ?? 0) > now, 'unmetered weekly limit stays blocked')
+
+    // Newer reading with weekly meter present (same reset cycle) and <= 50% clears the first cooldown early (no >= 90% prior peak required).
+    w.advance(2 * MIN)
+    now += 2 * MIN
+    reading = {
+      provider: 'claude',
+      status: 'ok',
+      session: { usedPercent: 10, windowMinutes: 300, resetsAt: now + 3 * hour },
+      weekly: { usedPercent: 25, windowMinutes: 10080, resetsAt: firstUntil },
+      updatedAt: now,
+      usageMetadata: { readingAccount: { accountId: 'c1' } }
+    }
+    await w.rotator.accounts(true)
+    assert.equal(stored(w).health['claude:c1']?.cooldownUntil, undefined, 'first dated cooldown clears early when newer reading shows room')
+
+    // Repeat refusal inside the original block: switch back to c1 and hit the limit again on c1.
+    await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c1' } })
+    w.advance(2 * MIN)
+    now += 2 * MIN
+    w.panes.push({ terminalId: 't_repeat', agent: 'claude', state: 'done', sessionId: 's_repeat', workspaceId: 'w1', paneKey: 'pane-t_repeat' } as any)
+    ;(w.rotator as any).state.paneSeat['t_repeat'] = 'claude:c1'
+    w.tails['t_repeat'] = ["  ⎿  You've hit your weekly limit · resets Thu 6pm"]
+    await worker.emit('agent.status.changed', statusEvent('t_repeat'))
+    assert.ok((stored(w).health['claude:c1']?.cooldownUntil ?? 0) > now, 'repeat refusal cools c1 again')
+
+    // Even with a newer reading showing <= 50% (same reset cycle), the repeat refusal stands until reset.
+    w.advance(2 * MIN)
+    now += 2 * MIN
+    reading = {
+      provider: 'claude',
+      status: 'ok',
+      session: { usedPercent: 5, windowMinutes: 300, resetsAt: now + 3 * hour },
+      weekly: { usedPercent: 20, windowMinutes: 10080, resetsAt: firstUntil },
+      updatedAt: now,
+      usageMetadata: { readingAccount: { accountId: 'c1' } }
+    }
+    await w.rotator.accounts(true)
+    assert.ok((stored(w).health['claude:c1']?.cooldownUntil ?? 0) > now, 'repeat refusal inside original block is not cleared early again')
+  } finally {
+    await worker.deactivate()
+  }
+})

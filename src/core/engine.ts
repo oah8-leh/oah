@@ -753,6 +753,12 @@ export class Rotator {
    *  cooldown, kept in memory (falling back to parsing `SeatHealth.reason`) without changing
    *  persisted `SeatHealth` keys (Orca 1.4.324 #81247, #84263). */
   private readonly cooldownWindows = new Map<string, 'session' | 'weekly' | 'monthly'>()
+  /** Original `cooldownUntil` deadline of a `rate_limit` cooldown cleared early by a `<= 50 %`
+   *  room reading, so a repeat refusal inside that original block stands (Orca 1.4.325 #84963). */
+  private readonly refillClearedUntil = new Map<string, number>()
+  /** Seats whose current `rate_limit` cooldown is a repeat refusal inside an early-recovered block
+   *  and must not be cleared early by a `<= 50 %` room reading again (Orca 1.4.325 #84963). */
+  private readonly cooldownNoEarlyRoom = new Set<string>()
   /** Accounts that already refused the current interrupted turn/message for a session or pane
    *  (`seenKey` -> `scopedSeatKey` -> `until`), skipped until their limit resets, quota recovers,
    *  cooldown is cleared, or a new turn begins (Orca 1.4.324 #84263). */
@@ -2034,13 +2040,20 @@ export class Rotator {
    *     Orca 1.4.324 #81247), even without a cached prior peak.
    *  2. Sharp refill drop from >= 90 % to <= 20 % (e.g. Orca's "Use reset" credit on 5h while
    *     weekly stays > 20 %).
-   *  3. Plan-upgrade / recovery reading after the spent observation and cooldown start where
-   *     active windows are <= 50 % (Orca 1.4.322+ #80822); unnamed Claude refusals require both
-   *     5h and 7d windows present and <= 50 % (Orca 1.4.324 #84263).
+   *  3. Plan-upgrade / recovery reading after the refusal / spent observation where metered
+   *     windows are <= 50 % (Orca 1.4.322+ #80822, 1.4.325 #84963); dated limits require their
+   *     own meter present, unnamed Claude refusals require both 5h and 7d present (Orca 1.4.324
+   *     #84263), and a repeat refusal inside an early-recovered block stands (Orca 1.4.325 #84963).
    *  An expired window (`resetsAt <= now`) alone never unlocks an active cooldown (Orca 1.4.320
    *  #77788). Model-specific caps (`modelOut`) are never cleared here (#80203). */
   private clearCooldownOnRefill(seats: readonly Seat[], prevPeak: ReadonlyMap<string, { session: number; weekly: number; monthly: number; blocked: boolean; asOf: number }>, now: number, server?: string): boolean {
     let changed = false
+    for (const [k, until] of this.refillClearedUntil) {
+      if (until <= now) {
+        this.refillClearedUntil.delete(k)
+        this.cooldownNoEarlyRoom.delete(k)
+      }
+    }
     const livePct = (w: UsageWindow | undefined): number | undefined =>
       !w || isWindowExpired(w, now) ? undefined : w.usedPercent
     for (const seat of seats) {
@@ -2097,11 +2110,14 @@ export class Rotator {
         spent.some((x) => x.live !== undefined && x.live <= 20) &&
         spent.every((x) => (x.live !== undefined ? x.live <= 20 : isWindowExpired(x.w, now)))
       const spentAt = Math.max(prev?.asOf ?? 0, this.cooldownSpentAt.get(key) ?? 0)
+      const baselineAt = Math.max(spentAt, recordedAt)
       const hasCurrentWindow = windows.some((x) => x.live !== undefined)
       const spentConfirmedLow =
         spent.length === 0 ||
         (spent.some((x) => x.live !== undefined && x.live <= 50) &&
           spent.every((x) => (x.live !== undefined ? x.live <= 50 : isWindowExpired(x.w, now))))
+      const knownWindowOk =
+        !knownWindow || (livePct(u[knownWindow]) !== undefined && livePct(u[knownWindow])! <= 50)
       const unnamedClaudeOk =
         seat.provider !== 'claude' ||
         !!knownWindow ||
@@ -2110,15 +2126,24 @@ export class Rotator {
           livePct(u.weekly) !== undefined &&
           livePct(u.weekly)! <= 50)
       const upgradedRefill =
-        spentAt > 0 &&
+        baselineAt > 0 &&
         hasCurrentWindow &&
         spentConfirmedLow &&
+        knownWindowOk &&
         unnamedClaudeOk &&
-        readingAt > Math.max(spentAt, recordedAt) &&
+        !this.cooldownNoEarlyRoom.has(key) &&
+        readingAt > baselineAt &&
         windows.every((x) => (x.live ?? 0) <= 50)
       if (!earlyReset && !sharpRefill && !upgradedRefill) continue
       this.clearSeatTurnRefusals(key)
       if (!cooling) continue
+      const prevUntil = h!.cooldownUntil!
+      if (earlyReset || sharpRefill) {
+        this.refillClearedUntil.delete(key)
+        this.cooldownNoEarlyRoom.delete(key)
+      } else if (prevUntil > now) {
+        this.refillClearedUntil.set(key, prevUntil)
+      }
       delete h!.cooldownUntil
       delete h!.reason
       this.cooldownRecordedAt.delete(key)
@@ -3604,9 +3629,21 @@ export class Rotator {
       await this.save()
       return
     }
+    const clearedUntil = this.refillClearedUntil.get(stored)
+    const repeatAfterEarlyRoom = reason === 'rate_limit' && clearedUntil !== undefined && clearedUntil > now
+    if (clearedUntil !== undefined && clearedUntil <= now) {
+      this.refillClearedUntil.delete(stored)
+      this.cooldownNoEarlyRoom.delete(stored)
+    }
     const strikes = strikesOf(prev, now) + (strike ? 1 : 0)
     const guess = guessMs ?? (reason === 'auth' ? 12 * 3_600_000 : strike ? blindCooldownMs(config, strikes) : config.defaultCooldownMinutes * 60_000)
-    const until = stillCooling && realReset === undefined ? Math.max(prev!.cooldownUntil!, now + guess) : (realReset ?? now + guess)
+    let until = stillCooling && realReset === undefined ? Math.max(prev!.cooldownUntil!, now + guess) : (realReset ?? now + guess)
+    if (repeatAfterEarlyRoom) {
+      this.cooldownNoEarlyRoom.add(stored)
+      if (realReset === undefined) until = Math.max(until, clearedUntil)
+    } else if (!stillCooling) {
+      this.cooldownNoEarlyRoom.delete(stored)
+    }
     const next = cooled(prev, now, until, text, reason === 'auth')
     if (strike) {
       next.strikes = strikes
@@ -7236,6 +7273,8 @@ export class Rotator {
     this.cooldownRecordedAt.delete(key)
     this.cooldownSpentAt.delete(key)
     this.cooldownWindows.delete(key)
+    this.refillClearedUntil.delete(key)
+    this.cooldownNoEarlyRoom.delete(key)
     this.clearSeatTurnRefusals(key)
     // A model's own limit noted on it too: the account counts as free again, for every model.
     if (this.state.modelOut) delete this.state.modelOut[key]
