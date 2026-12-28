@@ -874,3 +874,157 @@ test('OahDaemon security: rejects invalid bridge token, flag-like terminalId, an
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Orca 1.4.326 (#85163): checks unread/stale blocked accounts via Live quota before reporting all-out and throttles repeat rereads', async () => {
+  let now = 2_000_000_000
+  const staleAt = now - 2 * 3_600_000
+  const selected: string[] = []
+  let probeCalls = 0
+  let c2Refilled = true
+  let activeCodex = 'c1'
+
+  let activeAgents = [{ terminalId: 't1', agent: 'codex', state: 'done', sessionId: 's1' }]
+  const cli: Cli = {
+    ...fakeCli(),
+    orcaSwitchesChatsAtLimit: async () => true,
+    listAccounts: async () => ({
+      codex: {
+        activeAccountId: activeCodex,
+        accounts: [
+          { id: 'c1', email: 'c1@example.com' },
+          { id: 'c2', email: 'c2@example.com' }
+        ]
+      },
+      rateLimits: {
+        codex: {
+          provider: 'codex',
+          status: 'ok',
+          updatedAt: now,
+          session: { usedPercent: 100, resetsAt: now + 3 * 3_600_000 },
+          weekly: { usedPercent: 40, resetsAt: now + 5 * 86_400_000 },
+          usageMetadata: { readingAccount: { accountId: activeCodex } }
+        },
+        inactiveCodexAccounts: [
+          {
+            accountId: activeCodex === 'c1' ? 'c2' : 'c1',
+            rateLimits: {
+              provider: 'codex',
+              status: 'ok',
+              updatedAt: staleAt,
+              session: { usedPercent: 100, resetsAt: now + 3 * 3_600_000 },
+              weekly: { usedPercent: 100, resetsAt: now + 4 * 86_400_000 },
+              usageMetadata: { readingAccount: { accountId: activeCodex === 'c1' ? 'c2' : 'c1' } }
+            }
+          }
+        ]
+      }
+    }),
+    select: async (_provider, accountId) => {
+      selected.push(accountId)
+      activeCodex = accountId
+      return { keptRunningSessions: false }
+    },
+    closeTerminal: async (terminalId) => {
+      activeAgents = activeAgents.filter((a) => a.terminalId !== terminalId)
+    },
+    draft: async () => '',
+    visibleTerminals: async () => []
+  }
+
+  const host: HostLike = {
+    call: async (method: string, params?: any) => {
+      if (method === 'workspace.list') return { workspaces: [{ id: 'w1', name: 'main', path: '/tmp/w1', hostId: 'local' }] }
+      if (method === 'workspace.readContext') return { workspaceId: 'w1', terminals: activeAgents.map((a) => ({ id: a.terminalId })) }
+      if (method === 'agents.list') return { agents: activeAgents }
+      if (method === 'terminal.read') {
+        return { lines: params?.terminalId === 't1' ? ["■ You've hit your usage limit. Try again in 3 hours."] : ['› '] }
+      }
+      if (method === 'terminal.close') {
+        activeAgents = activeAgents.filter((a) => a.terminalId !== params?.terminalId)
+        return {}
+      }
+      if (method === 'agent.resume') {
+        activeAgents = [{ terminalId: 't2', agent: 'codex', state: 'done', sessionId: 's1' }]
+        return { started: true, terminalId: 't2' }
+      }
+      return {}
+    }
+  }
+
+  let savedState: any = {
+    paused: false,
+    health: {
+      'codex:c2': { cooldownUntil: now + 4 * 3_600_000, reason: 'rate_limit: old', resetKnown: true }
+    },
+    paneSeat: { t1: 'codex:c1' },
+    seen: {},
+    apiRetries: {},
+    modelStep: {},
+    waiting: [],
+    history: []
+  }
+
+  const rotator = new Rotator({
+    cli,
+    host,
+    now: () => now,
+    sleep: async () => {},
+    loadState: async () => savedState,
+    saveState: async (s) => {
+      savedState = s
+    },
+    config: async () => ({ ...DEFAULT_CONFIG, activeTerminal: 'now', quotaLinks: ['codex:c1', 'codex:c2'] }),
+    log: () => {},
+    notify: async () => {},
+    publish: () => {},
+    loadUsage: async () => null,
+    saveUsage: async () => {},
+    readLive: async () => null,
+    loadSamples: async () => null,
+    saveSamples: async () => {},
+    refreshProfileQuota: async (_profiles, seats) => {
+      probeCalls++
+      await new Promise((r) => setTimeout(r, 15))
+      const c2 = seats.find((s) => s.key === 'codex:c2')
+      if (c2 && c2Refilled) {
+        c2.usage = {
+          known: true,
+          source: 'live',
+          origin: 'codex-profile',
+          updatedAt: now,
+          session: { usedPercent: 12, resetsAt: now + 3 * 3_600_000 },
+          weekly: { usedPercent: 20, resetsAt: now + 5 * 86_400_000 }
+        }
+      }
+    }
+  })
+
+  await rotator.init()
+  await rotator.onAgentStatus({ terminalId: 't1', workspaceId: 'w1', sessionId: 's1', state: 'done', receivedAt: now })
+  await rotator.directChecksSettled()
+
+  assert.ok(probeCalls >= 1, 'all-out check awaited direct quota probe')
+  assert.deepEqual(selected, ['c2'], 'recovered c2 was picked instead of reporting all accounts exhausted')
+  assert.deepEqual(rotator.state.waiting, [], 'session was not parked while c2 had room')
+  assert.equal(rotator.state.health['codex:c2']?.cooldownUntil, undefined, 'stale cooldown on c2 cleared after direct probe')
+
+  // Within the 5-minute reread cooldown, a second all-out limit on c2 does not trigger another forced reread pass.
+  c2Refilled = false
+  now += 60_000
+  activeAgents = [{ terminalId: 't2', agent: 'codex', state: 'done', sessionId: 's2' }]
+  const callsBefore = probeCalls
+  rotator.state.health['codex:c1'] = { cooldownUntil: now + 3 * 3_600_000, reason: 'rate_limit: spent', resetKnown: true }
+  rotator.state.paneSeat['t2'] = 'codex:c2'
+  await rotator.swap({ terminalId: 't2', workspaceId: 'w1', agent: 'codex', sessionId: 's2' }, 'rate_limit', ["■ You've hit your usage limit. Try again in 3 hours."], {
+    kind: 'rate_limit',
+    line: "■ You've hit your usage limit. Try again in 3 hours.",
+    fingerprint: 'codex|rate_limit|c2-out',
+    linesAfter: 0,
+    occurrences: 1,
+    resetsAt: now + 3 * 3_600_000
+  })
+  await rotator.directChecksSettled()
+  // Only the background direct check from swap's initial accountsFor ran (not a second synchronous reread).
+  assert.equal(probeCalls, callsBefore + 1)
+  assert.equal(rotator.state.waiting.length, 1, 'parks cleanly when no account recovers')
+})

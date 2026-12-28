@@ -12370,3 +12370,27 @@ test('Orca 1.4.325 (#84963): dated rate_limit cooldown clears early on a newer <
     await worker.deactivate()
   }
 })
+
+test('Orca 1.4.326 (#81516): Claude policy denial keeps the account uncooled while proved 403 token revocation hands off', async () => {
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: ['  ⎿  Your organization has disabled API key authentication · Please run /login'] },
+    claudeUsage: { session: 20, weekly: 20 },
+    state: { paneSeat: { t1: 'claude:c1' } }
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.equal(stored(w).health['claude:c1']?.cooldownUntil, undefined, 'policy denial must not cool a healthy Claude account')
+    assert.equal(w.cliCalls.filter((c) => c.startsWith('select ')).length, 0, 'policy denial must not trigger an account switch')
+
+    // Proved 403 revocation cools c1 and moves the session to c2.
+    w.tails['t1'] = ['  ⎿  API Error: 403 OAuth token has been revoked']
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.ok((stored(w).health['claude:c1']?.cooldownUntil ?? 0) > 1_000_000, 'proved revocation cools c1')
+    assert.ok(w.cliCalls.includes('select claude c2'), 'proved revocation hands off to c2')
+  } finally {
+    await worker.deactivate()
+  }
+})

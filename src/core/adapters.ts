@@ -50,6 +50,22 @@ const CLAUDE_LEGACY_LIMIT_LINE = /^Claude AI usage limit reached\|(\d{9,11})\s*$
 const CLAUDE_WRAPPED_HIT_LINE =
   /^You(?:'|\u2019)ve hit your (?:(?:session|5-hour|five-hour|weekly|7-day|seven-day|fable|opus|sonnet|haiku|usage|extra usage|(?:monthly )?spend) )?limit(?: ?[\u00b7\u2219] ?resets (?:(?:sun|mon|tue|wed|thu|fri|sat)[a-z]*\.?(?:,| at)? |[A-Z][a-z]{2} \d{1,2}(?:, \d{4})?(?:,| at) )?\d{1,2}(?::\d{2})? ?(?:am|pm)\b(?: \([^)]+\))?)?(?: ?[\u00b7\u2219] ?\/(?:usage-credits|upgrade)(?: [^\n\u00b7\u2219]+)?)?\.?$/i
 
+// Claude terminal auth-vs-refusal classification (Orca 1.4.326 #81516): policy denials, generic
+// HTTP 403 refusals, and upstream non-auth errors must leave a healthy account usable instead of
+// cooling it as signed out; only proved login loss, revocation, or org-access loss triggers auth.
+const CLAUDE_TERMINAL_POLICY_DENIAL = /\byour organization has disabled api key authentication\b/i
+const CLAUDE_403_SIGN_OUT =
+  /\b(?:oauth (?:access )?token has been revoked|account is no longer a member of the organization|this organization has been disabled)\b/i
+const CLAUDE_HTTP_403 = /\bAPI Error:\s*403\b|\(HTTP\s+403(?:[,)]|\b)/i
+const CLAUDE_UPSTREAM_NON_AUTH =
+  /<!doctype\s+html\b|<html\b|\ba web page, not an API reply\b|\bservice\s+(?:is\s+)?temporarily\s+unavailable\b|\b(?:bad gateway|gateway timeout|service unavailable|upstream (?:connect error|request timeout|error))\b/i
+
+function isClaudeAuthRefusal(text: string): boolean {
+  if (CLAUDE_TERMINAL_POLICY_DENIAL.test(text)) return true
+  if (CLAUDE_UPSTREAM_NON_AUTH.test(text)) return true
+  return CLAUDE_HTTP_403.test(text) && !CLAUDE_403_SIGN_OUT.test(text)
+}
+
 /** Unwraps a recognized Claude usage-limit line inside a CLI 429 wrapper (Orca 1.4.323 #81080,
  *  1.4.325 #88313). Returns `{ wrapped: false }` for ordinary lines, `{ wrapped: true, candidate }`
  *  for a valid wrapped limit, and `{ wrapped: true, candidate: null }` when the wrapper must be
@@ -90,7 +106,7 @@ const CLAUDE: Adapter = {
   rules: [
     {
       kind: 'auth',
-      re: /(OAuth token (has )?expired|Invalid API key|Please run \/login|authentication_error|not logged in)/i
+      re: /(OAuth token (?:has )?(?:expired|been revoked)|OAuth access token has been revoked|OAuth token revoked|Login expired|Login reached its time limit|Invalid authentication credentials|Account is no longer a member of the organization|This organization has been disabled|Invalid API key|Please run \/login|authentication_error|not logged in)/i
     },
     {
       kind: 'model_cap',
@@ -231,6 +247,7 @@ export function classify(provider: Provider, lines: readonly string[], now: numb
     }
     for (const rule of adapter.rules) {
       if (non429HttpTrailer && (rule.kind === 'rate_limit' || rule.kind === 'model_cap')) continue
+      if (provider === 'claude' && rule.kind === 'auth' && isClaudeAuthRefusal(ruleText)) continue
       const m = ruleText.match(rule.re)
       if (!m) continue
       const signal: Signal = {

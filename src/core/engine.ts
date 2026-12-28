@@ -629,6 +629,12 @@ export function scopedKey(server: string | undefined, key: string): string {
 /** How long a refresh by hand waits for Live quota's checks before answering with what it has
  *  (the rest arrive in the background). */
 const DIRECT_WAIT_MS = 10_000
+/** How old an account's reading may be before an all-exhausted limit switch re-checks it first
+ *  (Orca 1.4.326 #85163). */
+const ALL_OUT_STALE_MS = 30 * 60_000
+/** Minimum interval between automatic all-exhausted reread passes per host and provider
+ *  (Orca 1.4.326 #85163). */
+const ALL_OUT_REREAD_COOLDOWN_MS = 5 * 60_000
 
 export const DIRECT_GAP_MS: Record<Provider, number> = { claude: 15 * 60_000, codex: 10 * 60_000, antigravity: 10 * 60_000 }
 
@@ -763,6 +769,8 @@ export class Rotator {
    *  (`seenKey` -> `scopedSeatKey` -> `until`), skipped until their limit resets, quota recovers,
    *  cooldown is cleared, or a new turn begins (Orca 1.4.324 #84263). */
   private readonly turnRefusals = new Map<string, Map<string, number>>()
+  /** Last automatic all-out unread-account reread timestamp per scoped provider (Orca 1.4.326 #85163). */
+  private readonly lastAllOutRereadAt = new Map<string, number>()
   private readonly nativeChatWait = new Map<string, { seatKey: string; since: number }>()
   /** Claude terminal limits left to Orca for now (`orcaTerminalTurn`), by seen key. */
   private readonly orcaTerminalWait = new Map<string, OrcaTerminalWait>()
@@ -1721,9 +1729,20 @@ export class Rotator {
         // the background; a refresh by hand waits a little for them.
         const linked = new Set(links)
         const now = this.deps.now()
-        const gaps = parsed.seats.filter((seat) => linked.has(seat.key) && !orcaReadingFresh(seat, now))
+        const needsDirectProbe = (seat: Seat): boolean => {
+          if (!linked.has(seat.key)) return false
+          if (!orcaReadingFresh(seat, now)) return true
+          if (!directQuota) return false
+          const storedKey = scopedKey(server, seat.key)
+          const h = this.state.health[storedKey]
+          const cooling = !!h?.cooldownUntil && h.cooldownUntil > now
+          const recordedAt = this.cooldownRecordedAt.get(storedKey) ?? 0
+          return cooling && recordedAt > 0 && (seat.usage.updatedAt ?? 0) <= recordedAt
+        }
+        const gaps = parsed.seats.filter(needsDirectProbe)
+        const gapKeys = new Set(gaps.map((seat) => seat.key))
         for (const seat of parsed.seats) {
-          if (linked.has(seat.key) && orcaReadingFresh(seat, now)) this.directIssues.delete(seat.key)
+          if (linked.has(seat.key) && !gapKeys.has(seat.key)) this.directIssues.delete(seat.key)
         }
         if (gaps.length) {
           const run = this.runDirectChecks(raw, gaps, directQuota)
@@ -1864,6 +1883,16 @@ export class Rotator {
     const config = await this.config()
     const now = this.deps.now()
     const observed = await this.observePanes(current.rawSeats, now)
+    const prevPeak = new Map<string, { session: number; weekly: number; monthly: number; blocked: boolean; asOf: number }>()
+    for (const prevSeat of current.view.seats) {
+      const u = prevSeat.usage
+      if (!u.known) continue
+      const s = u.session?.usedPercent ?? 0
+      const w = u.weekly?.usedPercent ?? 0
+      const mo = u.monthly?.usedPercent ?? 0
+      const blocked = u.ordinaryUsageAllowed === false
+      if (Math.max(s, w, mo) >= 90 || blocked) prevPeak.set(prevSeat.key, { session: s, weekly: w, monthly: mo, blocked, asOf: u.updatedAt ?? u.asOf ?? 0 })
+    }
     const maxAgeMs = config.usageCacheMaxAgeHours * 3_600_000
     const activeSince = this.activeSinceFor(undefined)
     const nextSeats = current.rawSeats.map((rawSeat) => ({
@@ -1884,8 +1913,10 @@ export class Rotator {
     let sampled = false
     for (const seat of nextSeats) if (addSample(this.samples, seat, now)) sampled = true
     if (sampled) await this.deps.saveSamples(this.samples).catch(() => undefined)
+    const refilled = this.clearCooldownOnRefill(nextSeats, prevPeak, now, undefined)
+    const resetSupplied = this.resolveUnknownCooldownReset(nextSeats, prevPeak, now, undefined)
     const freed = this.clearLeftLow(nextSeats, now, undefined)
-    if (this.clearStrikesByReading(nextSeats, now, undefined) || freed) await this.save()
+    if (this.clearStrikesByReading(nextSeats, now, undefined) || freed || refilled || resetSupplied) await this.save()
     if (publishIfChanged && !this.server) this.publishNow()
     return true
   }
@@ -3793,11 +3824,11 @@ export class Rotator {
       }
       // Right after a move onto a seat without numbers, advice waits; only a real limit moves on.
       if (advisory && this.probation(pane.agent, this.deps.now(), pane.server)) return
-      const view = await this.accountsFor(pane.server, true)
-      const now = this.deps.now()
+      let view = await this.accountsFor(pane.server, true)
+      let now = this.deps.now()
       const at = this.locate(pane.terminalId, pane.agent, view)
       let from = at.seat
-      const active = view.seats.find((s) => s.key === view.active[pane.agent])
+      let active = view.seats.find((s) => s.key === view.active[pane.agent])
       let preferActive = false
       // The model the session runs, when known (its own banner names it, or the status line):
       // that model's own window counts for where the session goes and, with "change the
@@ -3828,21 +3859,21 @@ export class Rotator {
       const leave = advisory && from && ahead ? this.leaving(from, pane.server, config, now, model) : null
       const low = !!leave && leave.leave && !leave.assessment.over
       if (reason === 'threshold' && from) await this.coolOverThreshold(from, config, now, pane.server)
-      const chain = buildChain(view.seats, pane.agent, config)
+      let chain = buildChain(view.seats, pane.agent, config)
       /** The accounts with room for the session's model: known to have it, or (`unknownToo`) not
        *  known to be full in it. */
       const room = (unknownToo: boolean) => this.modelRoom(chain, model, now, unknownToo, pane.server, config)
-      const healthyActive =
+      const healthyActive = () =>
         // (Not when it is held out of rotation: selected by hand, it is still not one to pick.
         // Nor when the session's model is used up there.)
         preferActive && active && !heldOut(active, config) && isEligible(active, this.healthOf(active.key, pane.server), now, config) && (!model || room(true).has(active.key))
           ? active
           : null
-      const context = ahead && config.strategy === 'smart' ? await this.smartContext(pane.agent, view, pane.server, now, model) : undefined
+      let context = ahead && config.strategy === 'smart' ? await this.smartContext(pane.agent, view, pane.server, now, model) : undefined
       // The fresh reading may show the account is fine after all (its window reset since the
       // cached one): then there is nothing to leave.
       if (leave && !leave.leave) return
-      const refused = reason === 'rate_limit' ? this.standingRefused(pane, now) : undefined
+      let refused = reason === 'rate_limit' ? this.standingRefused(pane, now) : undefined
       const pick = (restrict: ReadonlySet<string> | undefined) =>
         pickNext(chain, from?.key, this.healthOn(pane.server), config, now, {
           mode: reason === 'manual' ? 'manual' : advisory ? 'advisory' : 'hard',
@@ -3853,6 +3884,13 @@ export class Rotator {
           ...(restrict ? { only: restrict } : {}),
           ...(refused ? { refused } : {})
         })
+      const selectTarget = (): Seat | null => {
+        const picked =
+          healthyActive() ??
+          (model || capped ? (pick(room(false)) ?? pick(room(true)) ?? (capped || advisory ? null : pick(undefined))) : pick(undefined))
+        // Only ever another account of the same service.
+        return picked && picked.provider === pane.agent ? picked : null
+      }
       // A session known to run a model goes to an account known to have room in that model's own
       // bucket, then to one not known to be full in it: Orca seldom has the bucket of an account
       // not in use, and the bucket's own reset can be days away. An account that then shows the
@@ -3861,9 +3899,43 @@ export class Rotator {
       // model's own limit is handled as the setting says. A session that hit its model's limit,
       // and one that only leaves early, go nowhere that model is used up.
       // (A limit message that names no model is still a model's: the fullest bucket stands for it.)
-      const picked = healthyActive ?? (model || capped ? (pick(room(false)) ?? pick(room(true)) ?? (capped || advisory ? null : pick(undefined))) : pick(undefined))
-      // Only ever another account of the same service.
-      const target = picked && picked.provider === pane.agent ? picked : null
+      let target = selectTarget()
+      // Orca 1.4.326 (#85163): before reporting that every account is out of usage at a hard limit,
+      // check whether any skipped non-paused account lacks a current reading (missing, >30 min old,
+      // or older than its refusal) and wait up to DIRECT_WAIT_MS for Live quota to re-read it once.
+      if (!target && !advisory && reason !== 'manual' && !pane.server && config.directQuota && this.deps.refreshProfileQuota) {
+        const hasUnreadBlocked = chain.some((s) => {
+          if (s.key === from?.key || heldOut(s, config) || s.usage.reason === 'sign-in') return false
+          const blocked = !isEligible(s, this.healthOf(s.key, pane.server), now, config) || !!refused?.has(s.key)
+          if (!blocked) return false
+          const readingAt = s.usage.updatedAt ?? s.usage.asOf ?? 0
+          const recordedAt = this.cooldownRecordedAt.get(scopedKey(pane.server, s.key)) ?? 0
+          return (
+            !s.usage.known ||
+            s.usage.source !== 'live' ||
+            s.usage.origin === 'pane' ||
+            readingAt <= 0 ||
+            now - readingAt > ALL_OUT_STALE_MS ||
+            (recordedAt > 0 && readingAt <= recordedAt)
+          )
+        })
+        const rereadKey = scopedKey(pane.server, pane.agent)
+        if (hasUnreadBlocked && now - (this.lastAllOutRereadAt.get(rereadKey) ?? -Infinity) >= ALL_OUT_REREAD_COOLDOWN_MS) {
+          this.lastAllOutRereadAt.set(rereadKey, now)
+          view = await this.accountsFor(pane.server, true, false, true)
+          if (!(await this.allowed(pane.agent, pane.server))) return
+          const turnAfter = await this.turnState(pane)
+          if (turnAfter === 'gone') return
+          if (turnAfter === 'busy') return 'busy'
+          now = this.deps.now()
+          if (from) from = view.seats.find((s) => s.key === from!.key) ?? from
+          active = view.seats.find((s) => s.key === view.active[pane.agent])
+          chain = buildChain(view.seats, pane.agent, config)
+          context = ahead && config.strategy === 'smart' ? await this.smartContext(pane.agent, view, pane.server, now, model) : undefined
+          refused = reason === 'rate_limit' ? this.standingRefused(pane, now) : undefined
+          target = selectTarget()
+        }
+      }
       if (!target) {
         // A threshold is advice: with nowhere to go, the session keeps working where it is.
         if (advisory) return

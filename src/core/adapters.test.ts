@@ -508,3 +508,35 @@ test('Orca 1.4.325 (#88313): classify recognizes wrapped 429 limits with allowan
     assert.equal(classify('claude', rejected, now), null, rejected.join('\n'))
   }
 })
+
+test('Orca 1.4.326 (#81516): classify recognizes proved Claude sign-outs and ignores policy/403 refusals and upstream non-auth errors', () => {
+  const now = Date.parse('2026-12-28T12:00:00.000Z')
+  for (const signOut of [
+    '  ⎿  Not logged in · Please run /login',
+    '  ⎿  Login expired · Please run /login',
+    '  ⎿  OAuth token revoked · Please run /login',
+    '  ⎿  Login reached its time limit · Please run /login',
+    '  ⎿  API Error: 401 Invalid authentication credentials',
+    '  ⎿  API Error: 401 OAuth token has expired',
+    '  ⎿  API Error: 403 OAuth token has been revoked',
+    '  ⎿  API Error: 403 OAuth access token has been revoked',
+    '  ⎿  API Error: 403 Account is no longer a member of the organization',
+    '  ⎿  API Error: 403 Account is no longer a member of the organization associated with this token',
+    '  ⎿  API Error: 403 This organization has been disabled'
+  ]) {
+    assert.equal(classify('claude', [signOut], now)?.kind, 'auth', signOut)
+  }
+
+  for (const refusal of [
+    '  ⎿  Your organization has disabled API key authentication · Please run /login',
+    '  ⎿  API Error: 403 Your organization has disabled API key authentication · Please run /login',
+    '  ⎿  API Error: 403 Request denied by workspace policy · Please run /login',
+    '  ⎿  API Error: 403 authentication_error: request refused for this project'
+  ]) {
+    assert.equal(classify('claude', [refusal], now), null, refusal)
+  }
+
+  // Upstream gateway/5xx failures mentioning /login must not classify as auth (they fall through to api_error).
+  const upstream = classify('claude', ['  ⎿  API Error: 503 Service unavailable · Please run /login'], now)
+  assert.equal(upstream?.kind, 'api_error')
+})
