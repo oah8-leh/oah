@@ -61,7 +61,9 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
       const spent = (s.modelOut ?? []).filter((m) => m.until > now).map((m) => `  ${m.name} used up here (${span(m.until - now)})`).join('')
       const usage = s.usage?.known
         ? `5h ${pct(s.usage.session, now)}${resetTag(s.usage.session, now)} · week ${pct(s.usage.weekly, now)}${resetTag(s.usage.weekly, now)}${monthly}${models}`
-        : 'no usage yet'
+        : s.usage?.reason === 'no-subscription'
+          ? 'plan unavailable'
+          : 'no usage yet'
       // As the panel: a window with 10 % or less left is "drained", 20 % or less "low", ahead of
       // in use; an account used up by its reading alone is not on cooldown, and is not "ready".
       // Paused in Orca: said in place of "ready", and beside any other state.

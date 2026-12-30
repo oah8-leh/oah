@@ -62,8 +62,25 @@ export type ClaudeLogin = { email: string; organizationUuid?: string }
 /** One model's own usage window on an account, by the model's name (`fable`, `opus`, …). */
 export type ModelWindow = UsageWindow & { name: string }
 
+/** Paying again does not notify Orca/OAH, so an account without a plan gets another try a day
+ *  later (Orca 1.4.328 #94617). */
+export const CLAUDE_NO_PLAN_COOLDOWN_MS = 24 * 60 * 60 * 1000
+
+/** True when Claude refused this account's plan and its 24h skip window has not elapsed yet
+ *  (Orca 1.4.328 #94617), or Live quota directly observed `no-subscription`. */
+export function isPlanRefused(
+  usage: Pick<SeatUsage, 'reason' | 'planRefusedAt'> | undefined,
+  now: number,
+  directQuotaIssue?: Seat['directQuotaIssue']
+): boolean {
+  if (usage?.reason === 'no-subscription') {
+    return usage.planRefusedAt === undefined || now - usage.planRefusedAt < CLAUDE_NO_PLAN_COOLDOWN_MS
+  }
+  return directQuotaIssue?.reason === 'no-subscription'
+}
+
 /** Why Orca has no live numbers for an account right now. */
-export type UsageReason = 'stale-token' | 'rate-limited' | 'sign-in' | 'fetching' | 'not-reported' | 'no-usage-api' | 'error'
+export type UsageReason = 'stale-token' | 'rate-limited' | 'sign-in' | 'no-subscription' | 'fetching' | 'not-reported' | 'no-usage-api' | 'error'
 
 export type SeatUsage = {
   /** True when the plugin has numbers to go by: Orca's live ones, or a recent remembered reading. */
@@ -80,6 +97,8 @@ export type SeatUsage = {
   detail?: string
   /** When Orca retries a rate-limited fetch. */
   retryAt?: number
+  /** Claude: when the plan was refused, kept across repeated error responses (Orca 1.4.328 #94617). */
+  planRefusedAt?: number
   session?: UsageWindow
   weekly?: UsageWindow
   /** Provider monthly cap, for a service that reports one. */

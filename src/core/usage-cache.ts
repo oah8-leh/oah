@@ -306,6 +306,7 @@ export function resolve(
   if (current.reason) keep.reason = current.reason
   if (current.detail) keep.detail = current.detail
   if (current.retryAt) keep.retryAt = current.retryAt
+  if (current.planRefusedAt !== undefined) keep.planRefusedAt = current.planRefusedAt
   const cached = cachedEntry
   const upToDate = paneFresh || directFresh
   if (!cached || entryAge < 0 || (!upToDate && (maxAgeMs <= 0 || entryAge > maxAgeMs))) {

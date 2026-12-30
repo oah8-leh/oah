@@ -5,6 +5,7 @@ import {
   BLIND_COOLDOWN_CAP_MINUTES,
   STRIKE_TTL_MS,
   effectiveUsedPercent,
+  isPlanRefused,
   windowForLimitType,
   type CircuitState,
   type Config,
@@ -96,6 +97,7 @@ export function circuitState(health: SeatHealth | undefined, now: number): Circu
 export function isEligible(seat: Seat, health: SeatHealth | undefined, now: number, config?: Config): boolean {
   if (circuitState(health, now) === 'open') return false
   if (seat.usage.reason === 'sign-in') return false
+  if (isPlanRefused(seat.usage, now, seat.directQuotaIssue)) return false
   return !exhausted(seat, now, config)
 }
 
@@ -326,6 +328,7 @@ export function earliestReset(
   for (const s of chain) {
     if (heldOut(s, config) && s.key !== own) continue
     if (s.usage.reason === 'sign-in' && s.key !== own) continue
+    if (isPlanRefused(s.usage, now, s.directQuotaIssue) && s.key !== own) continue
     const windowTimes = [
       s.usage.session && s.usage.session.usedPercent >= 100 ? s.usage.session.resetsAt : null,
       s.usage.weekly && s.usage.weekly.usedPercent >= 100 ? s.usage.weekly.resetsAt : null,

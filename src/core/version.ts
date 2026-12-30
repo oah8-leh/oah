@@ -1,2 +1,2 @@
 // Single version constant shared by the `oah` CLI, `oahd` daemon, and thin Orca plugin.
-export const VERSION = '0.26.5'
+export const VERSION = '0.26.6'

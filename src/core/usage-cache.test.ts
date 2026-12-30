@@ -504,3 +504,85 @@ test('fresh live reading with already-past session reset projects to 0 % reset e
   assert.deepEqual(resolved.session, { usedPercent: 0, resetsAt: null, reset: true })
   assert.deepEqual(resolved.weekly, { usedPercent: 35, resetsAt: T0 + 24 * HOUR })
 })
+
+test('Orca 1.4.328 (#94617, #94763): parses Claude no-subscription with planRefusedAt/re-auth and Antigravity 3P latest-reset tie-break', () => {
+  const raw = {
+    claude: {
+      activeAccountId: 'c1',
+      accounts: [
+        { id: 'c1', email: 'active@example.test', lastAuthenticatedAt: T0 - 2 * HOUR },
+        { id: 'c2', email: 'ended@example.test', lastAuthenticatedAt: T0 - 2 * HOUR },
+        { id: 'c3', email: 'reauthed@example.test', lastAuthenticatedAt: T0 - 10 * 60_000 }
+      ]
+    },
+    antigravity: {
+      selectedAccountId: 'ag1',
+      accounts: [{ id: 'ag1', email: 'ag@example.test' }]
+    },
+    rateLimits: {
+      claude: {
+        provider: 'claude',
+        status: 'error',
+        error: 'OAuth subscription refused.',
+        updatedAt: T0,
+        usageMetadata: { failureKind: 'no-subscription', planRefusedAt: T0 - HOUR, readingAccount: { accountId: 'c1' } }
+      },
+      inactiveClaudeAccounts: [
+        {
+          accountId: 'c2',
+          rateLimits: {
+            provider: 'claude',
+            status: 'error',
+            error: 'OAuth subscription refused.',
+            updatedAt: T0,
+            usageMetadata: { failureKind: 'no-subscription', planRefusedAt: T0 - 30 * 60_000 }
+          }
+        },
+        {
+          accountId: 'c3',
+          rateLimits: {
+            provider: 'claude',
+            status: 'error',
+            error: 'OAuth subscription refused.',
+            updatedAt: T0,
+            // Refused before re-authentication -> stale refusal ignored.
+            usageMetadata: { failureKind: 'no-subscription', planRefusedAt: T0 - HOUR }
+          }
+        }
+      ],
+      antigravity: {
+        provider: 'antigravity',
+        status: 'ok',
+        updatedAt: T0,
+        buckets: [
+          { id: 'gemini-5h', usedPercent: 10, resetsAt: T0 + 2 * HOUR },
+          { id: 'gemini-weekly', usedPercent: 20, resetsAt: T0 + 5 * 24 * HOUR },
+          { id: '3p-5h', usedPercent: 100, resetsAt: T0 + 4 * HOUR },
+          { id: '3p-weekly', usedPercent: 100, resetsAt: T0 + HOUR }
+        ]
+      }
+    }
+  }
+
+  const view = parseAccounts(raw)
+  const c1 = view.seats.find((s) => s.key === 'claude:c1')!
+  const c2 = view.seats.find((s) => s.key === 'claude:c2')!
+  const c3 = view.seats.find((s) => s.key === 'claude:c3')!
+  assert.equal(c1.usage.reason, 'no-subscription')
+  assert.equal(c1.usage.planRefusedAt, T0 - HOUR)
+  assert.equal(c2.usage.reason, 'no-subscription')
+  assert.equal(c2.usage.planRefusedAt, T0 - 30 * 60_000)
+  assert.equal(c3.usage.reason, 'not-reported', 'plan refusal older than lastAuthenticatedAt is ignored')
+
+  // Cache resolution preserves no-subscription and planRefusedAt even when cached numbers exist.
+  const cache = emptyUsageCache()
+  cache.seats['claude:c2'] = { asOf: T0 - 2 * HOUR, sig: 'old', session: { usedPercent: 10, resetsAt: T0 + 3 * HOUR } }
+  const resolved = resolve(c2, cache, T0, WEEK, {})
+  assert.equal(resolved.reason, 'no-subscription')
+  assert.equal(resolved.planRefusedAt, T0 - 30 * 60_000)
+
+  // #94763: when both 3P windows are 100 %, pick the one that resets last (here 3p-5h at +4h > 3p-weekly at +1h).
+  const ag1 = view.seats.find((s) => s.key === 'antigravity:ag1')!
+  assert.equal(ag1.usage.model?.name, 'Claude and GPT 5h')
+  assert.equal(ag1.usage.model?.resetsAt, T0 + 4 * HOUR)
+})

@@ -116,6 +116,20 @@ function retryAfter(response: Response, now: number): number {
   return Number.isFinite(retryAt) ? retryAt : 0
 }
 
+/** Classifies a non-OK Claude OAuth profile/usage HTTP response (Orca 1.4.328 #94617). */
+export async function classifyClaudeOAuthHttpError(response: Response, now: number): Promise<SeatUsage> {
+  if (response.status === 429) {
+    return { known: false, reason: 'rate-limited', retryAt: retryAfter(response, now) }
+  }
+  if (response.status === 403) {
+    const body = (await response.json().catch(() => null)) as Json | null
+    if (body?.error?.details?.error_code === 'oauth_not_allowed_for_organization') {
+      return { known: false, reason: 'no-subscription', planRefusedAt: now, detail: 'OAuth subscription refused.' }
+    }
+  }
+  return { known: false, reason: response.status === 401 || response.status === 403 ? 'stale-token' : 'error' }
+}
+
 /** Asks one saved Claude account for its usage with its saved sign-in, after checking the sign-in
  *  is that account's (email and organization). An expired sign-in is not renewed here: `renew`
  *  runs Claude Code's own `/usage` for the account, which renews it the way Claude Code always
@@ -141,10 +155,7 @@ async function probeClaudeProfile(home: string, email: string, org: string, now:
         redirect: 'error',
         signal
       })
-      if (response.status === 429) {
-        return { known: false, reason: 'rate-limited', retryAt: retryAfter(response, now()) }
-      }
-      if (!response.ok) return { known: false, reason: response.status === 401 || response.status === 403 ? 'stale-token' : 'error' }
+      if (!response.ok) return classifyClaudeOAuthHttpError(response, now())
       const result = await response.json() as Json
       if (endpoint === 'usage') return parseClaudeOAuthQuota(result, now())
       if (result.account?.email?.toLowerCase() !== email.toLowerCase() || result.organization?.uuid !== org) {
@@ -173,7 +184,17 @@ export function parseAntigravityQuota(payload: Json, now: number): SeatUsage {
   const session = gemini5h ?? paid5h
   const weekly = buckets.get('gemini-weekly') ?? buckets.get('3p-weekly')
   const paidWeekly = buckets.get('3p-weekly')
-  const fullerPaid = paidWeekly && paid5h ? (paid5h.usedPercent > paidWeekly.usedPercent ? paid5h : paidWeekly) : (paidWeekly ?? paid5h)
+  // Orca 1.4.328 (#94763): when both 3P windows are spent (100 %), pick the one that resets last.
+  const fullerPaid =
+    paidWeekly && paid5h
+      ? paid5h.usedPercent >= 100 && paidWeekly.usedPercent >= 100
+        ? typeof paid5h.resetsAt === 'number' && (typeof paidWeekly.resetsAt !== 'number' || paid5h.resetsAt > paidWeekly.resetsAt)
+          ? paid5h
+          : paidWeekly
+        : paid5h.usedPercent > paidWeekly.usedPercent
+          ? paid5h
+          : paidWeekly
+      : (paidWeekly ?? paid5h)
   const model = fullerPaid && weekly !== fullerPaid ? { ...fullerPaid, name: fullerPaid === paid5h ? 'Claude and GPT 5h' : 'Claude and GPT weekly' } : undefined
   return {
     known: !!(session || weekly),
@@ -244,7 +265,10 @@ function antigravityNativeQuota(now: () => number, backoff: QuotaBackoff) {
       }
     }
     if (now() >= Math.max(blockedUntil, nextCheck.get(seat.key) ?? 0)) {
-      nextCheck.set(seat.key, now() + PROFILE_QUOTA_MAX_AGE)
+      // Orca 1.4.328 (#87226): stamp `updatedAt` with when the usage check started so a probe
+      // begun before a quota refusal cannot clear the cooldown afterward.
+      const startedAt = now()
+      nextCheck.set(seat.key, startedAt + PROFILE_QUOTA_MAX_AGE)
       try {
         const secret = await readKeychainSecret('gemini', antigravityKeychainAccount())
         const prefix = 'go-keyring-base64:'
@@ -285,7 +309,7 @@ function antigravityNativeQuota(now: () => number, backoff: QuotaBackoff) {
           recordFailure(response)
           return
         }
-        const usage = parseAntigravityQuota(await response.json() as Json, now())
+        const usage = parseAntigravityQuota(await response.json() as Json, startedAt)
         if (usage.known) {
           last = { subject: sub, usage }
           issues.delete(seat.key)
@@ -475,7 +499,7 @@ export function managedProfileQuota(now: () => number, persisted: {
         seat.directQuotaIssue = { reason: 'rate-limited', retryAt: blockedUntil }
         continue
       }
-      const authFailure = prev?.issue?.reason === 'sign-in' || prev?.issue?.reason === 'stale-token'
+      const authFailure = prev?.issue?.reason === 'sign-in' || prev?.issue?.reason === 'stale-token' || prev?.issue?.reason === 'no-subscription'
       const authenticatedAt = toMs(profile.lastAuthenticatedAt)
       const canRetrySignIn = !!prev && authFailure && (
         (authenticatedAt !== null && authenticatedAt > prev.checkedAt) ||
@@ -508,7 +532,7 @@ export function managedProfileQuota(now: () => number, persisted: {
           // problem (it does not go away in a minute), whatever the numbers said.
           const mismatch = result.accountId !== undefined && result.accountId !== expectedId
           const reason = mismatch ? (result.usage.known ? 'sign-in' : (result.usage.reason ?? 'sign-in')) : result.usage.known ? undefined : (result.usage.reason ?? 'not-reported')
-          const delay = claude || reason === 'rate-limited' || reason === 'sign-in' || reason === 'stale-token'
+          const delay = claude || reason === 'rate-limited' || reason === 'sign-in' || reason === 'stale-token' || reason === 'no-subscription'
             ? interval
             : PROFILE_QUOTA_RETRY
           const checkedAt = now()

@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import type { Seat } from '../core/types.ts'
-import { antigravityKeychainAccount, directQuotaUnavailable, managedProfileQuota, parseCodexUsage, probeClaudeUsage, parseAntigravityQuota, parseClaudeOAuthQuota, parseClaudeUsageJson } from './probes.ts'
+import { antigravityKeychainAccount, classifyClaudeOAuthHttpError, directQuotaUnavailable, managedProfileQuota, parseCodexUsage, probeClaudeUsage, parseAntigravityQuota, parseClaudeOAuthQuota, parseClaudeUsageJson } from './probes.ts'
 
 test('a saved quota retry blocks a manual check in a fresh quota reader', async () => {
   const home = mkdtempSync(join(tmpdir(), 'oah-quota-retry-'))
@@ -406,4 +406,45 @@ test('Orca 1.4.324 (#83207, #83033, #83697): probeClaudeUsage strips external-au
     }
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('Orca 1.4.328 (#94763): parseAntigravityQuota picks the spent 3P window that resets last', () => {
+  const quota = parseAntigravityQuota(
+    {
+      groups: [
+        {
+          buckets: [
+            { bucketId: 'gemini-5h', remainingFraction: 0.8, resetTime: '2026-12-30T15:00:00Z' },
+            { bucketId: 'gemini-weekly', remainingFraction: 0.7, resetTime: '2027-01-04T00:00:00Z' },
+            { bucketId: '3p-5h', remainingFraction: 0, resetTime: '2026-12-30T18:00:00Z' },
+            { bucketId: '3p-weekly', remainingFraction: 0, resetTime: '2026-12-30T14:00:00Z' }
+          ]
+        }
+      ]
+    },
+    Date.parse('2026-12-30T12:00:00Z')
+  )
+  assert.equal(quota.model?.name, 'Claude and GPT 5h')
+  assert.equal(quota.model?.resetsAt, Date.parse('2026-12-30T18:00:00Z'))
+})
+
+test('Orca 1.4.328 (#94617): classifyClaudeOAuthHttpError distinguishes 403 oauth_not_allowed_for_organization from stale-token', async () => {
+  const now = 1_790_000_000_000
+  const noPlanRes = new Response(
+    JSON.stringify({
+      error: {
+        type: 'permission_error',
+        message: 'OAuth is not allowed for this organization.',
+        details: { error_code: 'oauth_not_allowed_for_organization' }
+      }
+    }),
+    { status: 403, headers: { 'Content-Type': 'application/json' } }
+  )
+  const noPlan = await classifyClaudeOAuthHttpError(noPlanRes, now)
+  assert.equal(noPlan.known, false)
+  assert.equal(noPlan.reason, 'no-subscription')
+  assert.equal(noPlan.planRefusedAt, now)
+
+  const generic403 = new Response(JSON.stringify({ error: { message: 'Forbidden' } }), { status: 403 })
+  assert.equal((await classifyClaudeOAuthHttpError(generic403, now)).reason, 'stale-token')
 })

@@ -60,7 +60,18 @@ const CLAUDE_HTTP_403 = /\bAPI Error:\s*403\b|\(HTTP\s+403(?:[,)]|\b)/i
 const CLAUDE_UPSTREAM_NON_AUTH =
   /<!doctype\s+html\b|<html\b|\ba web page, not an API reply\b|\bservice\s+(?:is\s+)?temporarily\s+unavailable\b|\b(?:bad gateway|gateway timeout|service unavailable|upstream (?:connect error|request timeout|error))\b/i
 
+// Claude ended-plan / no-subscription refusal (Orca 1.4.328 #94617): the login itself works, but
+// Claude refuses every turn because its plan ended or a payment is past due.
+export const CLAUDE_NO_SUBSCRIPTION =
+  /\b(?:oauth_org_not_allowed|oauth_not_allowed_for_organization)\b|claude code can(?:'|\u2019)t use your claude subscription/i
+
+// Codex wrapped safety refusal (Orca 1.4.328 #89040): a safety policy refusal wrapped in a stream
+// disconnect message is not a transient API error and must not be auto-retried.
+const CODEX_WRAPPED_SAFETY_REFUSAL =
+  /\bstream disconnected before completion: [\w.:/-]{1,128} refused this request \(safety filter: (?:cyber_policy|bio_policy)(?: \u2014 |\))/i
+
 function isClaudeAuthRefusal(text: string): boolean {
+  if (CLAUDE_NO_SUBSCRIPTION.test(text)) return false
   if (CLAUDE_TERMINAL_POLICY_DENIAL.test(text)) return true
   if (CLAUDE_UPSTREAM_NON_AUTH.test(text)) return true
   return CLAUDE_HTTP_403.test(text) && !CLAUDE_403_SIGN_OUT.test(text)
@@ -106,7 +117,7 @@ const CLAUDE: Adapter = {
   rules: [
     {
       kind: 'auth',
-      re: /(OAuth token (?:has )?(?:expired|been revoked)|OAuth access token has been revoked|OAuth token revoked|Login expired|Login reached its time limit|Invalid authentication credentials|Account is no longer a member of the organization|This organization has been disabled|Invalid API key|Please run \/login|authentication_error|not logged in)/i
+      re: /(OAuth token (?:has )?(?:expired|been revoked)|OAuth access token has been revoked|OAuth token revoked|Login expired|Login reached its time limit|Invalid authentication credentials|Account is no longer a member of the organization|This organization has been disabled|oauth_org_not_allowed|oauth_not_allowed_for_organization|Claude Code can(?:'|\u2019)t use your Claude subscription|Invalid API key|Please run \/login|authentication_error|not logged in)/i
     },
     {
       kind: 'model_cap',
@@ -248,6 +259,7 @@ export function classify(provider: Provider, lines: readonly string[], now: numb
     for (const rule of adapter.rules) {
       if (non429HttpTrailer && (rule.kind === 'rate_limit' || rule.kind === 'model_cap')) continue
       if (provider === 'claude' && rule.kind === 'auth' && isClaudeAuthRefusal(ruleText)) continue
+      if (provider === 'codex' && rule.kind === 'api_error' && CODEX_WRAPPED_SAFETY_REFUSAL.test(ruleText)) continue
       const m = ruleText.match(rule.re)
       if (!m) continue
       const signal: Signal = {

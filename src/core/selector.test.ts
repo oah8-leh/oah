@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import { parseAccounts } from './accounts.ts'
 import { activeTerminalsIn, chatsOf, conversationOf, shownTerminalsIn, terminalAgentsOf, worktreeSelector } from './cli.ts'
 import { accountList } from '../fixtures'
-import { blindCooldownMs, buildChain, earliestReset, enoughGap, heldOut, heldOutKey, heldOutList, pickNext, preferredOver, strikesOf, tier } from './selector.ts'
+import { blindCooldownMs, buildChain, earliestReset, enoughGap, heldOut, heldOutKey, heldOutList, isEligible, pickNext, preferredOver, strikesOf, tier } from './selector.ts'
 import { DEFAULT_CONFIG, SMART_CONFIG, type Config, type Seat, type SeatHealth } from './types.ts'
 
 const NOW = 1_000_000
@@ -603,4 +603,52 @@ test('earliestReset honors Codex ordinaryUsageAllowed === false even with sub-10
   // Without rateLimitReachedType, falls back to earliest future window reset.
   const untyped: Seat = { ...blocked, usage: { ...blocked.usage, rateLimitReachedType: undefined } }
   assert.equal(earliestReset([untyped], {}, NOW), NOW + 2 * HOUR)
+})
+
+test('Orca 1.4.328 (#94617): skips Claude accounts with no-subscription for 24h and retries them afterward', () => {
+  const day = 24 * HOUR
+  const current: Seat = {
+    key: 'claude:c1',
+    provider: 'claude',
+    accountId: 'c1',
+    label: 'c1',
+    active: true,
+    usage: { known: true, session: { usedPercent: 100, resetsAt: NOW + 2 * HOUR } }
+  }
+  const endedPlan: Seat = {
+    key: 'claude:c2',
+    provider: 'claude',
+    accountId: 'c2',
+    label: 'c2',
+    active: false,
+    usage: { known: false, source: 'unknown', reason: 'no-subscription', planRefusedAt: NOW - HOUR }
+  }
+  const directEndedPlan: Seat = {
+    key: 'claude:c3',
+    provider: 'claude',
+    accountId: 'c3',
+    label: 'c3',
+    active: false,
+    usage: { known: false, source: 'unknown', reason: 'not-reported' },
+    directQuotaIssue: { reason: 'no-subscription', retryAt: NOW + 15 * 60_000 }
+  }
+  const healthy: Seat = {
+    key: 'claude:c4',
+    provider: 'claude',
+    accountId: 'c4',
+    label: 'c4',
+    active: false,
+    usage: { known: true, session: { usedPercent: 20, resetsAt: NOW + 4 * HOUR } }
+  }
+  const config = cfg({ strategy: 'drain', chain: 'claude:c1, claude:c2, claude:c3, claude:c4' })
+  assert.equal(isEligible(endedPlan, undefined, NOW, config), false)
+  assert.equal(isEligible(directEndedPlan, undefined, NOW, config), false)
+  assert.equal(pickNext([current, endedPlan, directEndedPlan, healthy], current.key, {}, config, NOW)?.key, 'claude:c4')
+  // earliestReset ignores ended-plan seats (other than `own`).
+  assert.equal(
+    earliestReset([current, endedPlan], { 'claude:c2': { cooldownUntil: NOW + 30 * 60_000 } }, NOW, config),
+    NOW + 2 * HOUR
+  )
+  // After 24h from planRefusedAt, the account becomes eligible for another try.
+  assert.equal(isEligible(endedPlan, undefined, NOW + day, config), true)
 })

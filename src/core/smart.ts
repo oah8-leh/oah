@@ -8,7 +8,7 @@
 // - `explain`: the reason for a move, for the history and the notification.
 import { bucketFor, modelName, sameModel } from './models.ts'
 import { ACCOUNT_WINDOWS, RUNWAY_MAX_AGE_MS, rateOf, runwayOf, sampledModel, weeklyPace, type Sample, type SeatSamples, type WindowName } from './usage-history.ts'
-import { effectiveUsedPercent, isWindowExpired, type Config, type Seat, type SeatHealth, type UsageWindow } from './types.ts'
+import { effectiveUsedPercent, isPlanRefused, isWindowExpired, type Config, type Seat, type SeatHealth, type UsageWindow } from './types.ts'
 
 const MIN = 60_000
 const HOUR = 60 * MIN
@@ -110,7 +110,7 @@ function pacedWindows(samples: readonly Sample[], model: string | undefined, wit
  * with the policy `rotate` ("change the account": early, like the weekly window).
  */
 export function assess(
-  seat: Pick<Seat, 'usage'>,
+  seat: Pick<Seat, 'usage'> & { directQuotaIssue?: Seat['directQuotaIssue'] },
   health: SeatHealth | undefined,
   samples: readonly Sample[],
   config: Config,
@@ -126,7 +126,7 @@ export function assess(
   const runway = runwayOf(samples, now, 1, pacedWindows(samples, model, rotateModel))
   const base = { left, rate, runwayMs: runway?.ms ?? null }
   const cooling = !!health?.cooldownUntil && health.cooldownUntil > now
-  if (u.reason === 'sign-in') return { ...base, state: 'out', over: false }
+  if (u.reason === 'sign-in' || isPlanRefused(u, now, seat.directQuotaIssue)) return { ...base, state: 'out', over: false }
   if (!u.known) return { ...base, state: cooling ? 'out' : 'unknown', over: false }
   const session = current(u.session, now)
   const weekly = current(u.weekly, now)

@@ -436,6 +436,8 @@ function reasonText(seat: { usage: Snapshot['seats'][number]['usage']; active: b
       return 'Updates the next time this account runs.'
     case 'sign-in':
       return 'Sign in to this account again in Orca.'
+    case 'no-subscription':
+      return 'Claude plan has ended or is unavailable for this account.'
     case 'rate-limited':
       return 'Usage check is throttled for now; the account itself may be fine.'
     case 'fetching':
@@ -645,7 +647,9 @@ function DirectIssue({ seat, now }: { seat: SeatRow; now: number }) {
         ? `Live quota: sign-in expired; it updates once ${name} renews it.`
         : issue.reason === 'sign-in'
           ? 'Live quota: no matching saved sign-in for this account.'
-          : issue.reason === 'native-sign-in-required'
+          : issue.reason === 'no-subscription'
+            ? 'Live quota: Claude plan has ended or is unavailable for this account.'
+            : issue.reason === 'native-sign-in-required'
             ? `Live quota: sign in to this account in ${name} first.`
             : issue.reason === 'no-usage-api'
               ? null

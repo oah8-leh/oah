@@ -1,6 +1,6 @@
 // The rotator: reacts to agent status, classifies the terminal tail, and swaps seats.
 // Every side effect goes through Deps so tests run it with a fake host, CLI and clock.
-import { ADAPTERS, CHROME, CLAUDE_COMPACTION_ERROR, CLAUDE_LIMIT_WARNING, classify, classifyClaudeScreenLimit, countCopies, draftOf, exitedSessionId, isClaudeHint, parseModelFallback } from './adapters.ts'
+import { ADAPTERS, CHROME, CLAUDE_COMPACTION_ERROR, CLAUDE_LIMIT_WARNING, CLAUDE_NO_SUBSCRIPTION, classify, classifyClaudeScreenLimit, countCopies, draftOf, exitedSessionId, isClaudeHint, parseModelFallback } from './adapters.ts'
 import { parseAccounts, type AccountView } from './accounts.ts'
 import { HELD_WORDS, PROVIDER_NAME, clockWords, displayLabels, notice, whyMove } from './labels.ts'
 import { parseLive } from './live-usage.ts'
@@ -37,6 +37,7 @@ import {
 } from './selector.ts'
 import { bucketFor, modelBuckets, modelName } from './models.ts'
 import {
+  CLAUDE_NO_PLAN_COOLDOWN_MS,
   HISTORY_CAP,
   HISTORY_MAX_AGE_MS,
   PROVIDERS,
@@ -44,6 +45,7 @@ import {
   allServices,
   emptyState,
   isHistoryProvider,
+  isPlanRefused,
   isProvider,
   isWindowExpired,
   unrefTimer,
@@ -249,6 +251,9 @@ const ORCA_DEFAULT_COOLDOWN_MS = 5 * 3_600_000
 /** Minimum lead time past a recorded cooldown reset before a newer window's `resetsAt` proves an
  *  early reset into a later billing/usage cycle (Orca 1.4.324 #81247 `MARGIN_MS`). */
 const EARLY_RESET_MARGIN_MS = 10 * 60_000
+/** Burst Antigravity refusals under 60 s share one cooldown save, so a usage reading started
+ *  within the first minute of a refusal cannot lift the cooldown (Orca 1.4.328 #87226). */
+const AGY_REFUSAL_COALESCE_MS = 60_000
 /** The same for a pane on an account no longer selected: Orca's mover restarts it at once, at the
  *  turn's end, or not at all (OAH cannot see Orca's cooldowns, which decide). */
 const ORCA_STALE_GRACE_MS = 15_000
@@ -2094,7 +2099,9 @@ export class Rotator {
       const cooling = !!h?.cooldownUntil && h.cooldownUntil > now
       const hasRefusal = this.hasSeatTurnRefusal(key, now)
       if (!cooling && !hasRefusal) continue
-      if (cooling && h!.reason && !h!.reason.startsWith('rate_limit')) continue
+      const isClaudeNoPlan =
+        cooling && seat.provider === 'claude' && !!h!.reason && CLAUDE_NO_SUBSCRIPTION.test(h!.reason)
+      if (cooling && h!.reason && !h!.reason.startsWith('rate_limit') && !isClaudeNoPlan) continue
       if (!u.known || u.source !== 'live' || u.origin === 'pane') continue
       const readingAt = u.updatedAt ?? u.asOf ?? 0
       const liveMax = Math.max(livePct(u.session) ?? 0, livePct(u.weekly) ?? 0, livePct(u.monthly) ?? 0)
@@ -2107,6 +2114,8 @@ export class Rotator {
         this.cooldownSpentAt.set(key, Math.max(this.cooldownSpentAt.get(key) ?? 0, prev.asOf))
       }
       const recordedAt = this.cooldownRecordedAt.get(key) ?? 0
+      // Orca 1.4.328 (#94617): a newer live reading with room clears a Claude no-plan cooldown.
+      const planRecovered = isClaudeNoPlan && (recordedAt === 0 || readingAt > recordedAt)
       const winRenewed = (w: UsageWindow | undefined, until: number): boolean =>
         !!w &&
         !isWindowExpired(w, now) &&
@@ -2116,7 +2125,7 @@ export class Rotator {
       const freshAfterRecord = recordedAt === 0 || readingAt > recordedAt
       const knownWindow = this.cooldownWindowOf(key, h)
       let earlyReset = false
-      if (cooling && h!.resetKnown && freshAfterRecord) {
+      if (cooling && h!.resetKnown && freshAfterRecord && !isClaudeNoPlan) {
         if (knownWindow) {
           earlyReset = winRenewed(u[knownWindow], h!.cooldownUntil!)
         } else if (seat.provider === 'claude') {
@@ -2132,16 +2141,22 @@ export class Rotator {
         { prev: prev?.monthly ?? 0, w: u.monthly, live: livePct(u.monthly) }
       ]
       const spent = windows.filter((x) => x.prev >= 90)
+      const spentAt = Math.max(prev?.asOf ?? 0, this.cooldownSpentAt.get(key) ?? 0)
+      const baselineAt = Math.max(spentAt, recordedAt)
+      // Orca 1.4.328 (#87226): an Antigravity usage check started within 60 s of a refusal must
+      // wait for a later reading before lifting the cooldown.
+      const agyWithinCoalesce =
+        seat.provider === 'antigravity' && baselineAt > 0 && readingAt <= baselineAt + AGY_REFUSAL_COALESCE_MS
       // At least one previously-spent window must show a live refill; another previously-spent
       // window that rolled past its reset (`isWindowExpired`) must not block clearance, while an
       // expired window alone can never unlock a cooldown (#77788).
       const sharpRefill =
+        !isClaudeNoPlan &&
+        !agyWithinCoalesce &&
         !!prev &&
         spent.length > 0 &&
         spent.some((x) => x.live !== undefined && x.live <= 20) &&
         spent.every((x) => (x.live !== undefined ? x.live <= 20 : isWindowExpired(x.w, now)))
-      const spentAt = Math.max(prev?.asOf ?? 0, this.cooldownSpentAt.get(key) ?? 0)
-      const baselineAt = Math.max(spentAt, recordedAt)
       const hasCurrentWindow = windows.some((x) => x.live !== undefined)
       const spentConfirmedLow =
         spent.length === 0 ||
@@ -2157,6 +2172,8 @@ export class Rotator {
           livePct(u.weekly) !== undefined &&
           livePct(u.weekly)! <= 50)
       const upgradedRefill =
+        !isClaudeNoPlan &&
+        seat.provider !== 'antigravity' &&
         baselineAt > 0 &&
         hasCurrentWindow &&
         spentConfirmedLow &&
@@ -2165,11 +2182,31 @@ export class Rotator {
         !this.cooldownNoEarlyRoom.has(key) &&
         readingAt > baselineAt &&
         windows.every((x) => (x.live ?? 0) <= 50)
-      if (!earlyReset && !sharpRefill && !upgradedRefill) continue
+      // Orca 1.4.328 (#87226): an Antigravity cooldown lifts when a usage check started > 60 s
+      // after the refusal shows room in every current limit for the relevant pool.
+      const agyKnownWindowOk =
+        !knownWindow || (livePct(u[knownWindow]) !== undefined && livePct(u[knownWindow])! < 100)
+      const agyThirdPartySpent =
+        seat.provider === 'antigravity' &&
+        modelBuckets(u).some((b) => !isWindowExpired(b, now) && b.usedPercent >= 100)
+      const agyCooldownGeminiOnly =
+        seat.provider === 'antigravity' &&
+        !!h?.reason &&
+        /\bgemini\b/i.test(h.reason) &&
+        !/\bthird-party\b/i.test(h.reason)
+      const agyRoomRefill =
+        seat.provider === 'antigravity' &&
+        baselineAt > 0 &&
+        !agyWithinCoalesce &&
+        hasCurrentWindow &&
+        agyKnownWindowOk &&
+        (!agyThirdPartySpent || agyCooldownGeminiOnly) &&
+        !this.cooldownNoEarlyRoom.has(key)
+      if (!planRecovered && !earlyReset && !sharpRefill && !upgradedRefill && !agyRoomRefill) continue
       this.clearSeatTurnRefusals(key)
       if (!cooling) continue
       const prevUntil = h!.cooldownUntil!
-      if (earlyReset || sharpRefill) {
+      if (planRecovered || earlyReset || sharpRefill) {
         this.refillClearedUntil.delete(key)
         this.cooldownNoEarlyRoom.delete(key)
       } else if (prevUntil > now) {
@@ -3666,8 +3703,17 @@ export class Rotator {
       this.refillClearedUntil.delete(stored)
       this.cooldownNoEarlyRoom.delete(stored)
     }
+    const noClaudePlan = reason === 'auth' && seat.provider === 'claude' && CLAUDE_NO_SUBSCRIPTION.test(signal.text ?? signal.line)
     const strikes = strikesOf(prev, now) + (strike ? 1 : 0)
-    const guess = guessMs ?? (reason === 'auth' ? 12 * 3_600_000 : strike ? blindCooldownMs(config, strikes) : config.defaultCooldownMinutes * 60_000)
+    const guess =
+      guessMs ??
+      (noClaudePlan
+        ? CLAUDE_NO_PLAN_COOLDOWN_MS
+        : reason === 'auth'
+          ? 12 * 3_600_000
+          : strike
+            ? blindCooldownMs(config, strikes)
+            : config.defaultCooldownMinutes * 60_000)
     let until = stillCooling && realReset === undefined ? Math.max(prev!.cooldownUntil!, now + guess) : (realReset ?? now + guess)
     if (repeatAfterEarlyRoom) {
       this.cooldownNoEarlyRoom.add(stored)
@@ -3675,7 +3721,7 @@ export class Rotator {
     } else if (!stillCooling) {
       this.cooldownNoEarlyRoom.delete(stored)
     }
-    const next = cooled(prev, now, until, text, reason === 'auth')
+    const next = cooled(prev, now, until, text, reason === 'auth' && !noClaudePlan)
     if (strike) {
       next.strikes = strikes
       next.strikeAt = now
@@ -3905,7 +3951,7 @@ export class Rotator {
       // or older than its refusal) and wait up to DIRECT_WAIT_MS for Live quota to re-read it once.
       if (!target && !advisory && reason !== 'manual' && !pane.server && config.directQuota && this.deps.refreshProfileQuota) {
         const hasUnreadBlocked = chain.some((s) => {
-          if (s.key === from?.key || heldOut(s, config) || s.usage.reason === 'sign-in') return false
+          if (s.key === from?.key || heldOut(s, config) || s.usage.reason === 'sign-in' || isPlanRefused(s.usage, now, s.directQuotaIssue)) return false
           const blocked = !isEligible(s, this.healthOf(s.key, pane.server), now, config) || !!refused?.has(s.key)
           if (!blocked) return false
           const readingAt = s.usage.updatedAt ?? s.usage.asOf ?? 0

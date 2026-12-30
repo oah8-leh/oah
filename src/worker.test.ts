@@ -12394,3 +12394,214 @@ test('Orca 1.4.326 (#81516): Claude policy denial keeps the account uncooled whi
     await worker.deactivate()
   }
 })
+
+test('Orca 1.4.328 (#94617): skips Claude accounts without a plan and clears a no-plan cooldown once a newer reading shows room', async () => {
+  const hour = 3_600_000
+  const day = 24 * hour
+  let now = 1_000_000
+  let c1Renewed: Record<string, any> | null = null
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: ["  ⎿  Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due"] },
+    state: { paneSeat: { t1: 'claude:c1' } },
+    accounts: (list) => ({
+      ...list,
+      claude: {
+        ...list.claude,
+        accounts: [
+          { id: 'c1', email: 'c1@example.com' },
+          { id: 'c2', email: 'c2@example.com' },
+          { id: 'c3', email: 'c3@example.com' }
+        ]
+      },
+      rateLimits: {
+        ...list.rateLimits,
+        claude:
+          list.claude.activeAccountId === 'c1'
+            ? {
+                provider: 'claude',
+                status: 'ok',
+                updatedAt: now,
+                session: { usedPercent: 10, resetsAt: now + 4 * hour },
+                weekly: { usedPercent: 10, resetsAt: now + 5 * day },
+                usageMetadata: { readingAccount: { accountId: 'c1' } }
+              }
+            : {
+                provider: 'claude',
+                status: 'ok',
+                updatedAt: now,
+                session: { usedPercent: 15, resetsAt: now + 4 * hour },
+                weekly: { usedPercent: 20, resetsAt: now + 5 * day },
+                usageMetadata: { readingAccount: { accountId: list.claude.activeAccountId } }
+              },
+        inactiveClaudeAccounts: [
+          ...(c1Renewed ? [{ accountId: 'c1', rateLimits: c1Renewed }] : []),
+          {
+            accountId: 'c2',
+            rateLimits: {
+              provider: 'claude',
+              status: 'error',
+              error: 'OAuth subscription refused.',
+              updatedAt: now,
+              usageMetadata: { failureKind: 'no-subscription', planRefusedAt: now - hour }
+            }
+          },
+          {
+            accountId: 'c3',
+            rateLimits: {
+              provider: 'claude',
+              status: 'ok',
+              updatedAt: now,
+              session: { usedPercent: 15, resetsAt: now + 4 * hour },
+              weekly: { usedPercent: 20, resetsAt: now + 5 * day }
+            }
+          }
+        ]
+      }
+    })
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    // c2 has no-subscription so OAH skips c2 and moves straight to c3; c1 gets a 24h no-plan cooldown.
+    assert.ok(w.cliCalls.includes('select claude c3'), 'skips c2 (no-subscription) and picks c3')
+    assert.equal(w.cliCalls.includes('select claude c2'), false, 'never picks no-subscription c2')
+    assert.equal(stored(w).health['claude:c1']?.cooldownUntil, now + day, 'no-plan terminal refusal cools c1 for 24h')
+
+    // Once the user renews c1 and a newer live reading shows room, the no-plan cooldown clears early.
+    w.advance(10 * MIN)
+    now += 10 * MIN
+    c1Renewed = {
+      provider: 'claude',
+      status: 'ok',
+      updatedAt: now,
+      session: { usedPercent: 5, resetsAt: now + 4 * hour },
+      weekly: { usedPercent: 5, resetsAt: now + 5 * day }
+    }
+    await w.rotator.accounts(true)
+    assert.equal(stored(w).health['claude:c1']?.cooldownUntil, undefined, 'newer live reading clears Claude no-plan cooldown')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Orca 1.4.328 (#87226): Antigravity cooldown ignores readings inside 60 s and lifts once a reading started > 60 s after refusal shows room', async () => {
+  const hour = 3_600_000
+  let now = 1_000_000
+  let a1Reading: Record<string, any> = {
+    provider: 'antigravity',
+    status: 'ok',
+    updatedAt: now,
+    buckets: [
+      { id: 'gemini-5h', usedPercent: 100, resetsAt: now + 3 * hour },
+      { id: 'gemini-weekly', usedPercent: 20, resetsAt: now + 5 * 24 * hour },
+      { id: '3p-5h', usedPercent: 20, resetsAt: now + 3 * hour }
+    ],
+    usageMetadata: { readingAccount: { accountId: 'a1' } }
+  }
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'antigravity', state: 'done', sessionId: 's1' }],
+    tails: { t1: ['⚠ Quota limit reached. Resets in 3h.'] },
+    state: { paneSeat: { t1: 'antigravity:a1' } },
+    accounts: (list) => ({
+      ...list,
+      antigravity: {
+        ...list.antigravity,
+        selectedAccountId: list.antigravity?.selectedAccountId ?? 'a1',
+        accounts: [
+          { id: 'a1', email: 'a1@example.com' },
+          { id: 'a2', email: 'a2@example.com' }
+        ]
+      },
+      rateLimits: {
+        ...list.rateLimits,
+        antigravity:
+          (list.antigravity?.selectedAccountId ?? 'a1') === 'a1'
+            ? a1Reading
+            : {
+                provider: 'antigravity',
+                status: 'ok',
+                updatedAt: now,
+                buckets: [
+                  { id: 'gemini-5h', usedPercent: 10, resetsAt: now + 3 * hour },
+                  { id: 'gemini-weekly', usedPercent: 10, resetsAt: now + 5 * 24 * hour }
+                ],
+                usageMetadata: { readingAccount: { accountId: 'a2' } }
+              },
+        antigravityAccounts: [
+          { accountId: 'a1', rateLimits: a1Reading },
+          {
+            accountId: 'a2',
+            rateLimits: {
+              provider: 'antigravity',
+              status: 'ok',
+              updatedAt: now,
+              buckets: [
+                { id: 'gemini-5h', usedPercent: 10, resetsAt: now + 3 * hour },
+                { id: 'gemini-weekly', usedPercent: 10, resetsAt: now + 5 * 24 * hour }
+              ]
+            }
+          }
+        ]
+      }
+    })
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    const refusedAt = now
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.ok((stored(w).health['antigravity:a1']?.cooldownUntil ?? 0) > now, 'a1 is cooled on quota limit')
+
+    // Reading started within 60 s of the refusal (even at 0 %) must NOT clear the Antigravity cooldown.
+    w.advance(60_000)
+    now += 60_000
+    a1Reading = {
+      provider: 'antigravity',
+      status: 'ok',
+      updatedAt: refusedAt + 45_000,
+      buckets: [
+        { id: 'gemini-5h', usedPercent: 0, resetsAt: refusedAt + 3 * hour },
+        { id: 'gemini-weekly', usedPercent: 20, resetsAt: refusedAt + 5 * 24 * hour },
+        { id: '3p-5h', usedPercent: 20, resetsAt: refusedAt + 3 * hour }
+      ]
+    }
+    await w.rotator.accounts(true)
+    assert.ok((stored(w).health['antigravity:a1']?.cooldownUntil ?? 0) > now, 'reading within 60 s does not lift Antigravity cooldown')
+
+    // Reading started > 60 s after the refusal with 3P still spent (100 %) keeps an unscoped cooldown held.
+    w.advance(60_000)
+    now += 60_000
+    a1Reading = {
+      provider: 'antigravity',
+      status: 'ok',
+      updatedAt: refusedAt + 90_000,
+      buckets: [
+        { id: 'gemini-5h', usedPercent: 60, resetsAt: refusedAt + 3 * hour },
+        { id: 'gemini-weekly', usedPercent: 20, resetsAt: refusedAt + 5 * 24 * hour },
+        { id: '3p-5h', usedPercent: 100, resetsAt: refusedAt + 3 * hour }
+      ]
+    }
+    await w.rotator.accounts(true)
+    assert.ok((stored(w).health['antigravity:a1']?.cooldownUntil ?? 0) > now, 'spent 3P pool keeps unscoped Antigravity cooldown held')
+
+    // Once a reading started > 60 s after the refusal shows room in every current pool (even > 50 % used, e.g. 60 %), cooldown lifts.
+    w.advance(60_000)
+    now += 60_000
+    a1Reading = {
+      provider: 'antigravity',
+      status: 'ok',
+      updatedAt: refusedAt + 150_000,
+      buckets: [
+        { id: 'gemini-5h', usedPercent: 60, resetsAt: refusedAt + 3 * hour },
+        { id: 'gemini-weekly', usedPercent: 20, resetsAt: refusedAt + 5 * 24 * hour },
+        { id: '3p-5h', usedPercent: 30, resetsAt: refusedAt + 3 * hour }
+      ]
+    }
+    await w.rotator.accounts(true)
+    assert.equal(stored(w).health['antigravity:a1']?.cooldownUntil, undefined, 'reading > 60 s after refusal with room in all pools lifts Antigravity cooldown')
+  } finally {
+    await worker.deactivate()
+  }
+})

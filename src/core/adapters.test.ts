@@ -540,3 +540,35 @@ test('Orca 1.4.326 (#81516): classify recognizes proved Claude sign-outs and ign
   const upstream = classify('claude', ['  ⎿  API Error: 503 Service unavailable · Please run /login'], now)
   assert.equal(upstream?.kind, 'api_error')
 })
+
+test('Orca 1.4.328 (#94617, #89040, #93933): Claude no-subscription refusal, Codex wrapped safety refusal, and Antigravity weekly notice', () => {
+  const now = Date.parse('2026-12-30T12:00:00.000Z')
+
+  // #94617: Claude plan-ended refusals classify as auth (even behind HTTP 403), not ignored as generic 403 refusals.
+  for (const noPlan of [
+    "  ⎿  Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at https://claude.ai/settings/billing",
+    '  ⎿  API Error: 403 oauth_not_allowed_for_organization',
+    '  ⎿  API Error: 403 oauth_org_not_allowed'
+  ]) {
+    assert.equal(classify('claude', [noPlan], now)?.kind, 'auth', noPlan)
+  }
+
+  // #89040: Codex safety refusals wrapped as stream disconnects must not classify as retryable api_error.
+  for (const refusal of [
+    '■ stream disconnected before completion: example-model refused this request (safety filter: cyber_policy)',
+    '■ stream disconnected before completion: gpt-5.4 refused this request (safety filter: bio_policy — policy details)'
+  ]) {
+    assert.equal(classify('codex', [refusal], now), null, refusal)
+  }
+  // Ordinary stream disconnects still classify as retryable api_error.
+  assert.equal(
+    classify('codex', ['■ stream disconnected before completion: unexpected EOF'], now)?.kind,
+    'api_error'
+  )
+
+  // #93933: Antigravity weekly quota notices classify as rate_limit with reset parsing.
+  const weekly3p = classify('antigravity', ['⚠ Weekly third-party usage limit reached. Resets in 2d.'], now)
+  assert.equal(weekly3p?.kind, 'rate_limit')
+  assert.equal(weekly3p?.resetsAt, now + 2 * 86_400_000)
+  assert.equal(classify('antigravity', ['⚠ Weekly quota reached.'], now)?.kind, 'rate_limit')
+})

@@ -57,7 +57,17 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string | readonl
     if (!weekly) weekly = byId.get('gemini-weekly')
     const paid5h = byId.get('3p-5h')
     const paidWeekly = byId.get('3p-weekly')
-    const fullerPaid = paidWeekly && paid5h ? (paid5h.usedPercent > paidWeekly.usedPercent ? paid5h : paidWeekly) : (paidWeekly ?? paid5h)
+    // Orca 1.4.328 (#94763): when both 3P windows are spent (100 %), pick the one that resets last.
+    const fullerPaid =
+      paidWeekly && paid5h
+        ? paid5h.usedPercent >= 100 && paidWeekly.usedPercent >= 100
+          ? typeof paid5h.resetsAt === 'number' && (typeof paidWeekly.resetsAt !== 'number' || paid5h.resetsAt > paidWeekly.resetsAt)
+            ? paid5h
+            : paidWeekly
+          : paid5h.usedPercent > paidWeekly.usedPercent
+            ? paid5h
+            : paidWeekly
+        : (paidWeekly ?? paid5h)
     if (fullerPaid && (!weekly || fullerPaid.usedPercent !== weekly.usedPercent || fullerPaid.resetsAt !== weekly.resetsAt)) {
       buckets.push({ ...fullerPaid, name: fullerPaid === paid5h ? 'Claude and GPT 5h' : 'Claude and GPT weekly' })
     }
@@ -80,6 +90,14 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string | readonl
     const kind = typeof r.usageMetadata?.failureKind === 'string' ? r.usageMetadata.failureKind : undefined
     const errText = typeof r.error === 'string' ? r.error : ''
     const signedOut = typeof r.usageMetadata?.signedOutAt === 'number' && Number.isFinite(r.usageMetadata.signedOutAt)
+    const planRefusedAt =
+      kind === 'no-subscription'
+        ? typeof r.usageMetadata?.planRefusedAt === 'number' && Number.isFinite(r.usageMetadata.planRefusedAt)
+          ? r.usageMetadata.planRefusedAt
+          : typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt)
+            ? r.updatedAt
+            : undefined
+        : undefined
     const looksAuth = !kind && /not signed in|authentication required|re-authenticate|token.*expired|invalid.*key|unauthenticated/i.test(errText)
     usage.reason =
       row?.isFetching || r.status === 'fetching'
@@ -88,13 +106,16 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string | readonl
           ? 'stale-token'
           : kind === 'rate-limited'
             ? 'rate-limited'
-            : kind === 'missing-credentials' || kind === 'missing-scope' || signedOut || looksAuth
-              ? 'sign-in'
-              : kind === 'deferred-by-live-session'
-                ? 'not-reported'
-                : r.status === 'error'
-                  ? 'error'
-                  : 'not-reported'
+            : kind === 'no-subscription'
+              ? 'no-subscription'
+              : kind === 'missing-credentials' || kind === 'missing-scope' || signedOut || looksAuth
+                ? 'sign-in'
+                : kind === 'deferred-by-live-session'
+                  ? 'not-reported'
+                  : r.status === 'error'
+                    ? 'error'
+                    : 'not-reported'
+    if (planRefusedAt !== undefined) usage.planRefusedAt = planRefusedAt
     if (typeof r.error === 'string' && r.error.trim()) usage.detail = r.error.replace(/\s+/g, ' ').trim().slice(0, 120)
     const retryAt = r.retryAtMs ?? r.usageMetadata?.retryAtMs
     if (typeof retryAt === 'number') usage.retryAt = retryAt
@@ -109,13 +130,19 @@ function inactiveUsage(list: unknown, accountId: string, lastAuthenticatedAt?: n
   // Orca 1.4.317 (#74830): an inactive account can keep its pre-login unavailable/sign-out result
   // until the next usage check. Ignore stale failure/unavailable readings older than the latest login.
   const rl = row.rateLimits
+  const failureRefusedAt =
+    rl && typeof rl === 'object' && rl.usageMetadata?.failureKind === 'no-subscription' && typeof rl.usageMetadata?.planRefusedAt === 'number'
+      ? rl.usageMetadata.planRefusedAt
+      : typeof rl?.updatedAt === 'number'
+        ? rl.updatedAt
+        : undefined
   if (
     rl &&
     typeof rl === 'object' &&
     rl.status !== 'ok' &&
-    typeof rl.updatedAt === 'number' &&
+    typeof failureRefusedAt === 'number' &&
     typeof lastAuthenticatedAt === 'number' &&
-    rl.updatedAt < lastAuthenticatedAt
+    failureRefusedAt < lastAuthenticatedAt
   ) {
     return { known: false, source: 'unknown', reason: 'not-reported' }
   }
@@ -191,7 +218,18 @@ export function parseAccounts(result: Json): AccountView {
                 : 'Sign in again in Orca Settings → AI Provider Accounts'
             }
           : isActive
-            ? usageFrom(rl[provider], undefined, a.id)
+            ? (() => {
+                const parsedUsage = usageFrom(rl[provider], undefined, a.id)
+                if (
+                  parsedUsage.reason === 'no-subscription' &&
+                  typeof parsedUsage.planRefusedAt === 'number' &&
+                  typeof a.lastAuthenticatedAt === 'number' &&
+                  parsedUsage.planRefusedAt < a.lastAuthenticatedAt
+                ) {
+                  return { known: false, source: 'unknown', reason: 'not-reported' as const }
+                }
+                return parsedUsage
+              })()
             : inactiveUsage(inactive, a.id, typeof a.lastAuthenticatedAt === 'number' ? a.lastAuthenticatedAt : undefined)
       const seatEmail = lower(a.email)
       const seatOrg = typeof a.organizationUuid === 'string' && a.organizationUuid.trim() ? a.organizationUuid.trim() : undefined
