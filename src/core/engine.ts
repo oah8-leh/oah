@@ -121,6 +121,9 @@ export type Cli = {
   orcaVersion?(server?: string): Promise<string | undefined>
   /** Accounts paused from automatic switching in Orca's own Settings (`pausedAccounts`), as `heldOutKey` entries. */
   orcaPausedAccounts?(server?: string): string[]
+  /** Providers whose automatic switching is turned off in Orca's own Settings (`automaticAccountSwitchingByProvider`,
+   *  Orca 1.4.329 #87581) on this host. */
+  orcaDisabledProviders?(server?: string): Provider[]
   /** Orca's "share Codex history across accounts" (`codexShareHistoryAcrossAccounts`, on unless
    *  false) from its last `settings.get` read; undefined before one. Off, Orca does not switch
    *  Codex terminals at a limit. */
@@ -770,6 +773,9 @@ export class Rotator {
   /** Seats whose current `rate_limit` cooldown is a repeat refusal inside an early-recovered block
    *  and must not be cleared early by a `<= 50 %` room reading again (Orca 1.4.325 #84963). */
   private readonly cooldownNoEarlyRoom = new Set<string>()
+  /** Seats that had an active 5-hour session meter when their current cooldown was recorded, so a
+   *  later partial weekly-only poll cannot pass for a genuinely weekly-only account (Orca 1.4.329 #96416). */
+  private readonly cooldownHadSessionMeter = new Set<string>()
   /** Accounts that already refused the current interrupted turn/message for a session or pane
    *  (`seenKey` -> `scopedSeatKey` -> `until`), skipped until their limit resets, quota recovers,
    *  cooldown is cleared, or a new turn begins (Orca 1.4.324 #84263). */
@@ -1786,6 +1792,7 @@ export class Rotator {
             if (waited || (
               (provider === 'claude' || provider === 'codex' || await this.orcaAtLeast(ORCA_MOVES_ALL_TERMINALS, server)) &&
               this.orcaSetup.get(server)?.ready &&
+              this.orcaProviderReady(provider, server) &&
               previous && exhausted(previous, now)
             )) {
               this.noteSelectionChange(provider, now, server)
@@ -2124,8 +2131,11 @@ export class Rotator {
         w.resetsAt > Math.max(now, until + EARLY_RESET_MARGIN_MS)
       const freshAfterRecord = recordedAt === 0 || readingAt > recordedAt
       const knownWindow = this.cooldownWindowOf(key, h)
+      // Orca 1.4.329 (#96416): Codex per-model limits (`usage limit for <model>`) skip general
+      // early-reset and unnamed/weekly-only early recovery.
+      const codexModelLimit = seat.provider === 'codex' && !!h?.reason && /\busage limit for\b/i.test(h.reason)
       let earlyReset = false
-      if (cooling && h!.resetKnown && freshAfterRecord && !isClaudeNoPlan) {
+      if (cooling && h!.resetKnown && freshAfterRecord && !isClaudeNoPlan && !codexModelLimit) {
         if (knownWindow) {
           earlyReset = winRenewed(u[knownWindow], h!.cooldownUntil!)
         } else if (seat.provider === 'claude') {
@@ -2162,17 +2172,24 @@ export class Rotator {
         spent.length === 0 ||
         (spent.some((x) => x.live !== undefined && x.live <= 50) &&
           spent.every((x) => (x.live !== undefined ? x.live <= 50 : isWindowExpired(x.w, now))))
+      // Orca 1.4.329 (#96416): Codex session/date-only stops and Claude dated stops on accounts
+      // that only report a weekly meter get one early recovery attempt when weekly drops <= 50 %.
+      const weeklyOnlyMeter = livePct(u.session) === undefined && livePct(u.weekly) !== undefined && livePct(u.weekly)! <= 50
       const knownWindowOk =
-        !knownWindow || (livePct(u[knownWindow]) !== undefined && livePct(u[knownWindow])! <= 50)
+        !knownWindow ||
+        (livePct(u[knownWindow]) !== undefined && livePct(u[knownWindow])! <= 50) ||
+        (seat.provider === 'codex' && knownWindow === 'session' && !codexModelLimit && weeklyOnlyMeter)
       const unnamedClaudeOk =
         seat.provider !== 'claude' ||
         !!knownWindow ||
         (livePct(u.session) !== undefined &&
           livePct(u.session)! <= 50 &&
           livePct(u.weekly) !== undefined &&
-          livePct(u.weekly)! <= 50)
+          livePct(u.weekly)! <= 50) ||
+        (!!h?.resetKnown && !this.cooldownHadSessionMeter.has(key) && weeklyOnlyMeter)
       const upgradedRefill =
         !isClaudeNoPlan &&
+        !codexModelLimit &&
         seat.provider !== 'antigravity' &&
         baselineAt > 0 &&
         hasCurrentWindow &&
@@ -2217,6 +2234,7 @@ export class Rotator {
       this.cooldownRecordedAt.delete(key)
       this.cooldownSpentAt.delete(key)
       this.cooldownWindows.delete(key)
+      this.cooldownHadSessionMeter.delete(key)
       h!.freedAt = now
       if (Object.keys(h!).length === 0) delete this.state.health[key]
       // A session parked on this same account (`Wait here for reset` or short wait) can continue
@@ -2418,16 +2436,37 @@ export class Rotator {
     const cached = this.orcaSetup.get(server)
     const now = this.deps.now()
     if (!force && cached && now >= cached.checkedAt && now - cached.checkedAt < ORCA_SETUP_CACHE_MS) return cached.ready
+    const prevDisabled = this.deps.cli.orcaDisabledProviders?.(server) ?? []
     const check = read.call(this.deps.cli, server).catch(() => false).then((ready) => {
       this.orcaSetup.set(server, { checkedAt: this.deps.now(), ready })
-      if (cached?.ready && !ready) {
-        for (const provider of PROVIDERS) this.nativeChatWait.delete(scopedKey(server, provider))
+      const nextDisabled = this.deps.cli.orcaDisabledProviders?.(server) ?? []
+      if (!ready || nextDisabled.length > 0) {
+        for (const provider of PROVIDERS) {
+          if (!ready || nextDisabled.includes(provider)) {
+            this.nativeChatWait.delete(scopedKey(server, provider))
+            for (const [k, w] of this.orcaTerminalWait) {
+              if (w.provider === provider && w.server === server) this.orcaTerminalWait.delete(k)
+            }
+          }
+        }
       }
-      if (cached?.ready !== ready && server === this.server) this.publishNow()
+      if ((cached?.ready !== ready || prevDisabled.join(',') !== nextDisabled.join(',')) && server === this.server) this.publishNow()
       return ready
     }).finally(() => this.setupReads.delete(server))
     this.setupReads.set(server, check)
     return check
+  }
+
+  /** Whether Orca's own automatic switching is enabled for `provider` on `server`
+   *  (Orca 1.4.329 #87581: respects per-provider `automaticAccountSwitchingByProvider`). */
+  private orcaProviderReady(provider: Provider, server?: string): boolean {
+    if (this.deps.cli.orcaSwitchesChatsAtLimit && !this.orcaSetup.get(server)?.ready) return false
+    return !this.deps.cli.orcaDisabledProviders?.(server).includes(provider)
+  }
+
+  /** Whether automatic switching is enabled in both OAH and Orca for `provider` on `server`. */
+  private providerAutoAllowed(provider: Provider, config: Pick<Config, 'services'>, server?: string): boolean {
+    return config.services[provider] !== false && this.orcaProviderReady(provider, server)
   }
 
   private async requireOrcaSetup(server?: string): Promise<void> {
@@ -2445,7 +2484,8 @@ export class Rotator {
   private async allowed(provider: Provider, server?: string): Promise<boolean> {
     const config = await this.config()
     this.noteConfig(config)
-    return !this.state.paused && !this.serverDisabled(server, config) && config.services[provider] !== false && await this.orcaSetupReady(server)
+    if (!(await this.orcaSetupReady(server))) return false
+    return !this.state.paused && !this.serverDisabled(server, config) && this.providerAutoAllowed(provider, config, server)
   }
 
   // ---- events -----------------------------------------------------------------------------
@@ -2981,7 +3021,7 @@ export class Rotator {
     // it is a resumed pane that has not redrawn its transcript yet (live: the redraw can come
     // after the pane reports ready); forgetting the banner then would make the redraw look new.
     if (truncated || lines.length >= 80) this.recount(key, lines)
-    if (observeOnly || !config.services[pane.agent]) {
+    if (observeOnly || !this.providerAutoAllowed(pane.agent, config, pane.server)) {
       // Paused or service off: record what is on screen without acting on it. This comes before
       // everything that notifies or writes History, the SSH-target note below included.
       if (signal && this.isNew(key, signal)) {
@@ -3193,7 +3233,7 @@ export class Rotator {
    *  session on another account and leaves the limit alone. Unknown (an older transport, a failed
    *  read) is no: OAH then acts as before. */
   private async orcaMovesTerminals(provider: Provider, how: 'switch' | 'spent-host' | 'stale', server: string | undefined): Promise<boolean> {
-    if (!this.deps.cli.orcaVersion || !this.orcaSetup.get(server)?.ready) return false
+    if (!this.deps.cli.orcaVersion || !this.orcaSetup.get(server)?.ready || !this.orcaProviderReady(provider, server)) return false
     if (provider === 'codex' && this.deps.cli.orcaCodexSharesHistory?.(server) === false) return false
     return this.orcaAtLeast(how === 'spent-host' ? ORCA_SPENT_HOST_SWITCH : ORCA_MOVES_FROM[provider][how], server)
   }
@@ -3691,6 +3731,7 @@ export class Rotator {
       else this.cooldownWindows.delete(stored)
       this.state.health[stored] = again
       this.cooldownRecordedAt.set(stored, now)
+      if (seat.usage.session && !isWindowExpired(seat.usage.session, now)) this.cooldownHadSessionMeter.add(stored)
       if (exhausted(seat, now) || this.nearlyUsedUpLive(seat)) {
         this.cooldownSpentAt.set(stored, Math.max(this.cooldownSpentAt.get(stored) ?? 0, seat.usage.updatedAt ?? seat.usage.asOf ?? now))
       }
@@ -3731,6 +3772,8 @@ export class Rotator {
     else this.cooldownWindows.delete(stored)
     this.state.health[stored] = next
     this.cooldownRecordedAt.set(stored, now)
+    if (seat.usage.session && !isWindowExpired(seat.usage.session, now)) this.cooldownHadSessionMeter.add(stored)
+    else if (!stillCooling) this.cooldownHadSessionMeter.delete(stored)
     if (exhausted(seat, now) || this.nearlyUsedUpLive(seat)) {
       this.cooldownSpentAt.set(stored, Math.max(this.cooldownSpentAt.get(stored) ?? 0, seat.usage.updatedAt ?? seat.usage.asOf ?? now))
     } else if (!stillCooling) {
@@ -4543,12 +4586,12 @@ export class Rotator {
     if (this.state.paused) return undefined
     const now = this.deps.now()
     const ends = this.state.waiting
-      .filter((w) => w.countdownUntil !== undefined && w.countdownUntil > now && !w.draftAt && !w.jobsAt && this.services[w.agent] !== false)
+      .filter((w) => w.countdownUntil !== undefined && w.countdownUntil > now && !w.draftAt && !w.jobsAt && this.services[w.agent] !== false && this.orcaProviderReady(w.agent, w.server))
       .map((w) => w.countdownUntil!)
     // A limit left to Orca is OAH's to hand off once Orca's time for it is up: the tick comes
     // then, not up to a period later.
     for (const w of this.orcaTerminalWait.values()) {
-      if (this.services[w.provider] === false) continue
+      if (this.services[w.provider] === false || !this.orcaProviderReady(w.provider, w.server)) continue
       const end = w.since + (w.how === 'stale' ? ORCA_STALE_GRACE_MS : ORCA_TERMINAL_GRACE_MS)
       if (end > now) ends.push(end)
     }
@@ -4628,12 +4671,14 @@ export class Rotator {
   async handoffNow(terminalId: string, keepText?: string): Promise<string | undefined> {
     const w = this.state.waiting.find((x) => x.terminalId === terminalId)
     if (!w) return 'This session is no longer waiting to hand off.'
-    await this.requireOrcaSetup(w.server ?? (await this.serverOfWorkspace(w.workspaceId)))
+    const wServer = w.server ?? (await this.serverOfWorkspace(w.workspaceId))
+    await this.requireOrcaSetup(wServer)
     if (keepText !== undefined && (!w.draftAt || w.unchecked)) return 'This session no longer waits for its unsent text.'
     if (this.state.paused) return 'Automatic hand-off is paused. Turn it on to hand off.'
     const config = await this.config()
     // (Not "turn it on": while the settings are held nobody turned it off.)
     if (config.held) return `${HELD_WORDS[config.held].title}. Nothing is handed off until then.`
+    if (!this.orcaProviderReady(w.agent, wServer)) return `${PROVIDER_NAME[w.agent]}: automatic switching is off in Orca Settings → AI Provider Accounts.`
     if (config.services[w.agent] === false) return `${PROVIDER_NAME[w.agent]}: automatic hand-off is off. Turn it on to hand off.`
     const hadJobsOk = !!w.jobsOk
     if (w.jobsAt) w.jobsOk = true
@@ -4811,6 +4856,9 @@ export class Rotator {
     keptText?: string
   ): Promise<string | undefined> {
     if (!(await this.orcaSetupReady(pane.server))) return ORCA_SETUP.body
+    if (reason !== 'manual' && !this.orcaProviderReady(pane.agent, pane.server)) {
+      return `${PROVIDER_NAME[pane.agent]}: automatic switching is off in Orca Settings → AI Provider Accounts.`
+    }
     let reselected = false
     const canResume = this.resumes(pane)
     // Codex and Antigravity: resumed by id when that works, with a summary hand-off when not.
@@ -5190,7 +5238,7 @@ export class Rotator {
             // (A resumed pane Orca does not list yet is typed into as before, once its box is known to be empty.)
             left = turn === 'busy' ? 'busy' : turn === 'unknown' ? 'unchecked' : await this.draftIn(resumed, [])
             if (left) this.deps.log(`${pane.agent} ${newTerminal}: ${left === 'busy' ? 'in the middle of a turn' : left === 'draft' ? 'unsent text in the input box' : 'could not check the pane'}, not typing the first message`)
-            else if (!(await this.orcaSetupReady(pane.server))) left = 'untyped'
+            else if (!(await this.orcaSetupReady(pane.server)) || !this.orcaProviderReady(pane.agent, pane.server)) left = 'untyped'
             else {
               // The session is resumed on the new account whether or not the message gets through:
               // a send that fails must not turn the move into a failed one (below), which would set
@@ -5993,7 +6041,7 @@ export class Rotator {
     if (!config.services.claude || !claudeTerminals || !terminalScreen) return
     const servers = targetServer !== undefined ? [targetServer || undefined] : this.knownServers()
     for (const server of servers) {
-      if (this.serverDisabled(server, config)) continue
+      if (this.serverDisabled(server, config) || !this.orcaProviderReady('claude', server)) continue
       const terminals = await claudeTerminals(server).catch(() => [])
       for (const { terminalId, workspaceId } of terminals) {
         const skip = () => this.state.paused || this.inflight.has(terminalId) || this.state.waiting.some((w) => w.terminalId === terminalId)
@@ -6124,6 +6172,7 @@ export class Rotator {
         if (config.pins?.[w.terminalId] || config.pins?.[w.workspaceId]) continue
         const wServer = w.server ?? (await this.serverOfWorkspace(w.workspaceId))
         if (this.serverDisabled(wServer, config)) continue
+        if (!(await this.orcaSetupReady(wServer)) || !this.orcaProviderReady(w.agent, wServer)) continue
         const wView = wServer === this.server ? view : await this.accountsFor(wServer)
         const chain = buildChain(wView.seats, w.agent, config)
         // A short wait ends at its time only; a wait for a model's bucket also ends once an
@@ -6236,7 +6285,7 @@ export class Rotator {
     const server = targetServer !== undefined ? targetServer : this.server
     if (this.serverDisabled(server, config)) return
     for (const provider of PROVIDERS) {
-      if (!config.services[provider]) continue
+      if (!this.providerAutoAllowed(provider, config, server)) continue
       const view = await this.accountsFor(server)
       const now = this.deps.now()
       if (this.probation(provider, now, server)) continue
@@ -6409,6 +6458,7 @@ export class Rotator {
     if (this.orcaWaitOn(provider, server, now)) return null
     const orcaHandlesChat =
       this.orcaSetup.get(server)?.ready &&
+      this.orcaProviderReady(provider, server) &&
       (provider === 'claude' || provider === 'codex' || (await this.orcaAtLeast(ORCA_MOVES_ALL_TERMINALS, server)))
     if (selected && assessment?.over && outChats && orcaHandlesChat) {
       const prior = this.nativeChatWait.get(waitKey)
@@ -6463,7 +6513,7 @@ export class Rotator {
     const view = await this.accountsFor(server)
     const now = this.deps.now()
     const due = PROVIDERS.filter((p) => {
-      if (!config.services[p] || this.probation(p, now, server)) return false
+      if (!this.providerAutoAllowed(p, config, server) || this.probation(p, now, server)) return false
       const chain = buildChain(view.seats, p, config)
       if (chain.length < 2) return false
       const avoid = this.avoided(p, view, server, config, now)
@@ -7146,7 +7196,7 @@ export class Rotator {
   private async lowHeadsUp(pane: PaneInfo, seat: Seat | undefined): Promise<Snapshot['lowOnScreen']> {
     const chosen = this.chosenConfig
     if (!seat || !chosen || pane.sshHost || this.lowDismissed.has(pane.terminalId)) return undefined
-    if (!chosen.services[pane.agent] || this.state.paused) return undefined
+    if (!this.providerAutoAllowed(pane.agent, chosen, pane.server) || this.state.paused) return undefined
     // Moved early like any other pane (Move right away, and nobody here): no heads-up needed.
     if (chosen.activeTerminal === 'now' && !this.userHere(chosen)) return undefined
     const now = this.deps.now()
@@ -7471,13 +7521,22 @@ export class Rotator {
       snap.held = 'orca-account-switching'
       snap.services = allServices(false)
     } else if (this.held) snap.held = this.held
+    else {
+      const orcaOff = this.deps.cli.orcaDisabledProviders?.(this.server) ?? []
+      if (orcaOff.length > 0) snap.orcaAutoSwitchOff = [...orcaOff]
+    }
     if (this.mode) snap.mode = this.mode
     if (this.chosenConfig) snap.activeTerminal = this.chosenConfig.activeTerminal
     const ocItems = this.deps.opencodeRecoveryItems?.()
     if (ocItems && ocItems.length > 0) snap.opencodeRecovery = ocItems
     const hermesItems = this.deps.hermesRecoveryItems?.()
     if (hermesItems && hermesItems.length > 0) snap.hermesRecovery = hermesItems
-    if (this.lowOnScreen && (this.lowOnScreen.server ?? undefined) === this.server && snap.held !== 'orca-account-switching') {
+    if (
+      this.lowOnScreen &&
+      (this.lowOnScreen.server ?? undefined) === this.server &&
+      snap.held !== 'orca-account-switching' &&
+      !snap.orcaAutoSwitchOff?.includes(this.lowOnScreen.provider)
+    ) {
       snap.lowOnScreen = { ...this.lowOnScreen }
     }
     if (this.atLimitOnly) snap.atLimitOnly = true

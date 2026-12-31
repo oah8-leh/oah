@@ -1270,7 +1270,8 @@ function SettingsView() {
 
 function ServiceSection({ provider, seats, snap, now }: { provider: Provider; seats: Snapshot['seats']; snap: Snapshot; now: number }) {
   const displaySeats = seats
-  const on = snap.services?.[provider] !== false
+  const orcaOff = !snap.held && !!snap.orcaAutoSwitchOff?.includes(provider)
+  const on = !orcaOff && snap.services?.[provider] !== false
   const name = PROVIDER_NAME[provider]
   // Ready means there is room to hand off to: a limited account (cooling down) and a drained one
   // (10 % or less left in a window) are not, and are counted apart. Nor is one paused in Orca,
@@ -1320,7 +1321,7 @@ function ServiceSection({ provider, seats, snap, now }: { provider: Provider; se
             </Text>
           ) : null}
         </Row>
-        {!snap.held && (seats.length > 1 || !on) ? (
+        {!snap.held && !orcaOff && (seats.length > 1 || !on) ? (
           <Switch
             key={`auto-${provider}`}
             label="Auto hand-off"
@@ -1346,7 +1347,11 @@ function ServiceSection({ provider, seats, snap, now }: { provider: Provider; se
           {!focused && seats.length > 1 ? `${summary} · hand off by hand from ${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${name} terminal` : summary}
         </Text>
       </Row>
-      {!on && !snap.held ? (
+      {orcaOff ? (
+        <Text size="xs" tone="warning">
+          {`Automatic switching for ${name} is off in Orca Settings → AI Provider Accounts.`}
+        </Text>
+      ) : !on && !snap.held ? (
         <Text size="xs" tone="warning">
           {`Automatic hand-off for ${name} is off: limits are not handled.`}
         </Text>
@@ -1635,7 +1640,7 @@ function Waiting({ snap }: { snap: Snapshot }) {
   const sameServer = (w: Snapshot['waiting'][number]) => (w.server ?? undefined) === snap.server
   // Paused, or the service off: nothing hands off by itself, so no countdown is shown as if it ran.
   const stopped = (w: Snapshot['waiting'][number]) =>
-    snap.paused || (sameServer(w) && (snap.serverPaused || snap.services?.[w.agent] === false))
+    snap.paused || (sameServer(w) && (snap.serverPaused || snap.services?.[w.agent] === false || !!snap.orcaAutoSwitchOff?.includes(w.agent)))
   const stoppedWords = (w: Snapshot['waiting'][number]) =>
     snap.paused
       ? 'Automatic hand-off is paused, so it waits until you turn it on.'
@@ -1643,7 +1648,9 @@ function Waiting({ snap }: { snap: Snapshot }) {
         ? `Automatic hand-off from this computer is paused for ${snap.server}, so it waits.`
         : sameServer(w) && snap.held
           ? `${HELD_WORDS[snap.held]?.title ?? 'Auto Hand-off is not ready'}, so it waits.`
-          : `Automatic hand-off is off for ${PROVIDER_NAME[w.agent] ?? w.agent}, so it waits until you turn it on.`
+          : sameServer(w) && snap.orcaAutoSwitchOff?.includes(w.agent)
+            ? `Automatic switching for ${PROVIDER_NAME[w.agent] ?? w.agent} is off in Orca Settings → AI Provider Accounts, so it waits.`
+            : `Automatic hand-off is off for ${PROVIDER_NAME[w.agent] ?? w.agent}, so it waits until you turn it on.`
   // Text that cannot go along keeps the session where it is whatever is answered: its line says
   // that, not the question or a countdown.
   // (Asked under "Ask me first" and the setting changed since: its line then says what the new

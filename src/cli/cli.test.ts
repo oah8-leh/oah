@@ -330,3 +330,24 @@ test('OahClient.ensureDaemon keeps a strictly newer running oahd without downgra
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('formatStatus notes providers turned off in Orca Settings (orcaAutoSwitchOff)', () => {
+  const text = formatStatus(
+    {
+      paused: false,
+      updatedAt: 1_000_000,
+      seats: [
+        { key: 'claude:c1', provider: 'claude', accountId: 'c1', label: 'c1@example.com', active: true, usage: { known: false } },
+        { key: 'codex:x1', provider: 'codex', accountId: 'x1', label: 'x1@example.com', active: true, usage: { known: false } }
+      ],
+      waiting: [],
+      history: [],
+      services: { claude: true, codex: true, antigravity: true },
+      orcaAutoSwitchOff: ['claude']
+    },
+    VERSION,
+    1_000_000
+  )
+  assert.match(text, /Claude {2}\(off in Orca Settings\)/)
+  assert.equal(/Codex {2}\(off in Orca Settings\)/.test(text), false)
+})

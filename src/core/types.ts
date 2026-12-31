@@ -562,6 +562,9 @@ export type Snapshot = {
   history: HistoryEntry[]
   /** Which services hand off automatically. */
   services: Record<Provider, boolean>
+  /** Services whose automatic switching is turned off in Orca's own Settings (`automaticAccountSwitchingByProvider`,
+   *  Orca 1.4.329 #87581) on this host while Orca's main switch is on. */
+  orcaAutoSwitchOff?: Provider[]
   /** Every service counts as off for now, and why (`Config.held`): nobody turned them off. */
   held?: Held
   /** How the plugin picks the next account. */

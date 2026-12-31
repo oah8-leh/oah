@@ -3,7 +3,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Rotator, restartNote, type ChatInfo, type Cli, type Deps } from './core/engine.ts'
 import { classify, draftOf } from './core/adapters.ts'
-import { focusedTabIn, movedAccountOrder, orcaAutoSwitchEnabled, orcaPaneSeatsIn, orcaPausedSeatKeys } from './core/cli.ts'
+import { focusedTabIn, movedAccountOrder, orcaAutoSwitchEnabled, orcaDisabledAutoSwitchProviders, orcaPaneSeatsIn, orcaPausedSeatKeys } from './core/cli.ts'
 import * as fx from './fixtures'
 import { likeOrca, type SettingsFaults } from './fixtures'
 import { activateWith, configFrom, nextTickMs, ticker } from './worker'
@@ -119,6 +119,8 @@ function world(options: {
   terminalIncarnation?: (terminalId: string, server?: string) => Promise<string | undefined>
   /** Orca's Settings → AI Provider Accounts pause list. */
   pausedAccounts?: string[]
+  /** Orca 1.4.329 (#87581): providers disabled in `automaticAccountSwitchingByProvider`. */
+  disabledProviders?: ('claude' | 'codex' | 'antigravity')[]
   /** Orca's saved per-provider account order. Legacy `settings.chain` strings below can seed it. */
   orcaOrder?: Partial<Record<'claude' | 'codex' | 'antigravity', string[]>> | (() => Promise<Partial<Record<'claude' | 'codex' | 'antigravity', string[]>>>)
   /** Simulates headless Orca (`orca serve`) returning `deferredRestarts: true` on select. */
@@ -150,6 +152,7 @@ function world(options: {
   let next = 2
   const panes = [...options.panes]
   const pausedAccounts = [...(options.pausedAccounts ?? [])]
+  const disabledProviders = [...(options.disabledProviders ?? [])]
   const cliCalls: string[] = []
   /** The selections that asked Orca to leave the running sessions where they are. */
   const keeps: string[] = []
@@ -257,6 +260,7 @@ function world(options: {
     } : {}),
     orcaSwitchesChatsAtLimit: options.orcaSwitchesChatsAtLimit,
     orcaPausedAccounts: () => pausedAccounts,
+    orcaDisabledProviders: () => disabledProviders,
     ...((options.orcaOrder || options.settings?.chain) ? {
       orcaAccountOrder: async () =>
         typeof options.orcaOrder === 'function'
@@ -12603,5 +12607,219 @@ test('Orca 1.4.328 (#87226): Antigravity cooldown ignores readings inside 60 s a
     assert.equal(stored(w).health['antigravity:a1']?.cooldownUntil, undefined, 'reading > 60 s after refusal with room in all pools lifts Antigravity cooldown')
   } finally {
     await worker.deactivate()
+  }
+})
+
+test('Orca 1.4.329 (#87581, #87579, #87580): per-provider automaticAccountSwitchingByProvider gates automatic moves while keeping other providers and manual switches working', async () => {
+  assert.equal(orcaAutoSwitchEnabled({ automaticAccountSwitching: true, automaticAccountSwitchingByProvider: { claude: false } }), true)
+  assert.equal(orcaAutoSwitchEnabled({ automaticAccountSwitching: true, automaticAccountSwitchingByProvider: { claude: false } }, 'claude'), false)
+  assert.equal(orcaAutoSwitchEnabled({ automaticAccountSwitching: true, automaticAccountSwitchingByProvider: { claude: false } }, 'codex'), true)
+  assert.equal(orcaAutoSwitchEnabled({ automaticAccountSwitching: false, automaticAccountSwitchingByProvider: { codex: true } }, 'codex'), false)
+  assert.deepEqual(
+    orcaDisabledAutoSwitchProviders({ automaticAccountSwitching: true, automaticAccountSwitchingByProvider: { claude: false, codex: true, antigravity: false } }),
+    ['claude', 'antigravity']
+  )
+
+  const disabled: ('claude' | 'codex' | 'antigravity')[] = ['claude']
+  const w = world({
+    panes: [
+      { terminalId: 't_claude', agent: 'claude', state: 'done', sessionId: 'sc1' },
+      { terminalId: 't_codex', agent: 'codex', state: 'done', sessionId: 'sx1' }
+    ],
+    tails: {
+      t_claude: fx.CLAUDE_SESSION_LIMIT,
+      t_codex: ['■ Rate limit reached. Try again in 2h.']
+    },
+    orcaSwitchesChatsAtLimit: async () => true,
+    disabledProviders: disabled,
+    state: { paneSeat: { t_claude: 'claude:c1', t_codex: 'codex:x1' } }
+  })
+  const worker = await w.mount()
+  try {
+    await w.rotator.accounts(true)
+    const snap = w.rotator.snapshot()
+    assert.deepEqual(snap.orcaAutoSwitchOff, ['claude'])
+    assert.equal(snap.held, undefined, 'global held is unset when only one provider is disabled')
+    assert.equal(snap.services.claude, true, 'OAH own service_claude setting stays untouched')
+
+    // Claude limit is observed only while Claude automatic switching is off in Orca.
+    await worker.emit('agent.status.changed', statusEvent('t_claude'))
+    assert.deepEqual(selects(w), [], 'Claude does not switch automatically when disabled in Orca')
+
+    // Codex still switches automatically because only Claude is disabled.
+    await worker.emit('agent.status.changed', statusEvent('t_codex'))
+    assert.deepEqual(selects(w), ['select codex system'], 'Codex switches automatically while Claude is off in Orca')
+
+    // Explicit manual switch for Claude still works (Orca #87580 / #87601).
+    const res = await worker.request('rotator.switchTo', { target: { seatKey: 'claude:c2' } })
+    assert.match(res.message, /two@example\.test/i)
+    assert.deepEqual(selects(w), ['select codex system', 'select claude c2'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Orca 1.4.329 (#96416): Codex session stop and dated Claude stop on weekly-only meters recover once early on weekly <= 50 %, repeat refusal stands, and Codex model limits skip early try', async () => {
+  const hour = 3_600_000
+  let now = 1_000_000
+  let x1Reading: Record<string, any> = {
+    provider: 'codex',
+    status: 'ok',
+    weekly: { usedPercent: 100, windowMinutes: 10080, resetsAt: now + 72 * hour },
+    updatedAt: now,
+    usageMetadata: { readingAccount: { accountId: 'x1' } }
+  }
+  const wCodex = world({
+    panes: [{ terminalId: 't1', agent: 'codex', state: 'done', sessionId: 'sx1' }],
+    tails: { t1: ['■ Rate limit reached for 5-hour window. Try again in 72h.'] },
+    state: { paneSeat: { t1: 'codex:x1' } },
+    accounts: (list) => ({
+      ...list,
+      rateLimits: {
+        ...list.rateLimits,
+        codex: list.codex.activeAccountId === 'x1' ? x1Reading : list.rateLimits.codex,
+        inactiveCodexAccounts: list.codex.activeAccountId === 'x1' ? [] : [{ accountId: 'x1', rateLimits: x1Reading }]
+      }
+    })
+  })
+  const workerCodex = await wCodex.mount()
+  try {
+    await wCodex.rotator.accounts(true)
+    await workerCodex.emit('agent.status.changed', statusEvent('t1'))
+    assert.ok((stored(wCodex).health['codex:x1']?.cooldownUntil ?? 0) > now, 'x1 cooled on session stop')
+
+    // Weekly-only reading at 51 % does NOT clear.
+    wCodex.advance(2 * MIN)
+    now += 2 * MIN
+    x1Reading = {
+      provider: 'codex',
+      status: 'ok',
+      weekly: { usedPercent: 51, windowMinutes: 10080, resetsAt: now + 72 * hour },
+      updatedAt: now,
+      usageMetadata: { readingAccount: { accountId: 'x1' } }
+    }
+    await wCodex.rotator.accounts(true)
+    assert.ok((stored(wCodex).health['codex:x1']?.cooldownUntil ?? 0) > now, 'weekly 51 % stays cooled')
+
+    // Weekly-only reading at 10 % clears once early even though 5h meter is absent.
+    wCodex.advance(2 * MIN)
+    now += 2 * MIN
+    x1Reading = {
+      provider: 'codex',
+      status: 'ok',
+      weekly: { usedPercent: 10, windowMinutes: 10080, resetsAt: now + 72 * hour },
+      updatedAt: now,
+      usageMetadata: { readingAccount: { accountId: 'x1' } }
+    }
+    await wCodex.rotator.accounts(true)
+    assert.equal(stored(wCodex).health['codex:x1']?.cooldownUntil, undefined, 'weekly <= 50 % clears Codex session stop once early on weekly-only account')
+
+    // Repeat refusal inside the original block stands even when weekly stays <= 50 %.
+    await workerCodex.request('rotator.switchTo', { target: { seatKey: 'codex:x1' } })
+    wCodex.advance(2 * MIN)
+    now += 2 * MIN
+    wCodex.panes.push({ terminalId: 't_repeat', agent: 'codex', state: 'done', sessionId: 'sx2', workspaceId: 'w1', paneKey: 'pane-t_repeat' } as any)
+    ;(wCodex.rotator as any).state.paneSeat['t_repeat'] = 'codex:x1'
+    wCodex.tails['t_repeat'] = ['■ Rate limit reached for 5-hour window. Try again in 72h.']
+    await workerCodex.emit('agent.status.changed', statusEvent('t_repeat'))
+    assert.ok((stored(wCodex).health['codex:x1']?.cooldownUntil ?? 0) > now, 'repeat refusal cools x1 again')
+
+    wCodex.advance(2 * MIN)
+    now += 2 * MIN
+    x1Reading = {
+      provider: 'codex',
+      status: 'ok',
+      weekly: { usedPercent: 5, windowMinutes: 10080, resetsAt: now + 72 * hour },
+      updatedAt: now,
+      usageMetadata: { readingAccount: { accountId: 'x1' } }
+    }
+    await wCodex.rotator.accounts(true)
+    assert.ok((stored(wCodex).health['codex:x1']?.cooldownUntil ?? 0) > now, 'repeat refusal stays cooled until reset')
+  } finally {
+    await workerCodex.deactivate()
+  }
+
+  // Codex per-model limit (`usage limit for <model>`) skips unnamed/weekly-only early recovery.
+  now = 1_000_000
+  let modelReading: Record<string, any> = {
+    provider: 'codex',
+    status: 'ok',
+    weekly: { usedPercent: 80, windowMinutes: 10080, resetsAt: now + 72 * hour },
+    updatedAt: now,
+    usageMetadata: { readingAccount: { accountId: 'x1' } }
+  }
+  const wModel = world({
+    panes: [{ terminalId: 't1', agent: 'codex', state: 'done', sessionId: 'sm1' }],
+    tails: { t1: ["■ You've hit your usage limit for gpt-5-codex. Try again in 4h."] },
+    state: { paneSeat: { t1: 'codex:x1' } },
+    accounts: (list) => ({
+      ...list,
+      rateLimits: {
+        ...list.rateLimits,
+        codex: list.codex.activeAccountId === 'x1' ? modelReading : list.rateLimits.codex,
+        inactiveCodexAccounts: list.codex.activeAccountId === 'x1' ? [] : [{ accountId: 'x1', rateLimits: modelReading }]
+      }
+    })
+  })
+  const workerModel = await wModel.mount()
+  try {
+    await wModel.rotator.accounts(true)
+    await workerModel.emit('agent.status.changed', statusEvent('t1'))
+    assert.ok((stored(wModel).health['codex:x1']?.cooldownUntil ?? 0) > now)
+    wModel.advance(2 * MIN)
+    now += 2 * MIN
+    modelReading = {
+      provider: 'codex',
+      status: 'ok',
+      weekly: { usedPercent: 5, windowMinutes: 10080, resetsAt: now + 72 * hour },
+      updatedAt: now,
+      usageMetadata: { readingAccount: { accountId: 'x1' } }
+    }
+    await wModel.rotator.accounts(true)
+    assert.ok((stored(wModel).health['codex:x1']?.cooldownUntil ?? 0) > now, 'Codex per-model limit does not clear early on weekly room')
+  } finally {
+    await workerModel.deactivate()
+  }
+
+  // Claude dated date-only stop on a weekly-only account (no session meter) clears once early at weekly <= 50 %.
+  now = 1_000_000
+  let claudeWeeklyOnly: Record<string, any> = {
+    provider: 'claude',
+    status: 'ok',
+    weekly: { usedPercent: 80, windowMinutes: 10080, resetsAt: now + 72 * hour },
+    updatedAt: now,
+    usageMetadata: { readingAccount: { accountId: 'c1' } }
+  }
+  const wClaude = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 'scw1' }],
+    tails: { t1: ["  ⎿  You've hit your limit · resets in 2h"] },
+    state: { paneSeat: { t1: 'claude:c1' } },
+    accounts: (list) => ({
+      ...list,
+      rateLimits: {
+        ...list.rateLimits,
+        claude: list.claude.activeAccountId === 'c1' ? claudeWeeklyOnly : list.rateLimits.claude,
+        inactiveClaudeAccounts: list.claude.activeAccountId === 'c1' ? [] : [{ accountId: 'c1', rateLimits: claudeWeeklyOnly }]
+      }
+    })
+  })
+  const workerClaude = await wClaude.mount()
+  try {
+    await wClaude.rotator.accounts(true)
+    await workerClaude.emit('agent.status.changed', statusEvent('t1'))
+    assert.ok((stored(wClaude).health['claude:c1']?.cooldownUntil ?? 0) > now)
+    wClaude.advance(2 * MIN)
+    now += 2 * MIN
+    claudeWeeklyOnly = {
+      provider: 'claude',
+      status: 'ok',
+      weekly: { usedPercent: 15, windowMinutes: 10080, resetsAt: now + 72 * hour },
+      updatedAt: now,
+      usageMetadata: { readingAccount: { accountId: 'c1' } }
+    }
+    await wClaude.rotator.accounts(true)
+    assert.equal(stored(wClaude).health['claude:c1']?.cooldownUntil, undefined, 'dated Claude stop on weekly-only account clears once early when weekly <= 50 %')
+  } finally {
+    await workerClaude.deactivate()
   }
 })

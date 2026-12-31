@@ -45,9 +45,10 @@ export function formatStatus(snap: Snapshot, version: string, now = Date.now()):
 
   for (const { provider: p, seats } of groups) {
     out.push('')
-    const off = snap.services?.[p] === false ? '  (automatic hand-off off)' : ''
+    const orcaOff = !snap.held && snap.orcaAutoSwitchOff?.includes(p) ? '  (off in Orca Settings)' : ''
+    const off = !orcaOff && snap.services?.[p] === false ? '  (automatic hand-off off)' : ''
     const onScreen = snap.focused === p ? '  · on screen' : ''
-    out.push(`${PROVIDER_NAME[p] ?? p}${off}${onScreen}`)
+    out.push(`${PROVIDER_NAME[p] ?? p}${orcaOff}${off}${onScreen}`)
     // As the panel: the account the session on screen runs on is "active"; where new sessions
     // start, when that is another account, is "new sessions".
     const elsewhere = seats.some((x) => x.inUse)

@@ -14,7 +14,7 @@ import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 import type { ChatInfo, Cli, Conversation, FocusedTab } from './engine.ts'
 import { defaultOrcaUserData } from './statusline-files.ts'
-import { assertNever, type Provider } from './types.ts'
+import { assertNever, PROVIDERS, type Provider } from './types.ts'
 
 const MAC_APP_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca'
 const MAC_UNPACKED_OUT = '/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out'
@@ -380,15 +380,31 @@ function envArgs(server?: string): string[] {
 }
 
 /** Parses Orca's `settings.get` payload for automatic account switching opt-in.
+ *  - Orca >= 1.4.329 (#87581): `automaticAccountSwitchingByProvider` can disable individual
+ *    providers (`{ claude: false }`) while the global `automaticAccountSwitching` switch stays on.
  *  - Orca >= 1.4.292: `automaticAccountSwitching` is a boolean (`true`), and `experimentalAccountSwitching` is no longer required unless explicitly `false`.
  *  - Orca 1.4.261–1.4.291: `experimentalAccountSwitching === true` and `automaticAccountSwitching.acceptedAt` is a positive timestamp. */
-export function orcaAutoSwitchEnabled(settings: Record<string, any> | null | undefined): boolean {
+export function orcaAutoSwitchEnabled(settings: Record<string, any> | null | undefined, provider?: Provider): boolean {
   if (!settings || typeof settings !== 'object') return false
+  let enabled: boolean
   if (typeof settings.automaticAccountSwitching === 'boolean') {
-    return settings.automaticAccountSwitching === true && settings.experimentalAccountSwitching !== false
+    enabled = settings.automaticAccountSwitching === true && settings.experimentalAccountSwitching !== false
+  } else {
+    const acceptedAt = settings.automaticAccountSwitching?.acceptedAt
+    enabled = settings.experimentalAccountSwitching === true && Number.isSafeInteger(acceptedAt) && acceptedAt > 0
   }
-  const acceptedAt = settings.automaticAccountSwitching?.acceptedAt
-  return settings.experimentalAccountSwitching === true && Number.isSafeInteger(acceptedAt) && acceptedAt > 0
+  if (!enabled) return false
+  if (!provider) return true
+  const byProvider = settings.automaticAccountSwitchingByProvider
+  return !(byProvider && typeof byProvider === 'object' && !Array.isArray(byProvider) && byProvider[provider] === false)
+}
+
+/** Providers whose automatic switching is explicitly disabled in Orca's per-provider settings
+ *  (`automaticAccountSwitchingByProvider`, Orca 1.4.329 #87581). */
+export function orcaDisabledAutoSwitchProviders(settings: Record<string, any> | null | undefined): Provider[] {
+  const byProvider = settings?.automaticAccountSwitchingByProvider
+  if (!byProvider || typeof byProvider !== 'object' || Array.isArray(byProvider)) return []
+  return PROVIDERS.filter((provider) => byProvider[provider] === false)
 }
 
 const PANE_ACCOUNT_PROVIDERS: ReadonlySet<string> = new Set(['claude', 'codex', 'antigravity'])
@@ -525,6 +541,7 @@ function agySeatKeys(rows: unknown): string[] | undefined {
 
 export function nodeCli(getPath: () => Promise<string>): Cli {
   const pausedByServer = new Map<string, string[]>()
+  const disabledAutoSwitchByServer = new Map<string, Provider[]>()
   const codexSharesByServer = new Map<string, boolean>()
   const orderByServer = new Map<string, { at: number; order: Partial<Record<Provider, string[]>> }>()
   const agyOrderByServer = new Map<string, string[]>()
@@ -535,6 +552,7 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
   const cacheOrcaSettings = (cacheKey: string, server: string | undefined, settings: unknown) => {
     if (settings && typeof settings === 'object') {
       pausedByServer.set(cacheKey, orcaPausedSeatKeys(settings as Record<string, any>, server))
+      disabledAutoSwitchByServer.set(cacheKey, orcaDisabledAutoSwitchProviders(settings as Record<string, any>))
       codexSharesByServer.set(cacheKey, (settings as Record<string, any>).codexShareHistoryAcrossAccounts !== false)
     }
   }
@@ -589,6 +607,9 @@ export function nodeCli(getPath: () => Promise<string>): Cli {
     },
     orcaPausedAccounts(server) {
       return pausedByServer.get(server ?? 'local') ?? []
+    },
+    orcaDisabledProviders(server) {
+      return disabledAutoSwitchByServer.get(server ?? 'local') ?? []
     },
     async orcaMoveInOrder(provider, accountId, by, server) {
       const cli = resolveOrcaCli(await getPath())

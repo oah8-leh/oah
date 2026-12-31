@@ -140,7 +140,7 @@ test('worker pushes keep the panel current; waiting sessions are called out', as
   await view.press({ text: 'Cancel' })
   assert.deepEqual(cancelled, ['t1'])
   await view.post('rotator.changed', snapshot({ paused: true }))
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.26.6' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.26.7' }), false)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -294,7 +294,7 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   const state = () => view.find({ text: /^(Early hand-offs on|Early once you step away|At limit only|Paused)$/ })
   assert.equal(state()?.text, 'Early hand-offs on')
   assert.equal(state()?.props.tone, 'success')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.26.6' }), true)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.26.7' }), true)
   await view.post('rotator.changed', snapshot({ mode: 'smart', userHere: true }))
   assert.equal(state()?.text, 'Early once you step away')
   assert.equal(state()?.props.tone, 'success')
@@ -304,9 +304,9 @@ test('beside the switch, what automatic hand-off is doing now, in words and colo
   await view.post('rotator.changed', snapshot({ mode: 'smart', paused: true }))
   assert.equal(state()?.text, 'Paused')
   assert.equal(state()?.props.tone, 'warning')
-  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.26.6' }), false)
+  assert.equal(view.valueOf({ label: 'OAH (Orca Auto Hand-off) v0.26.7' }), false)
   // The first line is named as the panel is in Orca's sidebar; refresh beside the state.
-  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.26.6' }))
+  assert.ok(view.find({ label: 'OAH (Orca Auto Hand-off) v0.26.7' }))
   assert.ok(view.find({ label: 'Refresh usage' }))
   await view.unmount()
 })
@@ -1764,6 +1764,31 @@ test('UsageBar renders a window whose resetsAt has already passed as 100% left (
   assert.ok(view.find({ text: '100% left' }))
   assert.ok(view.find({ text: '75% left' }))
   assert.equal(view.find({ text: '0% left' }), null)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('Orca 1.4.329 (#87581): panel marks a provider turned off in Orca Settings without hiding other providers', async () => {
+  const base = snapshot()
+  const host = mockHost({
+    requests: {
+      'rotator.snapshot': () =>
+        snapshot({
+          seats: [
+            ...base.seats,
+            { key: 'codex:x2', provider: 'codex', accountId: 'x2', label: 'pro@example.test', active: false, usage: { known: false } }
+          ],
+          orcaAutoSwitchOff: ['claude'],
+          waiting: [{ terminalId: 't1', workspaceId: 'w1', agent: 'claude', wakeAt: NOW + 60_000 }]
+        }),
+      'rotator.consoleLine': () => ({ installed: false })
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: 'Automatic switching for Claude is off in Orca Settings → AI Provider Accounts.' }))
+  assert.ok(view.find({ text: /Automatic switching for Claude is off in Orca Settings → AI Provider Accounts, so it waits\./ }))
+  assert.equal(view.find({ testId: 'auto-claude' }), null)
+  assert.ok(view.find({ testId: 'auto-codex' }), 'Codex switch stays visible when only Claude is off in Orca')
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })

@@ -586,3 +586,63 @@ test('Orca 1.4.328 (#94617, #94763): parses Claude no-subscription with planRefu
   assert.equal(ag1.usage.model?.name, 'Claude and GPT 5h')
   assert.equal(ag1.usage.model?.resetsAt, T0 + 4 * HOUR)
 })
+
+test('Orca 1.4.329 (#72270, #95236, #57209): Codex 30-day session window maps to monthly, omitted keyring systemDefault stays visible when live usage is ok, and usage-unavailable avoids sign-in', () => {
+  // #72270: Codex Free/Go sends its single 30-day window in `rateLimits.codex.session` with `windowMinutes: 43200`.
+  const freeGo = parseAccounts({
+    codex: {
+      activeAccountId: null,
+      accounts: []
+      // #95236: systemDefault omitted (keyring / unreadable auth.json)
+    },
+    rateLimits: {
+      codex: {
+        provider: 'codex',
+        status: 'ok',
+        updatedAt: T0,
+        session: { usedPercent: 65, windowMinutes: 43_200, resetsAt: T0 + 25 * 24 * HOUR },
+        usageMetadata: { readingAccount: { accountId: 'codex-system-default' } }
+      }
+    }
+  })
+  const sys = freeGo.seats.find((s) => s.key === 'codex:system')
+  assert.ok(sys, 'keyring Codex systemDefault with ok reading creates codex:system seat')
+  assert.equal(freeGo.active.codex, 'codex:system')
+  assert.equal(sys.usage.known, true)
+  assert.equal(sys.usage.session, undefined, '30-day window is not placed in 5h session slot')
+  assert.equal(sys.usage.monthly?.usedPercent, 65)
+  assert.equal(sys.usage.monthly?.resetsAt, T0 + 25 * 24 * HOUR)
+
+  // Explicit proven-absent `systemDefault: { hasAuth: false, authKind: 'none' }` still omits codex:system.
+  const provenAbsent = parseAccounts({
+    codex: {
+      activeAccountId: null,
+      accounts: [{ id: 'x1', email: 'x1@example.test' }],
+      systemDefault: { hasAuth: false, authKind: 'none' }
+    },
+    rateLimits: {
+      codex: { provider: 'codex', status: 'ok', updatedAt: T0, session: { usedPercent: 10, windowMinutes: 300, resetsAt: T0 + HOUR } }
+    }
+  })
+  assert.equal(provenAbsent.seats.find((s) => s.key === 'codex:system'), undefined)
+
+  // #57209: API-key login in keyring reports `status: 'unavailable'` + `failureKind: 'usage-unavailable'` and must not trigger `sign-in`.
+  const apiKeyKeyring = parseAccounts({
+    codex: {
+      activeAccountId: 'x1',
+      accounts: [{ id: 'x1', email: 'x1@example.test' }]
+    },
+    rateLimits: {
+      codex: {
+        provider: 'codex',
+        status: 'unavailable',
+        error: 'ChatGPT authentication required to read rate limits',
+        updatedAt: T0,
+        usageMetadata: { failureKind: 'usage-unavailable', readingAccount: { accountId: 'x1' } }
+      }
+    }
+  })
+  const x1 = apiKeyKeyring.seats.find((s) => s.key === 'codex:x1')!
+  assert.equal(x1.usage.known, false)
+  assert.equal(x1.usage.reason, 'not-reported')
+})

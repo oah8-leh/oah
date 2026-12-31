@@ -6,6 +6,11 @@ import type { ModelWindow, Provider, Seat, SeatUsage, UsageWindow } from './type
 
 type Json = Record<string, any>
 
+/** Shortest billing month (28 days minus 1 h DST, matching probes.ts) and weekly window threshold
+ *  so Codex Free/Go 30-day windows reported in `r.session` (Orca 1.4.329 #72270) map to `monthly`. */
+const MIN_MONTHLY_WINDOW_MINUTES = (28 * 24 - 1) * 60
+const MIN_WEEKLY_WINDOW_MINUTES = 6.5 * 24 * 60
+
 function win(value: unknown): UsageWindow | undefined {
   if (!value || typeof value !== 'object') return undefined
   const v = value as Json
@@ -33,7 +38,20 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string | readonl
   }
   let session = win(r.session)
   let weekly = win(r.weekly)
-  const monthly = win(r.monthly)
+  let monthly = win(r.monthly)
+  // Orca 1.4.329 (#72270): Codex Free/Go plans report their single 30-day window in `r.session`
+  // with `windowMinutes: 43200` (snapped ±1 min). Promote long windows to `monthly` / `weekly`
+  // so OAH's `accounts.ts` and `probes.ts` agree and 30d usage is never halved or expired as 5h.
+  const sessionMins = typeof r.session?.windowMinutes === 'number' && Number.isFinite(r.session.windowMinutes) ? r.session.windowMinutes : undefined
+  if (session && sessionMins !== undefined) {
+    if (!monthly && sessionMins >= MIN_MONTHLY_WINDOW_MINUTES) {
+      monthly = session
+      session = undefined
+    } else if (!weekly && sessionMins >= MIN_WEEKLY_WINDOW_MINUTES && sessionMins < MIN_MONTHLY_WINDOW_MINUTES) {
+      weekly = session
+      session = undefined
+    }
+  }
   // Model buckets: Claude reports e.g. `fableWeekly`, `opusWeekly`. Every one is kept, since a
   // session is judged by its own model's; `model` is the fullest, for the places that show one.
   const buckets: ModelWindow[] = []
@@ -199,10 +217,20 @@ export function parseAccounts(result: Json): AccountView {
     // Orca 1.4.324 (#82955, #84175): Claude reports `systemDefaultEmail` even when no managed
     // accounts are saved (`accounts.length === 0`), while omitting `systemDefaultHome` until at
     // least one account is saved. Keep an explicit `systemDefaultHome: null` as absent.
+    // Orca 1.4.329 (#95236, #57209): Codex omits `systemDefault` when its login lives in the OS
+    // keyring (`cli_auth_credentials_store != 'file'`) or `auth.json` could not be read, while
+    // still reporting live usage (`rateLimits.codex.status === 'ok'`) via app-server RPC. Keep
+    // explicit `systemDefault: { hasAuth: false, authKind: 'none' }` as proven absent.
+    const hasCodexSystemReading =
+      provider === 'codex' &&
+      block.systemDefault == null &&
+      ((activeId === null && rl.codex?.status === 'ok') ||
+        (Array.isArray(inactive) &&
+          inactive.some((row: Json) => row?.accountId === 'codex-system-default' && row?.rateLimits?.status === 'ok')))
     const hasSystem =
       provider === 'claude'
         ? !!block.systemDefaultHome || (block.systemDefaultHome !== null && accounts.length === 0 && !!systemEmail)
-        : !!block.systemDefault?.hasAuth
+        : !!block.systemDefault?.hasAuth || hasCodexSystemReading
 
     for (const a of accounts) {
       const isActive = activeId === a.id
