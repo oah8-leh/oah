@@ -170,11 +170,44 @@ async function probeClaudeProfile(home: string, email: string, org: string, now:
 
 export function parseAntigravityQuota(payload: Json, now: number): SeatUsage {
   const buckets = new Map<string, UsageWindow>()
+  const isWeeklyBucket = (b: Json) =>
+    b?.window === 'weekly' || (typeof b?.bucketId === 'string' && b.bucketId.endsWith('-weekly'))
+  const isFiveHourBucket = (b: Json) =>
+    b?.window === '5h' || (typeof b?.bucketId === 'string' && b.bucketId.endsWith('-5h'))
   for (const group of Array.isArray(payload?.groups) ? payload.groups : []) {
-    for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
-      const remaining = bucket?.remainingFraction
+    const rawBuckets = Array.isArray(group?.buckets) ? group.buckets : []
+    const enabledEntries: { raw: Json; id: string; win: UsageWindow }[] = []
+    for (const bucket of rawBuckets) {
+      if (!bucket || typeof bucket !== 'object' || bucket.disabled === true || typeof bucket.bucketId !== 'string') continue
+      const remaining = bucket.remainingFraction
       if (typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0 || remaining > 1) continue
-      buckets.set(bucket.bucketId, { usedPercent: Math.round((1 - remaining) * 10_000) / 100, resetsAt: toMs(bucket.resetTime) })
+      // Orca 1.4.330 (#103323): never promote sub-100 remainingFraction > 0 to 100 %.
+      const usedPercent = remaining <= 0 ? 100 : Math.min(99.99, Math.round((1 - remaining) * 10_000) / 100)
+      const win: UsageWindow = { usedPercent, resetsAt: toMs(bucket.resetTime) }
+      enabledEntries.push({ raw: bucket, id: bucket.bucketId, win })
+      buckets.set(bucket.bucketId, win)
+    }
+    // Orca 1.4.330 (#102246): agy marks a group's 5h bucket disabled while its weekly cap is
+    // spent; preserve it as 100 % until the weekly reset, and drop disabled buckets otherwise so
+    // an unmetered bucket never invents 0 % headroom.
+    let exhaustedWeekly: UsageWindow | null = null
+    for (const { raw, win } of enabledEntries) {
+      if (!isWeeklyBucket(raw) || win.usedPercent < 100) continue
+      if (!exhaustedWeekly || (win.resetsAt !== null && (exhaustedWeekly.resetsAt === null || win.resetsAt > exhaustedWeekly.resetsAt))) {
+        exhaustedWeekly = win
+      }
+    }
+    let hasEnabled5h = enabledEntries.some(({ raw }) => isFiveHourBucket(raw))
+    if (exhaustedWeekly && !hasEnabled5h) {
+      for (const bucket of rawBuckets) {
+        if (!bucket || typeof bucket !== 'object' || bucket.disabled !== true || typeof bucket.bucketId !== 'string') continue
+        if (!isFiveHourBucket(bucket)) continue
+        const rem = bucket.remainingFraction
+        if (rem !== undefined && rem !== null && (typeof rem !== 'number' || !Number.isFinite(rem))) continue
+        buckets.set(bucket.bucketId, { usedPercent: 100, resetsAt: exhaustedWeekly.resetsAt })
+        hasEnabled5h = true
+        break
+      }
     }
   }
   const gemini5h = buckets.get('gemini-5h')
@@ -492,8 +525,8 @@ export function managedProfileQuota(now: () => number, persisted: {
       const directAt = usage?.updatedAt ?? 0
       const interval = claude ? CLAUDE_QUOTA_INTERVAL : PROFILE_QUOTA_MAX_AGE
       const recentDirect = !!usage && attemptedAt - directAt < interval
-      // An earlier direct reading stands in only when Orca has nothing newer.
-      if (usage && recentDirect && (!seat.usage.known || (usage.updatedAt ?? 0) >= (seat.usage.updatedAt ?? 0))) seat.usage = usage
+      // An earlier direct reading stands in only when Orca has nothing newer (or only a hydrated reading).
+      if (usage && recentDirect && (!seat.usage.known || seat.usage.hydrated || (usage.updatedAt ?? 0) >= (seat.usage.updatedAt ?? 0))) seat.usage = usage
       const blockedUntil = backoff.get(seat.key)
       if (blockedUntil > attemptedAt) {
         seat.directQuotaIssue = { reason: 'rate-limited', retryAt: blockedUntil }

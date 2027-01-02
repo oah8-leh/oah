@@ -70,6 +70,19 @@ export const CLAUDE_NO_SUBSCRIPTION =
 const CODEX_WRAPPED_SAFETY_REFUSAL =
   /\bstream disconnected before completion: [\w.:/-]{1,128} refused this request \(safety filter: (?:cyber_policy|bio_policy)(?: \u2014 |\))/i
 
+// Claude gateway input-token context-full refusal wrapped in HTTP 500 (Orca 1.4.330 #101594):
+// permanent context-window exhaustion is not a transient API error and must not be auto-retried.
+// Per-time-unit token rate limits (per minute, TPM) stay outside this guard.
+const CLAUDE_GATEWAY_CONTEXT_FULL = [
+  /\binput token limit is \d+(?=\.?[ \t]*$|\.\s)/im,
+  /\binput exceeds the context limit \(\d+ tokens\)/i
+]
+
+function isClaudeGatewayContextFull(text: string): boolean {
+  const head = text.split(/\s\u00b7\s/, 1)[0] ?? text
+  return CLAUDE_GATEWAY_CONTEXT_FULL.some((pattern) => pattern.test(head))
+}
+
 function isClaudeAuthRefusal(text: string): boolean {
   if (CLAUDE_NO_SUBSCRIPTION.test(text)) return false
   if (CLAUDE_TERMINAL_POLICY_DENIAL.test(text)) return true
@@ -259,6 +272,7 @@ export function classify(provider: Provider, lines: readonly string[], now: numb
     for (const rule of adapter.rules) {
       if (non429HttpTrailer && (rule.kind === 'rate_limit' || rule.kind === 'model_cap')) continue
       if (provider === 'claude' && rule.kind === 'auth' && isClaudeAuthRefusal(ruleText)) continue
+      if (provider === 'claude' && rule.kind === 'api_error' && isClaudeGatewayContextFull(ruleText)) continue
       if (provider === 'codex' && rule.kind === 'api_error' && CODEX_WRAPPED_SAFETY_REFUSAL.test(ruleText)) continue
       const m = ruleText.match(rule.re)
       if (!m) continue

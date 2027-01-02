@@ -448,3 +448,64 @@ test('Orca 1.4.328 (#94617): classifyClaudeOAuthHttpError distinguishes 403 oaut
   const generic403 = new Response(JSON.stringify({ error: { message: 'Forbidden' } }), { status: 403 })
   assert.equal((await classifyClaudeOAuthHttpError(generic403, now)).reason, 'stale-token')
 })
+
+test('Orca 1.4.330 (#102246, #103323): parseAntigravityQuota preserves disabled 5h bucket when sibling weekly is spent, drops it otherwise, and keeps sub-100 below 100', () => {
+  const now = Date.parse('2027-01-02T12:00:00Z')
+  const geminiReset = '2027-01-06T00:00:00Z'
+  const thirdPartyReset = '2027-01-05T12:00:00Z'
+  const spent = parseAntigravityQuota(
+    {
+      groups: [
+        {
+          buckets: [
+            { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0, resetTime: geminiReset, disabled: false },
+            { bucketId: 'gemini-5h', window: '5h', remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z', disabled: true }
+          ]
+        },
+        {
+          buckets: [
+            { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0, resetTime: thirdPartyReset, disabled: false },
+            { bucketId: '3p-5h', window: '5h', disabled: true }
+          ]
+        }
+      ]
+    },
+    now
+  )
+  assert.deepEqual(spent.session, { usedPercent: 100, resetsAt: Date.parse(geminiReset) })
+  assert.deepEqual(spent.weekly, { usedPercent: 100, resetsAt: Date.parse(geminiReset) })
+  assert.equal(spent.model?.name, 'Claude and GPT weekly')
+  assert.equal(spent.model?.usedPercent, 100)
+  assert.equal(spent.model?.resetsAt, Date.parse(thirdPartyReset))
+
+  // When weekly is not exhausted, a disabled 5h bucket is dropped (never invents 0 % room).
+  const notSpent = parseAntigravityQuota(
+    {
+      groups: [
+        {
+          buckets: [
+            { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.4, resetTime: geminiReset },
+            { bucketId: 'gemini-5h', window: '5h', remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z', disabled: true }
+          ]
+        }
+      ]
+    },
+    now
+  )
+  assert.equal(notSpent.session, undefined)
+  assert.equal(notSpent.weekly?.usedPercent, 60)
+
+  // #103323: tiny remainingFraction > 0 never promotes usedPercent to 100.
+  const nearlySpent = parseAntigravityQuota(
+    {
+      groups: [
+        {
+          buckets: [{ bucketId: 'gemini-5h', remainingFraction: 0.00001, resetTime: geminiReset }]
+        }
+      ]
+    },
+    now
+  )
+  assert.ok(nearlySpent.session && nearlySpent.session.usedPercent < 100)
+  assert.equal(nearlySpent.session?.usedPercent, 99.99)
+})

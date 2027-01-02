@@ -646,3 +646,135 @@ test('Orca 1.4.329 (#72270, #95236, #57209): Codex 30-day session window maps to
   assert.equal(x1.usage.known, false)
   assert.equal(x1.usage.reason, 'not-reported')
 })
+
+test('Orca 1.4.330 (#103086, #103386): hydrated Claude readings stay cached/non-live, Claude kept-error spent windows veto, and elapsed hydrated windows drop without inventing 0 % room', () => {
+  const raw = {
+    claude: {
+      activeAccountId: 'c1',
+      accounts: [
+        { id: 'c1', email: 'c1@example.test', lastAuthenticatedAt: T0 - 5 * HOUR },
+        { id: 'c2', email: 'c2@example.test', lastAuthenticatedAt: T0 - 5 * HOUR },
+        { id: 'c3', email: 'c3@example.test', lastAuthenticatedAt: T0 - 5 * HOUR },
+        { id: 'c4', email: 'c4@example.test', lastAuthenticatedAt: T0 - HOUR },
+        { id: 'c5', email: 'c5@example.test', lastAuthenticatedAt: T0 - 5 * HOUR }
+      ]
+    },
+    codex: {
+      activeAccountId: 'x1',
+      accounts: [{ id: 'x1', email: 'x1@example.test', lastAuthenticatedAt: T0 - 5 * HOUR }]
+    },
+    rateLimits: {
+      claude: {
+        provider: 'claude',
+        status: 'ok',
+        updatedAt: T0,
+        session: { usedPercent: 10, resetsAt: T0 + 3 * HOUR },
+        usageMetadata: { readingAccount: { accountId: 'c1' } }
+      },
+      inactiveClaudeAccounts: [
+        {
+          accountId: 'c2',
+          rateLimits: {
+            provider: 'claude',
+            status: 'ok',
+            updatedAt: T0 - 60_000,
+            session: { usedPercent: 25, resetsAt: T0 + 3 * HOUR },
+            weekly: { usedPercent: 40, resetsAt: T0 + 24 * HOUR },
+            usageMetadata: { readingAccount: { accountId: 'c2' }, hydrated: true }
+          }
+        },
+        {
+          accountId: 'c3',
+          rateLimits: {
+            provider: 'claude',
+            status: 'error',
+            error: 'Network failed',
+            updatedAt: T0 - 2 * HOUR,
+            session: { usedPercent: 45, resetsAt: T0 + 2 * HOUR },
+            weekly: { usedPercent: 100, resetsAt: T0 + 24 * HOUR },
+            fableWeekly: { usedPercent: 100, resetsAt: null },
+            usageMetadata: { readingAccount: { accountId: 'c3' }, failureKind: 'network' }
+          }
+        },
+        {
+          // Re-authenticated after the kept error: veto is cleared.
+          accountId: 'c4',
+          rateLimits: {
+            provider: 'claude',
+            status: 'error',
+            error: 'Network failed',
+            updatedAt: T0 - 2 * HOUR,
+            weekly: { usedPercent: 100, resetsAt: T0 + 24 * HOUR },
+            usageMetadata: { readingAccount: { accountId: 'c4' }, failureKind: 'network' }
+          }
+        },
+        {
+          // Signed-out Claude error must not emit a quota veto.
+          accountId: 'c5',
+          rateLimits: {
+            provider: 'claude',
+            status: 'error',
+            error: 'Sign in again',
+            updatedAt: T0 - 2 * HOUR,
+            weekly: { usedPercent: 100, resetsAt: T0 + 24 * HOUR },
+            usageMetadata: { readingAccount: { accountId: 'c5' }, failureKind: 'network', signedOutAt: T0 - 2 * HOUR }
+          }
+        }
+      ],
+      codex: {
+        // Kept-error veto is strictly scoped to Claude; Codex error readings stay unknown.
+        provider: 'codex',
+        status: 'error',
+        error: 'Network failed',
+        updatedAt: T0 - 2 * HOUR,
+        weekly: { usedPercent: 100, resetsAt: T0 + 24 * HOUR },
+        usageMetadata: { readingAccount: { accountId: 'x1' }, failureKind: 'network' }
+      }
+    }
+  }
+
+  const view = parseAccounts(raw)
+  const c2 = view.seats.find((s) => s.key === 'claude:c2')!
+  const c3 = view.seats.find((s) => s.key === 'claude:c3')!
+  const c4 = view.seats.find((s) => s.key === 'claude:c4')!
+  const c5 = view.seats.find((s) => s.key === 'claude:c5')!
+  const x1 = view.seats.find((s) => s.key === 'codex:x1')!
+
+  assert.equal(c2.usage.known, true)
+  assert.equal(c2.usage.source, 'cached')
+  assert.equal(c2.usage.hydrated, true)
+  assert.equal(c2.usage.session?.usedPercent, 25)
+
+  assert.equal(c3.usage.known, true)
+  assert.equal(c3.usage.source, 'cached')
+  assert.equal(c3.usage.hydrated, true)
+  assert.equal(c3.usage.reason, 'error')
+  assert.equal(c3.usage.session, undefined, 'non-spent window is not retained on error reading')
+  assert.equal(c3.usage.weekly?.usedPercent, 100)
+  assert.equal(c3.usage.model, undefined, 'undated model window is not retained on error reading')
+
+  assert.equal(c4.usage.known, false, 're-authenticated account drops pre-auth kept-error veto')
+  assert.equal(c5.usage.known, false, 'signed-out Claude error drops kept-error veto')
+  assert.equal(c5.usage.reason, 'sign-in')
+  assert.equal(x1.usage.known, false, 'Codex error reading never emits kept-error veto')
+
+  // observe() ignores hydrated seats so they never pollute OAH cache; resolve() preserves unexpired
+  // hydrated/kept-error windows and drops elapsed ones without projecting 0 % room.
+  const cache = emptyUsageCache()
+  assert.equal(observe(cache, [c2, c3], T0, {}), false)
+  assert.equal(cache.seats['claude:c2'], undefined)
+
+  const resolvedC2 = resolve(c2, cache, T0, WEEK, {})
+  assert.equal(resolvedC2.known, true)
+  assert.equal(resolvedC2.source, 'cached')
+  assert.equal(resolvedC2.hydrated, true)
+
+  const resolvedC3 = resolve(c3, cache, T0, WEEK, {})
+  assert.equal(resolvedC3.known, true)
+  assert.equal(resolvedC3.hydrated, true)
+  assert.equal(resolvedC3.weekly?.usedPercent, 100)
+
+  const afterResetC3 = resolve(c3, cache, T0 + 25 * HOUR, WEEK, {})
+  assert.equal(afterResetC3.known, false, 'elapsed kept-error window drops back to unknown')
+  assert.equal(afterResetC3.reason, 'error')
+})

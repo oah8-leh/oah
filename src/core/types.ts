@@ -99,6 +99,10 @@ export type SeatUsage = {
   retryAt?: number
   /** Claude: when the plan was refused, kept across repeated error responses (Orca 1.4.328 #94617). */
   planRefusedAt?: number
+  /** Reconstructed by Orca from persisted readings on startup or retained as spent-only windows
+   *  across transient Claude errors (Orca 1.4.330 #103086, #103386): may veto when spent, never
+   *  proves room until freshly read. */
+  hydrated?: true
   session?: UsageWindow
   weekly?: UsageWindow
   /** Provider monthly cap, for a service that reports one. */

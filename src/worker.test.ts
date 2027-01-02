@@ -12823,3 +12823,91 @@ test('Orca 1.4.329 (#96416): Codex session stop and dated Claude stop on weekly-
     await workerClaude.deactivate()
   }
 })
+
+test('Orca 1.4.330 (#103086): hydrated Claude readings never clear active cooldowns, and kept-error spent Claude accounts are skipped on handoff', async () => {
+  const hour = 3_600_000
+  let now = 1_000_000
+  let c1Hydrated = true
+  const w = world({
+    panes: [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    tails: { t1: ["  ⎿  You've hit your 5-hour limit · resets in 2h"] },
+    state: {
+      paneSeat: { t1: 'claude:c1' },
+      health: {
+        'claude:c1': { cooldownUntil: now + 3 * hour, reason: 'rate_limit: 5h', resetKnown: true }
+      }
+    },
+    accounts: (list) => ({
+      ...list,
+      claude: {
+        activeAccountId: 'c1',
+        accounts: [
+          { id: 'c1', email: 'c1@example.test', lastAuthenticatedAt: now - 5 * hour },
+          { id: 'c2', email: 'c2@example.test', lastAuthenticatedAt: now - 5 * hour },
+          { id: 'c3', email: 'c3@example.test', lastAuthenticatedAt: now - 5 * hour }
+        ]
+      },
+      rateLimits: {
+        ...list.rateLimits,
+        claude: {
+          provider: 'claude',
+          status: 'ok',
+          session: { usedPercent: 10, windowMinutes: 300, resetsAt: now + 4 * hour },
+          weekly: { usedPercent: 15, windowMinutes: 10080, resetsAt: now + 72 * hour },
+          updatedAt: now + 60_000,
+          usageMetadata: {
+            readingAccount: { accountId: 'c1' },
+            ...(c1Hydrated ? { hydrated: true as const } : {})
+          }
+        },
+        inactiveClaudeAccounts: [
+          {
+            // Kept-error spent reading on c2 must veto switching to c2 even with an empty OAH cache.
+            accountId: 'c2',
+            rateLimits: {
+              provider: 'claude',
+              status: 'error',
+              error: 'Network failed',
+              weekly: { usedPercent: 100, windowMinutes: 10080, resetsAt: now + 48 * hour },
+              updatedAt: now - 2 * hour,
+              usageMetadata: { readingAccount: { accountId: 'c2' }, failureKind: 'network' }
+            }
+          },
+          {
+            accountId: 'c3',
+            rateLimits: {
+              provider: 'claude',
+              status: 'ok',
+              session: { usedPercent: 25, windowMinutes: 300, resetsAt: now + 4 * hour },
+              weekly: { usedPercent: 30, windowMinutes: 10080, resetsAt: now + 72 * hour },
+              updatedAt: now,
+              usageMetadata: { readingAccount: { accountId: 'c3' } }
+            }
+          }
+        ]
+      }
+    })
+  })
+  const worker = await w.mount()
+  try {
+    // Hydrated room reading on c1 does NOT clear its active cooldown (even with updatedAt > now).
+    w.advance(2 * MIN)
+    now += 2 * MIN
+    await w.rotator.accounts(true)
+    assert.ok((stored(w).health['claude:c1']?.cooldownUntil ?? 0) > now, 'hydrated reading never clears active cooldown')
+
+    // At a limit on c1, kept-error spent c2 is vetoed and c3 is selected instead.
+    await worker.emit('agent.status.changed', statusEvent('t1'))
+    assert.ok(w.cliCalls.includes('select claude c3'), 'skipped kept-error spent c2 and switched to c3')
+    assert.equal(w.cliCalls.includes('select claude c2'), false, 'never picks kept-error spent c2')
+
+    // Once a real non-hydrated live reading arrives on c1, cooldown clears normally.
+    c1Hydrated = false
+    w.advance(2 * MIN)
+    now += 2 * MIN
+    await w.rotator.accounts(true)
+    assert.equal(stored(w).health['claude:c1']?.cooldownUntil, undefined, 'live reading clears active cooldown')
+  } finally {
+    await worker.deactivate()
+  }
+})

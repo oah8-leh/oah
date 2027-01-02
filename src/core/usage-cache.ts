@@ -61,7 +61,7 @@ function signature(u: SeatUsage): string {
  * switch is not trusted for the new account.
  */
 export function isLive(seat: Seat, activeSince: Partial<Record<Provider, number>>): boolean {
-  if (!seat.usage.known) return false
+  if (!seat.usage.known || seat.usage.hydrated) return false
   if (seat.usage.origin && seat.usage.origin !== 'pane') return true
   const since = seat.active ? activeSince[seat.provider] : undefined
   return !(since !== undefined && seat.usage.updatedAt !== undefined && seat.usage.updatedAt < since)
@@ -309,7 +309,43 @@ export function resolve(
   if (current.planRefusedAt !== undefined) keep.planRefusedAt = current.planRefusedAt
   const cached = cachedEntry
   const upToDate = paneFresh || directFresh
-  if (!cached || entryAge < 0 || (!upToDate && (maxAgeMs <= 0 || entryAge > maxAgeMs))) {
+  const hasCached = !!cached && entryAge >= 0 && (upToDate || (maxAgeMs > 0 && entryAge <= maxAgeMs))
+  const cachedWins =
+    hasCached &&
+    (!current.hydrated || (upToDate && cached!.asOf >= (current.updatedAt ?? 0)) || cached!.asOf > (current.updatedAt ?? 0))
+  // Orca 1.4.330 (#103086): preserve hydrated startup readings and Claude kept-error spent windows
+  // when OAH has no newer cached reading, dropping elapsed windows without inventing 0 % room.
+  if (current.hydrated && !cachedWins) {
+    const keepUnreset = (w: UsageWindow | undefined): UsageWindow | undefined =>
+      w && (w.resetsAt === null || w.resetsAt > now) ? { usedPercent: w.usedPercent, resetsAt: w.resetsAt } : undefined
+    const session = keepUnreset(current.session)
+    const weekly = keepUnreset(current.weekly)
+    const monthly = keepUnreset(current.monthly)
+    const buckets: ModelWindow[] = []
+    for (const b of modelBuckets(current)) {
+      const w = keepUnreset(b)
+      if (w) buckets.push({ ...w, name: b.name })
+    }
+    const modelWin = fullest(buckets)
+    const known = !!(session || weekly || monthly || modelWin)
+    if (!known) return { ...keep, known: false, source: 'unknown' }
+    const hydratedUsage: SeatUsage = {
+      ...keep,
+      known: true,
+      source: 'cached',
+      hydrated: true,
+      ...(current.updatedAt !== undefined ? { asOf: current.updatedAt, updatedAt: current.updatedAt } : {})
+    }
+    if (session) hydratedUsage.session = session
+    if (weekly) hydratedUsage.weekly = weekly
+    if (monthly) hydratedUsage.monthly = monthly
+    if (modelWin) {
+      hydratedUsage.model = modelWin
+      hydratedUsage.models = buckets
+    }
+    return hydratedUsage
+  }
+  if (!hasCached) {
     return { ...keep, known: false, source: 'unknown' }
   }
   const session = project(cached.session, cached.asOf, WINDOW_MS.session, now)

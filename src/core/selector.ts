@@ -127,7 +127,8 @@ const RANK: Record<Tier, number> = { A: 0, 'B+': 1, B: 2 }
 
 export function tier(seat: Seat, health: SeatHealth | undefined, now: number, config?: Config): Tier | null {
   if (!isEligible(seat, health, now, config)) return null
-  if (seat.usage.known) return 'A'
+  // Orca 1.4.330 (#103086): hydrated startup readings never prove room, so they never claim Tier A.
+  if (seat.usage.known && !seat.usage.hydrated) return 'A'
   const expired = health?.freedAt !== undefined || health?.cooldownUntil !== undefined
   return health?.resetKnown && expired && strikesOf(health, now) === 0 ? 'B+' : 'B'
 }
@@ -145,7 +146,7 @@ export function exhausted(seat: Seat, now: number, _config?: Config): boolean {
 /** Lower is better (the headroom gap). Unknown usage counts as the middle. When `now` is given,
  *  windows whose reset time has already passed are ignored (Orca 1.4.320 #77788). */
 export function load(seat: Seat, now?: number): number {
-  if (!seat.usage.known) return 50
+  if (!seat.usage.known || seat.usage.hydrated) return 50
   return Math.max(
     effectiveUsedPercent(seat.usage.weekly, now),
     effectiveUsedPercent(seat.usage.monthly, now),
@@ -175,10 +176,10 @@ export function enoughGap(from: Seat | undefined, to: Seat, config: Config, low 
         own
       )
     : 0
-  if (!to.usage.known) return worst >= 100
+  if (!to.usage.known || to.usage.hydrated) return worst >= 100
   // Only Orca's live numbers are compared: a remembered reading ("reset since", a few hours old)
   // is good enough to rule a seat in or out, not to measure a few points of headroom.
-  const live = (s: Seat) => s.usage.known && (s.usage.source === undefined || s.usage.source === 'live')
+  const live = (s: Seat) => s.usage.known && !s.usage.hydrated && (s.usage.source === undefined || s.usage.source === 'live')
   if (!live(from) || !live(to)) return true
   if (worst >= 100) return true
   if (low) return headroom(to, config, model, now) >= config.minHeadroomGap

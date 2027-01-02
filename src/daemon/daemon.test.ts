@@ -1028,3 +1028,150 @@ test('Orca 1.4.326 (#85163): checks unread/stale blocked accounts via Live quota
   assert.equal(probeCalls, callsBefore + 1)
   assert.equal(rotator.state.waiting.length, 1, 'parks cleanly when no account recovers')
 })
+
+test('Orca 1.4.330 (#100063, #103086): checks unread/hydrated candidate via Live quota before switching blind onto a spent account', async () => {
+  let now = 2_100_000_000
+  const selected: string[] = []
+  let probeCalls = 0
+  let activeClaude = 'c1'
+  let activeAgents = [{ terminalId: 't1', agent: 'claude', state: 'done', sessionId: 's1' }]
+
+  const cli: Cli = {
+    ...fakeCli(),
+    orcaSwitchesChatsAtLimit: async () => true,
+    listAccounts: async () => ({
+      claude: {
+        activeAccountId: activeClaude,
+        accounts: [
+          { id: 'c1', email: 'c1@example.com', lastAuthenticatedAt: now - 5 * 3_600_000 },
+          { id: 'c2', email: 'c2@example.com', lastAuthenticatedAt: now - 5 * 3_600_000 },
+          { id: 'c3', email: 'c3@example.com', lastAuthenticatedAt: now - 5 * 3_600_000 }
+        ]
+      },
+      rateLimits: {
+        claude: {
+          provider: 'claude',
+          status: 'ok',
+          updatedAt: now,
+          session: { usedPercent: 100, resetsAt: now + 3 * 3_600_000 },
+          weekly: { usedPercent: 40, resetsAt: now + 5 * 86_400_000 },
+          usageMetadata: { readingAccount: { accountId: activeClaude } }
+        },
+        inactiveClaudeAccounts: [
+          {
+            // Hydrated non-spent reading on c2: must be verified via Live quota before switching blind.
+            accountId: 'c2',
+            rateLimits: {
+              provider: 'claude',
+              status: 'ok',
+              updatedAt: now - 60_000,
+              session: { usedPercent: 20, resetsAt: now + 3 * 3_600_000 },
+              usageMetadata: { readingAccount: { accountId: 'c2' }, hydrated: true }
+            }
+          }
+        ]
+      }
+    }),
+    select: async (_provider, accountId) => {
+      selected.push(accountId)
+      activeClaude = accountId
+      return { keptRunningSessions: true }
+    },
+    closeTerminal: async (terminalId) => {
+      activeAgents = activeAgents.filter((a) => a.terminalId !== terminalId)
+    },
+    draft: async () => '',
+    visibleTerminals: async () => []
+  }
+
+  const host: HostLike = {
+    call: async (method: string, params?: any) => {
+      if (method === 'workspace.list') return { workspaces: [{ id: 'w1', name: 'main', path: '/tmp/w1', hostId: 'local' }] }
+      if (method === 'workspace.readContext') return { workspaceId: 'w1', terminals: activeAgents.map((a) => ({ id: a.terminalId })) }
+      if (method === 'agents.list') return { agents: activeAgents }
+      if (method === 'terminal.read') {
+        return { lines: params?.terminalId === 't1' ? ["  ⎿  You've hit your 5-hour limit · resets 3pm"] : ['❯ '] }
+      }
+      if (method === 'terminal.close') {
+        activeAgents = activeAgents.filter((a) => a.terminalId !== params?.terminalId)
+        return {}
+      }
+      if (method === 'agent.resume') {
+        activeAgents = [{ terminalId: 't2', agent: 'claude', state: 'done', sessionId: 's1' }]
+        return { started: true, terminalId: 't2' }
+      }
+      return {}
+    }
+  }
+
+  const rotator = new Rotator({
+    cli,
+    host,
+    now: () => now,
+    sleep: async () => {},
+    loadState: async () => ({
+      paused: false,
+      health: {},
+      paneSeat: { t1: 'claude:c1' },
+      seen: {},
+      apiRetries: {},
+      modelStep: {},
+      waiting: [],
+      history: []
+    }),
+    saveState: async () => {},
+    config: async () => ({
+      ...DEFAULT_CONFIG,
+      activeTerminal: 'now',
+      quotaLinks: ['claude:c1', 'claude:c2', 'claude:c3']
+    }),
+    log: () => {},
+    notify: async () => {},
+    publish: () => {},
+    loadUsage: async () => null,
+    saveUsage: async () => {},
+    readLive: async () => null,
+    loadSamples: async () => null,
+    saveSamples: async () => {},
+    refreshProfileQuota: async (_profiles, seats) => {
+      probeCalls++
+      await new Promise((r) => setTimeout(r, 15))
+      const c2 = seats.find((s) => s.key === 'claude:c2')
+      const c3 = seats.find((s) => s.key === 'claude:c3')
+      if (c2) {
+        c2.usage = {
+          known: true,
+          source: 'live',
+          origin: 'claude-profile',
+          updatedAt: now,
+          session: { usedPercent: 100, resetsAt: now + 3 * 3_600_000 },
+          weekly: { usedPercent: 80, resetsAt: now + 5 * 86_400_000 }
+        }
+      }
+      if (c3) {
+        c3.usage = {
+          known: true,
+          source: 'live',
+          origin: 'claude-profile',
+          updatedAt: now,
+          session: { usedPercent: 15, resetsAt: now + 3 * 3_600_000 },
+          weekly: { usedPercent: 25, resetsAt: now + 5 * 86_400_000 }
+        }
+      }
+    }
+  })
+
+  await rotator.init()
+  await rotator.swap({ terminalId: 't1', workspaceId: 'w1', agent: 'claude', sessionId: 's1' }, 'rate_limit', ["  ⎿  You've hit your 5-hour limit · resets 3pm"], {
+    kind: 'rate_limit',
+    line: "  ⎿  You've hit your 5-hour limit · resets 3pm",
+    fingerprint: 'claude|rate_limit|c1-out',
+    linesAfter: 0,
+    occurrences: 1,
+    resetsAt: now + 3 * 3_600_000
+  })
+  await rotator.directChecksSettled()
+
+  assert.ok(probeCalls >= 1, 'blind/hydrated candidate triggered synchronous Live quota verification')
+  assert.deepEqual(selected, ['c3'], 'skipped actually-spent hydrated c2 and switched straight to healthy c3')
+})

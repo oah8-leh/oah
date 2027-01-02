@@ -157,6 +157,8 @@ export function assess(
     (!!monthly && monthly.usedPercent >= 100) ||
     (rotateModel && !!bucket && bucket.usedPercent >= 100)
   if (cooling || over) return { ...withNested, state: 'out', over }
+  // Orca 1.4.330 (#103086): non-spent hydrated startup readings never prove room or trigger early leave.
+  if (u.hydrated) return { ...base, state: 'unknown', over: false }
   const horizon = horizonMs(config)
   if (horizon > 0 && runway && runway.ms < horizon) {
     return { ...withNested, state: 'low', over, low: { window: runway.win, by: 'pace', ...(runway.win === 'm' && bucket ? { model: bucket.name } : {}) } }
@@ -219,7 +221,7 @@ export function projectedRunwayMs(samples: readonly Sample[], panes: number, now
  * the average since the week began) does not reach 100 %.
  */
 export function expiring(seat: Pick<Seat, 'usage'>, samples: SeatSamples | undefined, now: number): boolean {
-  const w = seat.usage.known ? current(seat.usage.weekly, now) : undefined
+  const w = seat.usage.known && !seat.usage.hydrated ? current(seat.usage.weekly, now) : undefined
   if (!w || w.resetsAt === null) return false
   const toReset = w.resetsAt - now
   if (toReset <= 0 || toReset >= EXPIRING_WITHIN_MS) return false
@@ -269,7 +271,7 @@ function weeklyResetOf(seat: Seat): number {
  *  `ignore`): an account where it is nearly spent is a poor place for that session. When `now` is
  *  given, windows whose reset time has already passed are ignored (Orca 1.4.320 #77788). */
 export function headroom(seat: Pick<Seat, 'usage'>, config?: Pick<Config, 'modelWindowPolicy'>, model?: string, now?: number): number {
-  if (!seat.usage.known) return 50
+  if (!seat.usage.known || seat.usage.hydrated) return 50
   const m = model && config?.modelWindowPolicy !== 'ignore' ? effectiveUsedPercent(bucketFor(seat.usage, model), now) : 0
   return 100 - Math.max(effectiveUsedPercent(seat.usage.session, now), effectiveUsedPercent(seat.usage.weekly, now), effectiveUsedPercent(seat.usage.monthly, now), m)
 }

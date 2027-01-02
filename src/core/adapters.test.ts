@@ -572,3 +572,25 @@ test('Orca 1.4.328 (#94617, #89040, #93933): Claude no-subscription refusal, Cod
   assert.equal(weekly3p?.resetsAt, now + 2 * 86_400_000)
   assert.equal(classify('antigravity', ['⚠ Weekly quota reached.'], now)?.kind, 'rate_limit')
 })
+
+test('Orca 1.4.330 (#101594): Claude gateway 500 input-token context-full refusals are not retryable api_error, while TPM/ordinary 500s remain api_error', () => {
+  const now = Date.parse('2027-01-02T12:00:00.000Z')
+  const base = 'Error calling acompletion for non-Anthropic model: BadRequestError: OpenAIException - input token limit is 1048576'
+  for (const contextFull of [
+    `  ⎿  API Error: 500 ${base}`,
+    `  ⎿  API Error: 500 ${base} · Server-side issue`,
+    `  ⎿  API Error: 500 ${base}. This is a server-side issue, usually temporary`,
+    '  ⎿  API Error: 500 Error calling acompletion: Input exceeds the context limit (1048568 tokens). Please shorten the input.'
+  ]) {
+    assert.equal(classify('claude', [contextFull], now), null, contextFull)
+  }
+
+  for (const retryable of [
+    '  ⎿  API Error: 500 Internal server error',
+    '  ⎿  API Error: 500 input token limit is 30,000 per minute',
+    '  ⎿  API Error: 500 input token limit is 30000 (TPM)',
+    '  ⎿  API Error: 500 input token limit is 1.5M TPM'
+  ]) {
+    assert.equal(classify('claude', [retryable], now)?.kind, 'api_error', retryable)
+  }
+})

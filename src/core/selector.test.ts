@@ -2,7 +2,8 @@ import { assert, test } from 'orca/testing'
 import { parseAccounts } from './accounts.ts'
 import { activeTerminalsIn, chatsOf, conversationOf, shownTerminalsIn, terminalAgentsOf, worktreeSelector } from './cli.ts'
 import { accountList } from '../fixtures'
-import { blindCooldownMs, buildChain, earliestReset, enoughGap, heldOut, heldOutKey, heldOutList, isEligible, pickNext, preferredOver, strikesOf, tier } from './selector.ts'
+import { blindCooldownMs, buildChain, earliestReset, enoughGap, exhausted, heldOut, heldOutKey, heldOutList, isEligible, load, pickNext, preferredOver, strikesOf, tier } from './selector.ts'
+import { assess, expiring, headroom } from './smart.ts'
 import { DEFAULT_CONFIG, SMART_CONFIG, type Config, type Seat, type SeatHealth } from './types.ts'
 
 const NOW = 1_000_000
@@ -651,4 +652,77 @@ test('Orca 1.4.328 (#94617): skips Claude accounts with no-subscription for 24h 
   )
   // After 24h from planRefusedAt, the account becomes eligible for another try.
   assert.equal(isEligible(endedPlan, undefined, NOW + day, config), true)
+})
+
+test('Orca 1.4.330 (#103086): hydrated readings veto when spent, never claim Tier A or advisory room when non-spent', () => {
+  const from: Seat = {
+    key: 'claude:c1',
+    provider: 'claude',
+    accountId: 'c1',
+    label: 'c1',
+    active: true,
+    usage: { known: true, source: 'live', session: { usedPercent: 98, resetsAt: NOW + 2 * HOUR } }
+  }
+  const hydratedSpent: Seat = {
+    key: 'claude:c2',
+    provider: 'claude',
+    accountId: 'c2',
+    label: 'c2',
+    active: false,
+    usage: {
+      known: true,
+      source: 'cached',
+      hydrated: true,
+      session: { usedPercent: 100, resetsAt: NOW + 3 * HOUR }
+    }
+  }
+  const hydratedRoom: Seat = {
+    key: 'claude:c3',
+    provider: 'claude',
+    accountId: 'c3',
+    label: 'c3',
+    active: false,
+    usage: {
+      known: true,
+      source: 'cached',
+      hydrated: true,
+      session: { usedPercent: 10, resetsAt: NOW + 3 * HOUR },
+      weekly: { usedPercent: 20, resetsAt: NOW + 24 * HOUR }
+    }
+  }
+  const liveRoom: Seat = {
+    key: 'claude:c4',
+    provider: 'claude',
+    accountId: 'c4',
+    label: 'c4',
+    active: false,
+    usage: {
+      known: true,
+      source: 'live',
+      session: { usedPercent: 40, resetsAt: NOW + 3 * HOUR },
+      weekly: { usedPercent: 30, resetsAt: NOW + 5 * 24 * HOUR }
+    }
+  }
+
+  // Hydrated spent still vetoes switching and informs earliestReset.
+  assert.equal(exhausted(hydratedSpent, NOW), true)
+  assert.equal(isEligible(hydratedSpent, undefined, NOW), false)
+  assert.equal(tier(hydratedSpent, undefined, NOW), null)
+  assert.equal(assess(hydratedSpent, undefined, [], SMART_CONFIG, NOW).state, 'out')
+  assert.equal(earliestReset([hydratedSpent], {}, NOW), NOW + 3 * HOUR)
+
+  // Hydrated non-spent never claims Tier A, advisory headroom, expiring rebalance, or Smart ok/low.
+  assert.equal(isEligible(hydratedRoom, undefined, NOW), true)
+  assert.equal(tier(hydratedRoom, undefined, NOW), 'B')
+  assert.equal(load(hydratedRoom, NOW), 50)
+  assert.equal(headroom(hydratedRoom, SMART_CONFIG, undefined, NOW), 50)
+  assert.equal(enoughGap(from, hydratedRoom, cfg(), true, undefined, NOW), false)
+  assert.equal(assess(hydratedRoom, undefined, [], SMART_CONFIG, NOW).state, 'unknown')
+  assert.equal(expiring(hydratedRoom, undefined, NOW), false)
+
+  // Real live Tier A seat wins ahead of hydrated Tier B seat, and advisory moves skip hydrated.
+  const chain = [from, hydratedSpent, hydratedRoom, liveRoom]
+  assert.equal(pickNext(chain, from.key, {}, cfg(), NOW, { mode: 'hard' })?.key, 'claude:c4')
+  assert.equal(pickNext([from, hydratedSpent, hydratedRoom], from.key, {}, cfg(), NOW, { mode: 'advisory' }), null)
+  assert.equal(preferredOver([hydratedRoom, from], from.key, {}, cfg({ switchBack: true }), NOW, 'pane'), null)
 })

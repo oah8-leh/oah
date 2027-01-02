@@ -18,9 +18,20 @@ function win(value: unknown): UsageWindow | undefined {
   return { usedPercent: v.usedPercent, resetsAt: typeof v.resetsAt === 'number' ? v.resetsAt : null }
 }
 
-function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string | readonly string[]): SeatUsage {
+function spentDatedWindow(w: UsageWindow | undefined): UsageWindow | undefined {
+  return w && w.usedPercent >= 100 && w.resetsAt !== null ? w : undefined
+}
+
+function usageFrom(
+  rl: unknown,
+  row?: Json,
+  expectedAccountId?: string | readonly string[],
+  lastAuthenticatedAt?: number,
+  provider?: Provider
+): SeatUsage {
   if (!rl || typeof rl !== 'object') return { known: false, source: 'unknown', reason: 'not-reported' }
   const r = rl as Json
+  const resolvedProvider = provider ?? (r.provider === 'claude' || r.provider === 'codex' || r.provider === 'antigravity' ? r.provider : undefined)
   const readingId =
     typeof r.usageMetadata?.readingAccount?.accountId === 'string'
       ? r.usageMetadata.readingAccount.accountId
@@ -35,6 +46,17 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string | readonl
   if (expectedIds?.length && readingId && !expectedIds.some((id) => readingMatches(id, readingId))) {
     // Orca's active slot still carries the previous account's numbers right after a switch.
     return { known: false, source: 'unknown', reason: 'fetching' }
+  }
+  const updatedAt = typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? r.updatedAt : undefined
+  const staleByAuth =
+    typeof lastAuthenticatedAt === 'number' &&
+    Number.isFinite(lastAuthenticatedAt) &&
+    updatedAt !== undefined &&
+    updatedAt < lastAuthenticatedAt
+  const hydrated = r.usageMetadata?.hydrated === true
+  // Orca 1.4.330 (#103086): hydrated readings older than the latest login are ignored.
+  if (hydrated && staleByAuth) {
+    return { known: false, source: 'unknown', reason: 'not-reported' }
   }
   let session = win(r.session)
   let weekly = win(r.weekly)
@@ -92,16 +114,26 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string | readonl
   }
   const ordinaryAllowed = typeof r.ordinaryUsageAllowed === 'boolean' ? r.ordinaryUsageAllowed : undefined
   const limitType = typeof r.rateLimitReachedType === 'string' && r.rateLimitReachedType.trim() ? r.rateLimitReachedType.trim() : undefined
-  const known = r.status === 'ok' && (!!(session || weekly || monthly) || ordinaryAllowed === false)
-  const usage: SeatUsage = { known, source: known ? 'live' : 'unknown' }
-  if (session) usage.session = session
-  if (weekly) usage.weekly = weekly
-  if (monthly) usage.monthly = monthly
-  if (ordinaryAllowed !== undefined) usage.ordinaryUsageAllowed = ordinaryAllowed
-  if (limitType) usage.rateLimitReachedType = limitType
-  if (typeof r.updatedAt === 'number') usage.updatedAt = r.updatedAt
-  Object.assign(usage, withBuckets(buckets))
-  if (!known) {
+  const hasOkWindows = !!(session || weekly || monthly) || ordinaryAllowed === false
+  const knownOk = r.status === 'ok' && hasOkWindows
+  const usage: SeatUsage = {
+    known: knownOk,
+    source: knownOk ? (hydrated ? 'cached' : 'live') : 'unknown',
+    ...(knownOk && hydrated ? { hydrated: true as const } : {})
+  }
+  if (knownOk) {
+    if (session) usage.session = session
+    if (weekly) usage.weekly = weekly
+    if (monthly) usage.monthly = monthly
+    if (ordinaryAllowed !== undefined) usage.ordinaryUsageAllowed = ordinaryAllowed
+    if (limitType) usage.rateLimitReachedType = limitType
+    Object.assign(usage, withBuckets(buckets))
+  }
+  if (updatedAt !== undefined) {
+    usage.updatedAt = updatedAt
+    if (knownOk && hydrated) usage.asOf = updatedAt
+  }
+  if (!knownOk) {
     // Why Orca has nothing: its own failure kind decides. The message is read only when Orca
     // gives no kind, since a message can name an expired token for a sign-in that is still good
     // ("Codex access token expired; usage updates the next time Codex runs").
@@ -112,9 +144,7 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string | readonl
       kind === 'no-subscription'
         ? typeof r.usageMetadata?.planRefusedAt === 'number' && Number.isFinite(r.usageMetadata.planRefusedAt)
           ? r.usageMetadata.planRefusedAt
-          : typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt)
-            ? r.updatedAt
-            : undefined
+          : updatedAt
         : undefined
     const looksAuth = !kind && /not signed in|authentication required|re-authenticate|token.*expired|invalid.*key|unauthenticated/i.test(errText)
     usage.reason =
@@ -137,11 +167,36 @@ function usageFrom(rl: unknown, row?: Json, expectedAccountId?: string | readonl
     if (typeof r.error === 'string' && r.error.trim()) usage.detail = r.error.replace(/\s+/g, ' ').trim().slice(0, 120)
     const retryAt = r.retryAtMs ?? r.usageMetadata?.retryAtMs
     if (typeof retryAt === 'number') usage.retryAt = retryAt
+    // Orca 1.4.330 (#103086): transient Claude errors retain spent dated future windows to veto
+    // switching onto a spent account across errors/restarts. Strictly scoped to Claude, attributed
+    // (`readingAccount`), not login-refused, and not invalidated by re-authentication.
+    if (
+      resolvedProvider === 'claude' &&
+      r.status === 'error' &&
+      r.usageMetadata?.readingAccount !== undefined &&
+      !staleByAuth &&
+      !signedOut &&
+      usage.reason !== 'sign-in' &&
+      usage.reason !== 'no-subscription'
+    ) {
+      const spentSession = spentDatedWindow(session)
+      const spentWeekly = spentDatedWindow(weekly)
+      const spentMonthly = spentDatedWindow(monthly)
+      if (spentSession || spentWeekly || spentMonthly) {
+        usage.known = true
+        usage.source = 'cached'
+        usage.hydrated = true
+        if (updatedAt !== undefined) usage.asOf = updatedAt
+        if (spentSession) usage.session = spentSession
+        if (spentWeekly) usage.weekly = spentWeekly
+        if (spentMonthly) usage.monthly = spentMonthly
+      }
+    }
   }
   return usage
 }
 
-function inactiveUsage(list: unknown, accountId: string, lastAuthenticatedAt?: number): SeatUsage {
+function inactiveUsage(list: unknown, accountId: string, lastAuthenticatedAt?: number, provider?: Provider): SeatUsage {
   if (!Array.isArray(list)) return { known: false, source: 'unknown', reason: 'not-reported' }
   const row = list.find((r: Json) => r && typeof r === 'object' && r.accountId === accountId)
   if (!row) return { known: false, source: 'unknown', reason: 'not-reported' }
@@ -164,7 +219,7 @@ function inactiveUsage(list: unknown, accountId: string, lastAuthenticatedAt?: n
   ) {
     return { known: false, source: 'unknown', reason: 'not-reported' }
   }
-  return usageFrom(rl, row)
+  return usageFrom(rl, row, undefined, lastAuthenticatedAt, provider)
 }
 
 function inactiveAntigravityUsage(rl: Json, account: Json): SeatUsage {
@@ -247,18 +302,19 @@ export function parseAccounts(result: Json): AccountView {
             }
           : isActive
             ? (() => {
-                const parsedUsage = usageFrom(rl[provider], undefined, a.id)
+                const lastAuth = typeof a.lastAuthenticatedAt === 'number' ? a.lastAuthenticatedAt : undefined
+                const parsedUsage = usageFrom(rl[provider], undefined, a.id, lastAuth, provider)
                 if (
                   parsedUsage.reason === 'no-subscription' &&
                   typeof parsedUsage.planRefusedAt === 'number' &&
-                  typeof a.lastAuthenticatedAt === 'number' &&
-                  parsedUsage.planRefusedAt < a.lastAuthenticatedAt
+                  typeof lastAuth === 'number' &&
+                  parsedUsage.planRefusedAt < lastAuth
                 ) {
                   return { known: false, source: 'unknown', reason: 'not-reported' as const }
                 }
                 return parsedUsage
               })()
-            : inactiveUsage(inactive, a.id, typeof a.lastAuthenticatedAt === 'number' ? a.lastAuthenticatedAt : undefined)
+            : inactiveUsage(inactive, a.id, typeof a.lastAuthenticatedAt === 'number' ? a.lastAuthenticatedAt : undefined, provider)
       const seatEmail = lower(a.email)
       const seatOrg = typeof a.organizationUuid === 'string' && a.organizationUuid.trim() ? a.organizationUuid.trim() : undefined
       const seat: Seat = {
@@ -312,8 +368,8 @@ export function parseAccounts(result: Json): AccountView {
         usage: systemNeedsSignIn
           ? signInUsage()
           : activeId === null
-            ? usageFrom(rl[provider], undefined, 'system')
-            : inactiveUsage(inactive, `${provider}-system-default`),
+            ? usageFrom(rl[provider], undefined, 'system', undefined, provider)
+            : inactiveUsage(inactive, `${provider}-system-default`, undefined, provider),
         ...(systemEmail ? { email: systemEmail } : {}),
         ...(systemOrg ? { organizationUuid: systemOrg } : {}),
         ...(provider === 'claude' ? { liveKeys: ['system'] } : {})
@@ -332,7 +388,8 @@ export function parseAccounts(result: Json): AccountView {
       if (seat) {
         seat.active = true
         if (seat.usage.reason !== 'sign-in') {
-          seat.usage = systemNeedsSignIn ? signInUsage() : usageFrom(rl[provider], undefined, [twinAccount.id, 'system'])
+          const lastAuth = typeof twinAccount.lastAuthenticatedAt === 'number' ? twinAccount.lastAuthenticatedAt : undefined
+          seat.usage = systemNeedsSignIn ? signInUsage() : usageFrom(rl[provider], undefined, [twinAccount.id, 'system'], lastAuth, provider)
         }
         active[provider] = seat.key
       }

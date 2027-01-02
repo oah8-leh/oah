@@ -3989,27 +3989,35 @@ export class Rotator {
       // and one that only leaves early, go nowhere that model is used up.
       // (A limit message that names no model is still a model's: the fullest bucket stands for it.)
       let target = selectTarget()
-      // Orca 1.4.326 (#85163): before reporting that every account is out of usage at a hard limit,
-      // check whether any skipped non-paused account lacks a current reading (missing, >30 min old,
-      // or older than its refusal) and wait up to DIRECT_WAIT_MS for Live quota to re-read it once.
-      if (!target && !advisory && reason !== 'manual' && !pane.server && config.directQuota && this.deps.refreshProfileQuota) {
-        const hasUnreadBlocked = chain.some((s) => {
-          if (s.key === from?.key || heldOut(s, config) || s.usage.reason === 'sign-in' || isPlanRefused(s.usage, now, s.directQuotaIssue)) return false
-          const blocked = !isEligible(s, this.healthOf(s.key, pane.server), now, config) || !!refused?.has(s.key)
-          if (!blocked) return false
+      // Orca 1.4.326 (#85163) & 1.4.330 (#100063, #103086): before reporting all accounts out OR
+      // picking an unread/stale/hydrated candidate blind at a hard limit, wait up to DIRECT_WAIT_MS
+      // for Live quota to re-read unread linked accounts once (throttled per provider).
+      if (!advisory && reason !== 'manual' && !pane.server && config.directQuota && this.deps.refreshProfileQuota) {
+        const isUnread = (s: Seat): boolean => {
           const readingAt = s.usage.updatedAt ?? s.usage.asOf ?? 0
           const recordedAt = this.cooldownRecordedAt.get(scopedKey(pane.server, s.key)) ?? 0
           return (
             !s.usage.known ||
             s.usage.source !== 'live' ||
+            !!s.usage.hydrated ||
             s.usage.origin === 'pane' ||
             readingAt <= 0 ||
             now - readingAt > ALL_OUT_STALE_MS ||
             (recordedAt > 0 && readingAt <= recordedAt)
           )
-        })
+        }
+        const canDirectCheck = (s: Seat): boolean =>
+          !!this.deps.quotaStatus || config.quotaLinks.includes(s.key)
+        const hasUnreadBlocked =
+          !target &&
+          chain.some((s) => {
+            if (s.key === from?.key || heldOut(s, config) || s.usage.reason === 'sign-in' || isPlanRefused(s.usage, now, s.directQuotaIssue)) return false
+            const blocked = !isEligible(s, this.healthOf(s.key, pane.server), now, config) || !!refused?.has(s.key)
+            return blocked && canDirectCheck(s) && isUnread(s)
+          })
+        const blindTargetUnread = !!target && canDirectCheck(target) && isUnread(target)
         const rereadKey = scopedKey(pane.server, pane.agent)
-        if (hasUnreadBlocked && now - (this.lastAllOutRereadAt.get(rereadKey) ?? -Infinity) >= ALL_OUT_REREAD_COOLDOWN_MS) {
+        if ((hasUnreadBlocked || blindTargetUnread) && now - (this.lastAllOutRereadAt.get(rereadKey) ?? -Infinity) >= ALL_OUT_REREAD_COOLDOWN_MS) {
           this.lastAllOutRereadAt.set(rereadKey, now)
           view = await this.accountsFor(pane.server, true, false, true)
           if (!(await this.allowed(pane.agent, pane.server))) return
